@@ -2,6 +2,8 @@
 
 An unofficial PCSX2 fork focused on shorter load times and steadier gameplay for PS1 and PS2 games. Optional settings relax console timing to improve the play experience.
 
+[Windows downloads](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/windows-preview-1) | [Linux AppImage](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/linux-preview-1)
+
 ## Technical changes
 
 - **Disc I/O.** Configurable virtual read and seek rates, an adjustable read-worker delay, and optional background disc precaching.
@@ -11,7 +13,7 @@ An unofficial PCSX2 fork focused on shorter load times and steadier gameplay for
 
 Development used static analysis, AI assistance, and repeatable benchmarks. The measurements include per-run frame times and test settings.
 
-[Recorded measurements](FORK.md#measurements) | [Build notes](FORK.md#source-and-builds)
+[Changelog](CHANGELOG.md) | [Change catalog](FORK.md#changes) | [Development measurements](FORK.md#measurements) | [Nightly benchmarks](docs/measurements/nightly-comparison.md) | [Profiler screenshots](docs/measurements/development-results.md#gameplay-profiler-captures) | [Build notes](FORK.md#source-and-builds)
 
 # Upstream PCSX2
 

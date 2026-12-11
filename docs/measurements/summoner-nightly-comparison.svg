@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="444" viewBox="0 0 800 444" role="img" aria-label="Summoner load time bounds across 12 trials">
+<rect width="800" height="444" fill="#fff"/>
+<g font-family="Arial, sans-serif" fill="#182638">
+<text x="28" y="32" font-size="21" font-weight="bold">Summoner - Lenele Outskirts travel</text>
+<text x="28" y="53" font-size="13">Each line spans the last loading sample and first visible scene sample.</text>
+<path d="M206.0 70v312" stroke="#dbe3ec"/>
+<text x="206.0" y="401" text-anchor="middle" font-size="12">0</text>
+<path d="M268.0 70v312" stroke="#dbe3ec"/>
+<text x="268.0" y="401" text-anchor="middle" font-size="12">2</text>
+<path d="M330.0 70v312" stroke="#dbe3ec"/>
+<text x="330.0" y="401" text-anchor="middle" font-size="12">4</text>
+<path d="M392.0 70v312" stroke="#dbe3ec"/>
+<text x="392.0" y="401" text-anchor="middle" font-size="12">6</text>
+<path d="M454.0 70v312" stroke="#dbe3ec"/>
+<text x="454.0" y="401" text-anchor="middle" font-size="12">8</text>
+<path d="M516.0 70v312" stroke="#dbe3ec"/>
+<text x="516.0" y="401" text-anchor="middle" font-size="12">10</text>
+<path d="M578.0 70v312" stroke="#dbe3ec"/>
+<text x="578.0" y="401" text-anchor="middle" font-size="12">12</text>
+<path d="M640.0 70v312" stroke="#dbe3ec"/>
+<text x="640.0" y="401" text-anchor="middle" font-size="12">14</text>
+<path d="M702.0 70v312" stroke="#dbe3ec"/>
+<text x="702.0" y="401" text-anchor="middle" font-size="12">16</text>
+<path d="M764.0 70v312" stroke="#dbe3ec"/>
+<text x="764.0" y="401" text-anchor="middle" font-size="12">18</text>
+<text x="28" y="88" font-size="12">Nightly default 1</text>
+<path d="M703.2 84H733.6" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="112" font-size="12">Nightly default 2</text>
+<path d="M702.6 108H734.2" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="136" font-size="12">Nightly default 3</text>
+<path d="M703.2 132H734.2" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="169" font-size="12">Preview 1 default 1</text>
+<path d="M703.2 165H734.2" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="193" font-size="12">Preview 1 default 2</text>
+<path d="M703.2 189H734.2" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="217" font-size="12">Preview 1 default 3</text>
+<path d="M702.6 213H733.6" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="250" font-size="12">Nightly tuned 1</text>
+<path d="M408.4 246H547.9" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="274" font-size="12">Nightly tuned 2</text>
+<path d="M501.4 270H533.0" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="298" font-size="12">Nightly tuned 3</text>
+<path d="M501.4 294H531.8" stroke="#294f95" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="331" font-size="12">Preview 1 tuned 1</text>
+<path d="M269.2 327H300.9" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="355" font-size="12">Preview 1 tuned 2</text>
+<path d="M269.2 351H301.5" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="28" y="379" font-size="12">Preview 1 tuned 3</text>
+<path d="M269.2 375H301.5" stroke="#12746d" stroke-width="6" stroke-linecap="round"/>
+<text x="486" y="427" text-anchor="middle" font-size="13">Seconds from replay resume (confirm at field 60)</text></g></svg>

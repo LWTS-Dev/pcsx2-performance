@@ -1,0 +1,13 @@
+profile,build,trial,last_loading_sample_s,first_scene_sample_s,start_response_observed_by_s
+default,Nightly,1,16.04,17.02,21.23
+default,Nightly,2,16.02,17.04,21.24
+default,Nightly,3,16.04,17.04,21.25
+default,Preview 1,1,16.04,17.04,21.24
+default,Preview 1,2,16.04,17.04,21.25
+default,Preview 1,3,16.02,17.02,21.24
+tuned,Nightly,1,6.53,11.03,21.24
+tuned,Nightly,2,9.53,10.55,21.24
+tuned,Nightly,3,9.53,10.51,21.23
+tuned,Preview 1,1,2.04,3.06,21.24
+tuned,Preview 1,2,2.04,3.08,21.24
+tuned,Preview 1,3,2.04,3.08,21.29
