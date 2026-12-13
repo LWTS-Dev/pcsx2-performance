@@ -87,8 +87,19 @@ namespace x86Emitter
 				pxAssertMsg(imm == (s32)imm || imm == (u32)imm, "Immediate won't fit!");
 				break;
 			case 8:
-				pxAssertMsg(imm == (s32)imm || imm == (u32)imm, "Immediate won't fit in immediate slot, use mov64 or lea!");
+			{
+				// Register loads can encode a full immediate. Never truncate a
+				// host pointer to the sign-extended imm32 form in release builds.
+				const bool fits_short_form = imm == static_cast<s32>(imm) || imm == static_cast<u32>(imm);
+				if (!fits_short_form)
+				{
+					const u8 opcode = 0xb8 | to.Id;
+					xOpAccWrite(to.GetPrefix16(), opcode, 0, to);
+					xWrite64(imm);
+					return;
+				}
 				break;
+			}
 			default:
 				pxAssertMsg(0, "Bad indirect size!");
 		}
@@ -97,7 +108,7 @@ namespace x86Emitter
 		{
 			xXOR(to_, to_);
 		}
-		else if (imm == (sptr)(u32)imm || !to.IsWide())
+		else if (imm == static_cast<u32>(imm) || !to.IsWide())
 		{
 			// Note: MOV does not have (reg16/32,imm8) forms.
 			u8 opcode = (to_.Is8BitOp() ? 0xb0 : 0xb8) | to_.Id;
@@ -115,16 +126,8 @@ namespace x86Emitter
 
 	void xImpl_MovImm64::operator()(const xRegister64& to, s64 imm, bool preserve_flags) const
 	{
-		if (imm == (u32)imm || imm == (s32)imm)
-		{
-			xMOV(to, imm, preserve_flags);
-		}
-		else
-		{
-			u8 opcode = 0xb8 | to.Id;
-			xOpAccWrite(to.GetPrefix16(), opcode, 0, to);
-			xWrite64(imm);
-		}
+		static_assert(sizeof(sptr) == sizeof(imm));
+		xMOV(to, imm, preserve_flags);
 	}
 
 	const xImpl_MovImm64 xMOV64;
@@ -202,15 +205,20 @@ namespace x86Emitter
 	void xImpl_MovExtend::operator()(const xRegister64& to, const xRegister32& from) const
 	{
 		EbpAssert();
-		pxAssertMsg(SignExtend, "Use mov for 64-bit movzx");
-		xOpWrite(0, 0x63, to, from);
+		if (SignExtend)
+			xOpWrite(0, 0x63, to, from);
+		else
+			// Even MOV eax, eax must be emitted here to clear the upper half.
+			xOpWrite(0, 0x89, from, xRegister32(to.GetId()));
 	}
 
 	void xImpl_MovExtend::operator()(const xRegister64& to, const xIndirect32& sibsrc) const
 	{
 		EbpAssert();
-		pxAssertMsg(SignExtend, "Use mov for 64-bit movzx");
-		xOpWrite(0, 0x63, to, sibsrc);
+		if (SignExtend)
+			xOpWrite(0, 0x63, to, sibsrc);
+		else
+			xMOV(xRegister32(to.GetId()), sibsrc);
 	}
 
 	const xImpl_MovExtend xMOVSX = {true};

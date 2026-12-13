@@ -189,12 +189,18 @@ namespace x86Emitter
 	{
 		pxAssert(param1.GetOperandSize() == param2.GetOperandSize());
 
-		xOpWrite0F(param1.GetPrefix16(), is_s8(imm) ? 0x6b : 0x69, param1, param2, is_s8(imm) ? 1 : param1.GetImmSize());
+		// Immediate IMUL uses a single-byte opcode. Account for the trailing
+		// immediate in RIP-relative addressing and emit its value just once.
+		xOpWrite(param1.GetPrefix16(), is_s8(imm) ? 0x6b : 0x69, param1, param2, is_s8(imm) ? 1 : param1.GetImmSize());
 
 		if (is_s8(imm))
-			xWrite8((u8)imm);
+		{
+			xWrite8(static_cast<u8>(imm));
+		}
 		else
+		{
 			param1.xWriteImm(imm);
+		}
 	}
 
 	void xImpl_iMul::operator()(const xRegister32& to, const xRegister32& from) const { xOpWrite0F(0xaf, to, from); }
@@ -202,6 +208,7 @@ namespace x86Emitter
 	void xImpl_iMul::operator()(const xRegister16& to, const xRegister16& from) const { xOpWrite0F(0x66, 0xaf, to, from); }
 	void xImpl_iMul::operator()(const xRegister16& to, const xIndirectVoid& src) const { xOpWrite0F(0x66, 0xaf, to, src); }
 
+	void xImpl_iMul::operator()(const xRegister64& to, const xRegister64& from, s32 imm) const { _imul_ImmStyle(to, from, imm); }
 	void xImpl_iMul::operator()(const xRegister32& to, const xRegister32& from, s32 imm) const { _imul_ImmStyle(to, from, imm); }
 	void xImpl_iMul::operator()(const xRegister32& to, const xIndirectVoid& from, s32 imm) const { _imul_ImmStyle(to, from, imm); }
 	void xImpl_iMul::operator()(const xRegister16& to, const xRegister16& from, s16 imm) const { _imul_ImmStyle(to, from, imm); }
