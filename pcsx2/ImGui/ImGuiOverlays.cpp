@@ -59,6 +59,7 @@ Common::Timer s_last_update_timer_cpu_info = Common::Timer(0.0);
 ImU32 s_speed_line_color;
 SmallString s_speed_line;
 SmallString s_gs_stats_line;
+SmallString s_presentation_line;
 SmallString s_gs_memory_stats_line;
 SmallString s_gs_frame_times_line;
 SmallString s_resolution_line;
@@ -363,6 +364,11 @@ PCSX2_RELEASE_INLINE void ImGuiManager::DrawPerformanceOverlay(float& position_y
 				DRAW_LINE(osd_font, font_size, s_speed_line.c_str(), s_speed_line_color);
 			}
 
+			if (GSConfig.PresentationStats)
+			{
+				GSgetPresentationStats(s_presentation_line);
+				DRAW_LINE(osd_font, font_size, s_presentation_line.c_str(), white_color);
+			}
 			if (GSConfig.OsdShowGSStats)
 			{
 				GSgetStats(s_gs_stats_line);
@@ -525,6 +531,8 @@ PCSX2_RELEASE_INLINE void ImGuiManager::DrawPerformanceOverlay(float& position_y
 			if (GSConfig.OsdShowFPS || GSConfig.OsdShowVPS || GSConfig.OsdShowSpeed || GSConfig.OsdShowVersion)
 				DRAW_LINE(osd_font, font_size, s_speed_line.c_str(), s_speed_line_color);
 
+			if (GSConfig.PresentationStats && !s_presentation_line.empty())
+				DRAW_LINE(osd_font, font_size, s_presentation_line.c_str(), white_color);
 			if (GSConfig.OsdShowGSStats)
 			{
 				if (!s_gs_stats_line.empty())

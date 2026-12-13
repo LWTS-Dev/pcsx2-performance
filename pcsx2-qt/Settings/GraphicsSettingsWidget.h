@@ -58,6 +58,10 @@ private:
 	void populateUpscaleMultipliers(u32 max_upscale_multiplier);
 
 	Ui::GraphicsSettingsHeader m_header;
+#ifdef _WIN32
+	QCheckBox* m_frame_generation = nullptr;
+	QComboBox* m_motion_estimation = nullptr;
+#endif
 	Ui::GraphicsDisplaySettingsTab m_display;
 	Ui::GraphicsHardwareRenderingSettingsTab m_hw;
 	Ui::GraphicsSoftwareRenderingSettingsTab m_sw;

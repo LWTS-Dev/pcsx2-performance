@@ -3116,6 +3116,24 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 	DrawStringListSetting(bsi, FSUI_ICONSTR(ICON_FA_VIDEO, "FMV Aspect Ratio Override"),
 		FSUI_CSTR("Selects the aspect ratio for display when a FMV is detected as playing."), "EmuCore/GS", "FMVAspectRatioSwitch",
 		"Auto 4:3/3:2", Pcsx2Config::GSOptions::FMVAspectRatioSwitchNames, Pcsx2Config::GSOptions::FMVAspectRatioSwitchNames, 0, false);
+	static constexpr const char* progressiveOutputOptions[] = { "Automatic", "Native Only", "Existing Deinterlacing", "Experimental Force" };
+	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Progressive Output"),
+		FSUI_CSTR("Automatic displays complete frames after eight consistent fields. Force is per game and can expose interlacing artifacts."), "EmuCore/GS", "ProgressiveOutput", 0, progressiveOutputOptions, IsEditingGameSettings(bsi) ? 4 : 3, true, 0);
+	static constexpr const char* verifiedWidescreenOptions[] = { "Automatic", "Disabled", "Manual" };
+	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Verified Widescreen"),
+		FSUI_CSTR("Automatic uses verified game revisions. Manual uses your existing widescreen patch setting. Explicit patch selections take priority."), "EmuCore/GS", "VerifiedWidescreen", 0, verifiedWidescreenOptions, 3, true, 0);
+	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Preserve Display Fit"),
+		FSUI_CSTR("Fit the complete picture within the intended aspect ratio. Disable to retain legacy progressive sizing."), "EmuCore/GS", "PreserveDisplayFit", true);
+#ifdef _WIN32
+	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "XeSS Frame Generation (2x)"),
+		FSUI_CSTR("Requires Direct3D 12 and Intel XeFG on Windows. Adds up to a frame of buffering. Uneven games may still stutter."), "EmuCore/GS", "FrameGeneration", false, effective_renderer == GSRendererType::DX12);
+	static constexpr const char* frameGenMotionVectorsOptions[] = { "Automatic", "Geometry", "Lightweight" };
+	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Motion Estimation"),
+		FSUI_CSTR("Automatic can fall back to lightweight interpolation when tracking cannot keep up."), "EmuCore/GS", "FrameGenMotionVectors", 0, frameGenMotionVectorsOptions, 3, true, 0, effective_renderer == GSRendererType::DX12);
+#endif
+	static constexpr const char* presentationStatsOptions[] = { "Off", "Compact", "Detailed" };
+	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Presentation Statistics"),
+		FSUI_CSTR("Show the scan path and presentation timing separately from game timing."), "EmuCore/GS", "PresentationStats", 0, presentationStatsOptions, 3, true, 0);
 	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Deinterlacing"),
 		FSUI_CSTR("Determines the deinterlacing method to be used on the interlaced screen of the emulated console.\nAutomatic should be able to correctly deinterlace most games, but if you see visibly shaky graphics, try one of the other options."), "EmuCore/GS",
 		"deinterlace_mode", static_cast<int>(GSInterlaceMode::Automatic), s_deinterlacing_options, std::size(s_deinterlacing_options),

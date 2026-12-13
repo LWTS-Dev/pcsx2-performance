@@ -7,6 +7,7 @@
 #include "SettingsWindow.h"
 #include <QtWidgets/QMessageBox>
 
+#include <QtWidgets/QFormLayout>
 #include "pcsx2/Host.h"
 #include "pcsx2/Patch.h"
 #include "pcsx2/GS/GS.h"
@@ -68,6 +69,52 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* settings_dialog, 
 	m_upscaling_fixes_tab = setupTab(m_upscaling, tr("Upscaling Fixes"));
 	m_texture_replacement_tab = setupTab(m_texture, tr("Texture Replacement"));
 	setupTab(m_post, tr("Post-Processing"));
+	auto* presentation = new QWidget(this);
+	auto* form = new QFormLayout(presentation);
+	addTab(tr("Presentation"), presentation);
+	auto* progressiveOutput = new QComboBox(presentation);
+	progressiveOutput->addItem(tr("Automatic"));
+	progressiveOutput->addItem(tr("Native Only"));
+	progressiveOutput->addItem(tr("Existing Deinterlacing"));
+	if (dialog()->isPerGameSettings())
+		progressiveOutput->addItem(tr("Experimental Force"));
+	form->addRow(tr("Progressive Output"), progressiveOutput);
+	progressiveOutput->setToolTip(tr("Automatic displays complete frames after eight consistent fields. Force is per game and can expose interlacing artifacts."));
+	SettingWidgetBinder::BindWidgetToIntSetting(sif, progressiveOutput, "EmuCore/GS", "ProgressiveOutput", 0);
+	auto* verifiedWidescreen = new QComboBox(presentation);
+	verifiedWidescreen->addItem(tr("Automatic"));
+	verifiedWidescreen->addItem(tr("Disabled"));
+	verifiedWidescreen->addItem(tr("Manual"));
+	form->addRow(tr("Verified Widescreen"), verifiedWidescreen);
+	verifiedWidescreen->setToolTip(tr("Automatic uses verified game revisions. Manual uses your existing widescreen patch setting. Explicit patch selections take priority."));
+	SettingWidgetBinder::BindWidgetToIntSetting(sif, verifiedWidescreen, "EmuCore/GS", "VerifiedWidescreen", 0);
+	auto* preserveDisplayFit = new QCheckBox(presentation);
+	form->addRow(tr("Preserve Display Fit"), preserveDisplayFit);
+	preserveDisplayFit->setToolTip(tr("Fit the complete picture within the intended aspect ratio. Disable to retain legacy progressive sizing."));
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, preserveDisplayFit, "EmuCore/GS", "PreserveDisplayFit", true);
+#ifdef _WIN32
+	auto* frameGeneration = new QCheckBox(presentation);
+	m_frame_generation = frameGeneration;
+	form->addRow(tr("XeSS Frame Generation (2x)"), frameGeneration);
+	frameGeneration->setToolTip(tr("Requires Direct3D 12 and Intel XeFG on Windows. Adds up to a frame of buffering. Uneven games may still stutter."));
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, frameGeneration, "EmuCore/GS", "FrameGeneration", false);
+	auto* frameGenMotionVectors = new QComboBox(presentation);
+	m_motion_estimation = frameGenMotionVectors;
+	frameGenMotionVectors->addItem(tr("Automatic"));
+	frameGenMotionVectors->addItem(tr("Geometry"));
+	frameGenMotionVectors->addItem(tr("Lightweight"));
+	form->addRow(tr("Motion Estimation"), frameGenMotionVectors);
+	frameGenMotionVectors->setToolTip(tr("Automatic can fall back to lightweight interpolation when tracking cannot keep up."));
+	SettingWidgetBinder::BindWidgetToIntSetting(sif, frameGenMotionVectors, "EmuCore/GS", "FrameGenMotionVectors", 0);
+#endif
+	auto* presentationStats = new QComboBox(presentation);
+	presentationStats->addItem(tr("Off"));
+	presentationStats->addItem(tr("Compact"));
+	presentationStats->addItem(tr("Detailed"));
+	form->addRow(tr("Presentation Statistics"), presentationStats);
+	presentationStats->setToolTip(tr("Show the scan path and presentation timing separately from game timing."));
+	SettingWidgetBinder::BindWidgetToIntSetting(sif, presentationStats, "EmuCore/GS", "PresentationStats", 0);
+
 	setupTab(m_capture, tr("Media Capture"));
 	m_advanced_tab = setupTab(m_advanced, tr("Advanced"));
 
@@ -1065,6 +1112,8 @@ void GraphicsSettingsWidget::updateRendererDependentOptions()
 	const GSRendererType type = getEffectiveRenderer();
 
 #ifdef _WIN32
+	m_frame_generation->setEnabled(type == GSRendererType::DX12);
+	m_motion_estimation->setEnabled(type == GSRendererType::DX12);
 	const bool is_dx11 = (type == GSRendererType::DX11 || type == GSRendererType::SW);
 	const bool is_sw_dx = (type == GSRendererType::DX11 || type == GSRendererType::DX12 || type == GSRendererType::SW);
 #else
