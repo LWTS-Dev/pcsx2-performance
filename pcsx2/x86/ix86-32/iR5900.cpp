@@ -3996,6 +3996,40 @@ static bool IsFastForwardInstruction(u32& inputs, u32& defined, bool branch)
 		inputs |= (rs | rt) & ~defined;
 		destination = 1u << MIPS_Rd;
 	}
+	else if (MIPS_Opcode == 0)
+	{
+		// A shifted status bit is stable only if neither the value nor the
+		// shift amount is carried over from the previous iteration.
+		switch (MIPS_Funct)
+		{
+			case 0x00: // SLL
+			case 0x02: // SRL
+			case 0x03: // SRA
+			case 0x38: // DSLL
+			case 0x3a: // DSRL
+			case 0x3b: // DSRA
+			case 0x3c: // DSLL32
+			case 0x3e: // DSRL32
+			case 0x3f: // DSRA32
+				if (MIPS_Rs != 0)
+					return false;
+				break;
+			case 0x04: // SLLV
+			case 0x06: // SRLV
+			case 0x07: // SRAV
+			case 0x14: // DSLLV
+			case 0x16: // DSRLV
+			case 0x17: // DSRAV
+				if (MIPS_Sa != 0)
+					return false;
+				inputs |= rs & ~defined;
+				break;
+			default:
+				return false;
+		}
+		inputs |= rt & ~defined;
+		destination = 1u << MIPS_Rd;
+	}
 	else
 	{
 		// Count and performance counters may change before the next
