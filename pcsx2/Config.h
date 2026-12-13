@@ -862,6 +862,12 @@ struct Pcsx2Config
 		AspectRatioType AspectRatio = DEFAULT_ASPECT_RATIO;
 		FMVAspectRatioSwitchType FMVAspectRatioSwitch = DEFAULT_FMV_ASPECT_RATIO;
 		GSInterlaceMode InterlaceMode = DEFAULT_INTERLACE_MODE;
+		int ProgressiveOutput = 0; // Auto, native only, existing deinterlacing, force.
+		int PresentationStats = 0;
+		int VerifiedWidescreen = 0;
+		bool PreserveDisplayFit = true;
+		bool FrameGeneration = false;
+		int FrameGenMotionVectors = 0; // Auto, geometry, lightweight.
 		GSPostBilinearMode LinearPresent = DEFAULT_BILINEAR_FILTERING_MODE;
 
 		float StretchY = 100.0f;

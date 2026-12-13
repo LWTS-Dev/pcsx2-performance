@@ -160,6 +160,23 @@ namespace Patch
 	static std::vector<std::string> s_just_enabled_cheats;
 	static std::vector<std::string> s_just_enabled_patches;
 	static u32 s_patches_crc;
+	static std::string s_video_serial;
+	static bool s_bundled_widescreen = false;
+
+	struct VideoCompatibility
+	{
+		std::string_view serial;
+		u32 crc;
+		bool widescreen;
+		bool progressive;
+		std::string_view limitations;
+	};
+
+	// Entries require visual checks of each exact revision, including its menus.
+	static constexpr std::array<VideoCompatibility, 2> s_verified_video = {{
+		{"SLUS-21262", 0x47B9B2FD, false, true, "Native progressive mode uses 448 active rows."},
+		{"SLUS-20074", 0x13E2774E, false, false, "16:9 expands the scene but stretches portraits and travel prompts."},
+	}};
 	static std::optional<float> s_override_aspect_ratio;
 	static std::optional<GSInterlaceMode> s_override_interlace_mode;
 
@@ -469,8 +486,21 @@ void Patch::EnumeratePnachFiles(const std::string_view serial, u32 crc, bool che
 		}
 	}
 
-	// Otherwise fall back to the zip.
-	if (cheats || unlabeled_patch_found || !OpenPatchesZip())
+	// An explicit local file always takes priority over a supplementary video preset.
+	if (cheats || unlabeled_patch_found)
+		return;
+
+	if (disk_patch_files.empty() && std::ranges::any_of(s_verified_video, [serial, crc](const VideoCompatibility& entry) {
+			return entry.serial == serial && entry.crc == crc && (entry.progressive || entry.widescreen);
+		}))
+	{
+		const std::string name = GetPnachTemplate(serial, crc, true, false, false);
+		const std::string path = Path::Combine(Path::Combine(EmuFolders::Resources, "video-patches"), name);
+		if (const auto contents = FileSystem::ReadFileToString(path.c_str()))
+			f(name, *contents, true);
+	}
+
+	if (!OpenPatchesZip())
 	{
 		return;
 	}
@@ -705,7 +735,16 @@ void Patch::ApplyVideoPatchPreferences(const std::vector<std::string>& disabled)
 	const auto selected = [](std::string_view name) {
 		return std::find(s_enabled_patches.begin(), s_enabled_patches.end(), name) != s_enabled_patches.end();
 	};
-	if (EmuConfig.EnableWideScreenPatches && !selected(WS_PATCH_NAME) && !is_disabled(WS_PATCH_NAME))
+	const bool manual_aspect = std::ranges::any_of(s_enabled_patches, [](std::string_view name) {
+		return name.starts_with("Widescreen ") || name.starts_with("Aspect Ratio ");
+	});
+	const bool verified = !manual_aspect && EmuConfig.GS.VerifiedWidescreen == 0 && EmuConfig.EnablePatches && s_bundled_widescreen &&
+		EmuConfig.GS.AspectRatio == AspectRatioType::RAuto4_3_3_2 &&
+		std::ranges::any_of(s_verified_video, [](const VideoCompatibility& record) {
+			return record.widescreen && record.serial == s_video_serial && record.crc == s_patches_crc;
+		});
+	const bool legacy = !manual_aspect && EmuConfig.GS.VerifiedWidescreen != 1 && EmuConfig.EnableWideScreenPatches;
+	if ((verified || legacy) && !selected(WS_PATCH_NAME) && !is_disabled(WS_PATCH_NAME))
 	{
 		s_enabled_patches.emplace_back(WS_PATCH_NAME);
 	}
@@ -724,7 +763,8 @@ void Patch::ApplyVideoPatchPreferences(const std::vector<std::string>& disabled)
 		return;
 	}
 	// Never opt a local patch into execution solely by its name.
-	if (EmuConfig.EnablePatches && EmuConfig.Prefer480p && !s_bundled_480p.empty() && !is_disabled(s_bundled_480p))
+	if (EmuConfig.EnablePatches && EmuConfig.Prefer480p && EmuConfig.GS.ProgressiveOutput != 2 &&
+		!s_bundled_480p.empty() && !is_disabled(s_bundled_480p))
 	{
 		s_enabled_patches.emplace_back(s_bundled_480p);
 		return;
@@ -858,7 +898,8 @@ u32 Patch::EnablePatches(const std::vector<PatchGroup>* patches, const std::vect
 void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files, bool reload_enabled_list, bool verbose,
 	bool verbose_if_changed)
 {
-	reload_files |= (s_patches_crc != crc);
+	reload_files |= (s_patches_crc != crc || s_video_serial != serial);
+	s_video_serial = serial;
 	s_patches_crc = crc;
 
 	if (reload_files)
@@ -885,6 +926,7 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 		}
 
 		const std::string_view previous_480p = s_bundled_480p;
+		const bool previous_wide = std::exchange(s_bundled_widescreen, false);
 		s_game_patches.clear();
 		s_bundled_480p = {};
 		EnumeratePnachFiles(
@@ -896,6 +938,8 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 					// Only consider groups just added from the archive. A local
 					// override with the same name must remain opt-in.
 					const auto begin = s_game_patches.begin() + first;
+					s_bundled_widescreen |= std::any_of(begin, s_game_patches.end(),
+						[](const PatchGroup& group) { return group.name == WS_PATCH_NAME; });
 					if (std::any_of(begin, s_game_patches.end(), [](const PatchGroup& group) { return group.selects_480p; }))
 					{
 						s_bundled_480p = NI_PATCH_NAME;
@@ -917,7 +961,9 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 			});
 
 		// ELF changes can refresh the files without reloading the settings.
-		reload_enabled_list |= previous_480p != s_bundled_480p;
+		reload_enabled_list |= previous_480p != s_bundled_480p || previous_wide != s_bundled_widescreen;
+		if (s_bundled_widescreen)
+			reload_enabled_list = true;
 
 		s_cheat_patches.clear();
 		EnumeratePnachFiles(
@@ -1060,6 +1106,8 @@ void Patch::UnloadPatches()
 	s_override_interlace_mode = {};
 	s_override_aspect_ratio = {};
 	s_patches_crc = 0;
+	s_video_serial.clear();
+	s_bundled_widescreen = false;
 	s_bundled_480p = {};
 	s_active_patches = {};
 	s_active_pnach_dynamic_patches = {};

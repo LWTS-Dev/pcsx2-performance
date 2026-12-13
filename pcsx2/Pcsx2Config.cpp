@@ -871,6 +871,12 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 		OpEqu(GuestTexturePort) &&
 
 		OpEqu(InterlaceMode) &&
+		OpEqu(ProgressiveOutput) &&
+		OpEqu(PresentationStats) &&
+		OpEqu(VerifiedWidescreen) &&
+		OpEqu(PreserveDisplayFit) &&
+		OpEqu(FrameGeneration) &&
+		OpEqu(FrameGenMotionVectors) &&
 		OpEqu(LinearPresent) &&
 
 		OpEqu(StretchY) &&
@@ -981,6 +987,7 @@ bool Pcsx2Config::GSOptions::RestartOptionsAreEqual(const GSOptions& right) cons
 	       OpEqu(OverrideTextureBarriers) &&
 	       OpEqu(DepthFeedbackMode) &&
 	       OpEqu(HWAA1) &&
+	       OpEqu(FrameGeneration) &&
 	       OpEqu(ExclusiveFullscreenControl);
 }
 
@@ -1104,6 +1111,20 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 
 	SettingsWrapIntEnumEx(LinearPresent, "linear_present_mode");
 	SettingsWrapIntEnumEx(InterlaceMode, "deinterlace_mode");
+	SettingsWrapEntry(ProgressiveOutput);
+	SettingsWrapEntry(PresentationStats);
+	SettingsWrapEntry(VerifiedWidescreen);
+	SettingsWrapEntry(PreserveDisplayFit);
+	SettingsWrapEntry(FrameGeneration);
+	SettingsWrapEntry(FrameGenMotionVectors);
+	if (static_cast<unsigned>(ProgressiveOutput) > 3u)
+		ProgressiveOutput = 0;
+	if (static_cast<unsigned>(VerifiedWidescreen) > 2u)
+		VerifiedWidescreen = 0;
+	if (static_cast<unsigned>(PresentationStats) > 2u)
+		PresentationStats = 0;
+	if (static_cast<unsigned>(FrameGenMotionVectors) > 2u)
+		FrameGenMotionVectors = 0;
 
 	SettingsWrapEntry(OsdScale);
 	SettingsWrapEntry(OsdMargin);

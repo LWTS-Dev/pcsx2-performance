@@ -1,0 +1,7 @@
+gametitle=Radiata Stories (USA)
+
+// Progressive selector documented by heavyjam-code/pcsx2-cheats-n-patches
+// docs/deinterlace/no-interlacing-candidates.md, SLUS-21262 47B9B2FD
+[480p Mode]
+description=Uses the native 480p video path with 448 active rows. Disable and restart to restore the in-game scan toggle.
+patch=1,EE,0019E9C4,byte,00000001
