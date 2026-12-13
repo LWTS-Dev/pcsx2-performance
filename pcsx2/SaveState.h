@@ -32,7 +32,10 @@ static const u32 g_SaveVersion = (0x9A59u << 16u) | 0x0000u;
 // Older readers reject states that require a guest hardware configuration.
 static constexpr u32 STATE_HAS_GUEST_HARDWARE = 0x8000u;
 static constexpr u32 STATE_HAS_PS1_CD_CURSOR = 0x4000u;
-static constexpr u32 STATE_FORMAT_FLAGS = STATE_HAS_GUEST_HARDWARE | STATE_HAS_PS1_CD_CURSOR;
+static constexpr u32 STATE_HAS_SIF2 = 0x2000u;
+static constexpr u32 STATE_HAS_QUEUED_DMA = 0x1000u;
+static constexpr u32 STATE_FORMAT_FLAGS =
+	STATE_HAS_GUEST_HARDWARE | STATE_HAS_PS1_CD_CURSOR | STATE_HAS_SIF2 | STATE_HAS_QUEUED_DMA;
 static_assert((g_SaveVersion & STATE_FORMAT_FLAGS) == 0);
 
 
@@ -391,7 +394,7 @@ class memSavingState final : public SaveStateBase
 	typedef SaveStateBase _parent;
 
 public:
-	memSavingState(VmStateBuffer& save_to);
+	memSavingState(VmStateBuffer& save_to, u32 version = g_SaveVersion);
 	~memSavingState() override = default;
 
 	void FreezeMem(void* data, int size) override;

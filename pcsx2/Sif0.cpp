@@ -23,21 +23,18 @@ static PCSX2_FORCE_INLINE void Sif0Init()
 // Write from Fifo to EE.
 static PCSX2_FORCE_INLINE bool WriteFifoToEE()
 {
-	const int readSize = std::min((s32)sif0ch.qwc, sif0.fifo.size >> 2);
-
-	tDMA_TAG* ptag;
+	u32 readSize = std::min(sif0ch.qwc, static_cast<u32>(sif0.fifo.size >> 2));
 
 	//SIF_LOG(" EE SIF doing transfer %04Xqw to %08X", readSize, sif0ch.madr);
 	SIF_LOG("Write Fifo to EE: ----------- %lX of %lX", readSize << 2, sif0ch.qwc << 2);
 
-	ptag = sif0ch.getAddr(sif0ch.madr, DMAC_SIF0, true);
-	if (ptag == NULL)
+	u8* const memory = sif0ch.getSpan(sif0ch.madr, DMAC_SIF0, true, readSize);
+	if (!memory)
 	{
-		DevCon.Warning("Write Fifo to EE: ptag == NULL");
 		return false;
 	}
 
-	sif0.fifo.read((u32*)ptag, readSize << 2);
+	sif0.fifo.read(reinterpret_cast<u32*>(memory), static_cast<int>(readSize << 2));
 	if (DmaProfile::enabled)
 	{
 		DmaProfile::Payload(DMAC_SIF0, readSize * 16);
@@ -142,7 +139,7 @@ static PCSX2_FORCE_INLINE bool ProcessIOPTag()
 	sif0.iop.counter = sif0words & 0xFFFFFu;
 
 	// Save the number of words we need to write to make up 1QW from this packet. (See "Junk data writing" in Sif.h)
-	sif0.iop.writeJunk = (sif0.iop.counter & 0x3) ? (4 - sif0.iop.counter & 0x3) : 0;
+	sif0.iop.writeJunk = (4 - (sif0.iop.counter & 3)) & 3;
 
 	// IOP tags have an IRQ bit and an End of Transfer bit:
 	if (sif0tag.IRQ || (sif0tag.ID & 4))
@@ -322,7 +319,10 @@ PCSX2_FORCE_INLINE void SIF0Dma()
 
 		if (sif0.iop.busy)
 		{
-			if (sif0.fifo.sif_free() > 0 || (sif0.iop.end && sif0.iop.counter == 0))
+			// A tag queues four words atomically. A payload can use the last
+			// free word, but a new tag must wait for its predecessor's padding.
+			const int needed = sif0.iop.counter > 0 ? 1 : (sif0.iop.end ? 0 : 4);
+			if (sif0.fifo.sif_free() >= needed && (sif0.iop.counter > 0 || !sif0.iop.writeJunk))
 			{
 				BusyCheck++;
 				HandleIOPTransfer();
@@ -330,7 +330,10 @@ PCSX2_FORCE_INLINE void SIF0Dma()
 		}
 		if (sif0.ee.busy)
 		{
-			if (sif0.fifo.size >= 4 || (sif0.ee.end && sif0ch.qwc == 0))
+			// A normal-mode transfer can consume the last word in the FIFO.
+			// Its completion must not depend on another IOP write.
+			const bool complete = sif0ch.qwc == 0 && (sif0.ee.end || sif0ch.chcr.MOD == NORMAL_MODE);
+			if (sif0.fifo.size >= 4 || complete)
 			{
 				BusyCheck++;
 				HandleEETransfer();

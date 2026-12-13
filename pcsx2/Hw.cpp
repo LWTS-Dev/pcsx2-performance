@@ -3,6 +3,7 @@
 
 #include "Common.h"
 #include "Gif_Unit.h"
+#include "MFifoMemory.h"
 #include "Hardware.h"
 #include "SPU2/spu2.h"
 #include "USB/USB.h"
@@ -24,6 +25,7 @@ std::deque<u8> ee_sio_tx_fifo;
 void hwReset()
 {
 	std::memset(eeHw, 0, sizeof(eeHw));
+	RestoreQueuedDMA(0);
 
 	{
 		std::deque<u8> empty_rx;
@@ -52,53 +54,6 @@ void hwReset()
 	vif1Reset();
 	gif_fifo.init();
 	USBreset();
-}
-
-PCSX2_FORCE_INLINE uint intcInterrupt()
-{
-	if ((psHu32(INTC_STAT)) == 0)
-	{
-		//DevCon.Warning("*PCSX2*: intcInterrupt already cleared");
-		return 0;
-	}
-	if ((psHu32(INTC_STAT) & psHu32(INTC_MASK)) == 0)
-	{
-		//DevCon.Warning("*PCSX2*: No valid interrupt INTC_MASK: %x INTC_STAT: %x", psHu32(INTC_MASK), psHu32(INTC_STAT));
-		return 0;
-	}
-
-	HW_LOG("intcInterrupt %x", psHu32(INTC_STAT) & psHu32(INTC_MASK));
-	if (psHu32(INTC_STAT) & 0x2)
-	{
-		counters[0].hold = rcntRcount(0);
-		counters[1].hold = rcntRcount(1);
-	}
-
-	//cpuException(0x400, cpuRegs.branch);
-	return 0x400;
-}
-
-PCSX2_FORCE_INLINE uint dmacInterrupt()
-{
-	if (((psHu16(DMAC_STAT + 2) & psHu16(DMAC_STAT)) == 0) &&
-		(psHu16(DMAC_STAT) & 0x8000) == 0)
-	{
-		//DevCon.Warning("No valid DMAC interrupt MASK %x STAT %x", psHu16(DMAC_STAT+2), psHu16(DMAC_STAT));
-		return 0;
-	}
-
-	if (!dmacRegs.ctrl.DMAE || psHu8(DMAC_ENABLER + 2) == 1)
-	{
-		//DevCon.Warning("DMAC Suspended or Disabled on interrupt");
-		return 0;
-	}
-
-	DMA_LOG("dmacInterrupt %x",
-		((psHu16(DMAC_STAT + 2) & psHu16(DMAC_STAT)) |
-			(psHu16(DMAC_STAT) & 0x8000)));
-
-	//cpuException(0x800, cpuRegs.branch);
-	return 0x800;
 }
 
 void hwIntcIrq(int n)
@@ -133,24 +88,25 @@ PCSX2_RELEASE_INLINE bool hwMFIFOWrite(u32 addr, const u128* data, uint qwc)
 	pxAssert((dmacRegs.rbor.ADDR & 15) == 0);
 	pxAssert((addr & 15) == 0);
 
-	if (qwc > ((dmacRegs.rbsr.RMSK + 16u) >> 4u))
-		DevCon.Warning("MFIFO Write bigger than MFIFO! QWC=%x FifoSize=%x", qwc, ((dmacRegs.rbsr.RMSK + 16) >> 4));
-	// DMAC Address resolution:  FIFO can be placed anywhere in the *physical* memory map
-	// for the PS2.  Its probably a serious error for a PS2 app to have the buffer cross
-	// valid/invalid page areas of ram, so realistically we only need to test the base address
-	// of the FIFO for address validity.
-
-	if (u128* dst = (u128*)PSM(dmacRegs.rbor.ADDR))
+	const u32 ringsize = (dmacRegs.rbsr.RMSK / 16) + 1;
+	if (u128* dst = static_cast<u128*>(MapMFifoMemory(dmacRegs.rbor.ADDR, ringsize)))
 	{
-		const u32 ringsize = (dmacRegs.rbsr.RMSK / 16) + 1;
-		pxAssertMsg(PSM(dmacRegs.rbor.ADDR + ringsize - 1) != NULL, "Scratchpad/MFIFO ringbuffer spans into invalid (unmapped) physical memory!");
 		uint startpos = (addr & dmacRegs.rbsr.RMSK) / 16;
+		// A single DMA can lap a small ring several times. Only the final
+		// revolution survives, and the wrapped copy handles at most one lap.
+		if (qwc > ringsize)
+		{
+			const u32 skip = qwc - ringsize;
+			data += skip;
+			startpos = (startpos + skip) % ringsize;
+			qwc = ringsize;
+		}
 		MemCopy_WrappedDest(data, dst, startpos, ringsize, qwc);
 	}
 	else
 	{
 		SPR_LOG("Scratchpad/MFIFO: invalid base physical address: 0x%08x", dmacRegs.rbor.ADDR);
-		pxFail(fmt::format("Scratchpad/MFIFO: Invalid base physical address: 0x{:08x}", u32(dmacRegs.rbor.ADDR)).c_str());
+		throwBusError("MFIFO write");
 		return false;
 	}
 

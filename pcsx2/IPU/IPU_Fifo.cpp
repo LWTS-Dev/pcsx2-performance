@@ -6,6 +6,8 @@
 #include "IPU/IPUdma.h"
 #include "IPU/IPU_MultiISA.h"
 
+#include <type_traits>
+
 alignas(16) IPU_Fifo ipu_fifo;
 
 void IPU_Fifo::init()
@@ -59,31 +61,70 @@ std::string IPU_Fifo_Output::desc() const
 	return StringUtil::StdStringFromFormat("IPU Fifo Output: readpos = 0x%x, writepos = 0x%x, data = %p", readpos, writepos, data);
 }
 
+template <bool Write>
+static inline void CopyFifoSpan(u32* ring, std::conditional_t<Write, const void*, void*> memory, u32 offset, u32 bytes)
+{
+	if constexpr (Write)
+	{
+		std::memcpy(ring, static_cast<const u8*>(memory) + offset, bytes);
+	}
+	else
+	{
+		std::memcpy(static_cast<u8*>(memory) + offset, ring, bytes);
+	}
+}
+
+// One QWC for EE accesses, usually a full FIFO for macroblock DMA.
+// Keep both sizes constant for the compiler and split only wrapped transfers.
+template <bool Write>
+static inline void TransferQwords(u32 (&ring)[32], int& pos, std::conditional_t<Write, const void*, void*> memory, u32 qwc)
+{
+	const u32 start = static_cast<u32>(pos) & 31u;
+	const u32 words = qwc * 4u;
+	if (qwc == 1 && start <= 28u)
+	{
+		CopyFifoSpan<Write>(&ring[start], memory, 0, 16);
+	}
+	else if (qwc == 8 && start == 0)
+	{
+		CopyFifoSpan<Write>(ring, memory, 0, 128);
+	}
+	else
+	{
+		const u32 first = std::min(32u - start, words);
+		CopyFifoSpan<Write>(&ring[start], memory, 0, first * 4u);
+		if (words > first)
+		{
+			CopyFifoSpan<Write>(ring, memory, first * 4u, (words - first) * 4u);
+		}
+	}
+	pos = static_cast<int>((start + words) & 31u);
+}
+
 int IPU_Fifo_Input::write(const u32* pMem, int size)
 {
-	const int transfer_size = std::min(size, 8 - (int)g_BP.IFC);
-	if (!transfer_size) return 0;
-
-	const int first_words = std::min((32 - writepos), transfer_size << 2);
-	const int second_words = (transfer_size << 2) - first_words;
-
-	memcpy(&data[writepos], pMem, first_words << 2);
-	pMem += first_words;
-
-	if(second_words)
-		memcpy(&data[0], pMem, second_words << 2);
-
-	writepos = (writepos + (transfer_size << 2)) & 31;
+	if (size <= 0)
+	{
+		return 0;
+	}
+	if (g_BP.IFC >= 8)
+	{
+		return 0;
+	}
+	const int transfer_size = std::min(size, 8 - static_cast<int>(g_BP.IFC));
+	TransferQwords<true>(data, writepos, pMem, static_cast<u32>(transfer_size));
 
 	g_BP.IFC += transfer_size;
 
 	if (g_BP.IFC == 8)
+	{
 		IPUCoreStatus.DataRequested = false;
+	}
 
 	return transfer_size;
 }
 
-int IPU_Fifo_Input::read(void *value)
+int IPU_Fifo_Input::read(void* value)
 {
 	// wait until enough data to ensure proper streaming.
 	if (g_BP.IFC <= 1)
@@ -91,12 +132,15 @@ int IPU_Fifo_Input::read(void *value)
 		// IPU FIFO is empty and DMA is waiting so lets tell the DMA we are ready to put data in the FIFO
 		IPUCoreStatus.DataRequested = true;
 
-		if(ipu1ch.chcr.STR && cpuRegs.eCycle[4] == 0x9999)
+		if (ipu1ch.chcr.STR && cpuRegs.eCycle[4] == 0x9999)
 		{
-			CPU_INT( DMAC_TO_IPU, std::min(8U, ipu1ch.qwc));
+			CPU_INT(DMAC_TO_IPU, std::min(8U, ipu1ch.qwc));
 		}
 
-		if (g_BP.IFC == 0) return 0;
+		if (g_BP.IFC == 0)
+		{
+			return 0;
+		}
 		pxAssert(g_BP.IFC > 0);
 	}
 
@@ -107,56 +151,53 @@ int IPU_Fifo_Input::read(void *value)
 	return 1;
 }
 
-int IPU_Fifo_Output::write(const u32 *value, uint size)
+int IPU_Fifo_Output::write(const u32* value, uint size)
 {
-	pxAssertMsg(size>0, "Invalid size==0 when calling IPU_Fifo_Output::write");
+	pxAssertMsg(size > 0, "Invalid size==0 when calling IPU_Fifo_Output::write");
 
-	const int transfer_size = std::min(size, 8 - (uint)ipuRegs.ctrl.OFC);
-	if(!transfer_size) return 0;
-
-	const int first_words = std::min((32 - writepos), transfer_size << 2);
-	const int second_words = (transfer_size << 2) - first_words;
-
-	memcpy(&data[writepos], value, first_words << 2);
-	value += first_words;
-	if (second_words)
-		memcpy(&data[0], value, second_words << 2);
-
-	writepos = (writepos + (transfer_size << 2)) & 31;
+	if (!size)
+	{
+		return 0;
+	}
+	if (ipuRegs.ctrl.OFC >= 8)
+	{
+		return 0;
+	}
+	const u32 transfer_size = std::min(size, 8u - static_cast<u32>(ipuRegs.ctrl.OFC));
+	TransferQwords<true>(data, writepos, value, transfer_size);
 
 	ipuRegs.ctrl.OFC += transfer_size;
 
-	if(ipu0ch.chcr.STR)
+	if (ipu0ch.chcr.STR)
+	{
 		IPU_INT_FROM(1);
+	}
 
-	return transfer_size;
+	return static_cast<int>(transfer_size);
 }
 
-void IPU_Fifo_Output::read(void *value, uint size)
+void IPU_Fifo_Output::read(void* value, uint size)
 {
 	pxAssert(ipuRegs.ctrl.OFC >= size);
+	if (size == 0)
+	{
+		return;
+	}
+	if (size > std::min(8u, static_cast<u32>(ipuRegs.ctrl.OFC)))
+	{
+		return;
+	}
 	ipuRegs.ctrl.OFC -= size;
-
-	// Zeroing the read data is not needed, since the ringbuffer design will never read back
-	// the zero'd data anyway. --air
-
-	const int first_words = std::min((32 - readpos), static_cast<int>(size << 2));
-	const int second_words = static_cast<int>(size << 2) - first_words;
-
-	memcpy(value, &data[readpos], first_words << 2);
-	value = static_cast<u32*>(value) + first_words;
-
-	if (second_words)
-		memcpy(value, &data[0], second_words << 2);
-
-	readpos = (readpos + static_cast<int>(size << 2)) & 31;
+	TransferQwords<false>(data, readpos, value, size);
 }
 
 void ReadFIFO_IPUout(mem128_t* out)
 {
 	pxAssertMsg(ipuRegs.ctrl.OFC > 0, "Attempted read from IPUout's FIFO, but the FIFO is empty!");
 	if (ipuRegs.ctrl.OFC == 0) [[unlikely]]
+	{
 		return;
+	}
 	ipu_fifo.out.read(out, 1);
 
 	// Games should always check the fifo before reading from it -- so if the FIFO has no data

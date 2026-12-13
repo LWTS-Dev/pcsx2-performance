@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include "common/AlignedMalloc.h"
 
@@ -35,13 +36,19 @@ union nVifBlock
 	};
 };
 
-// The full 16-bit key selects a bucket without masking. Only occupied buckets
+// Six unpack bits and eight NUM bits select a bucket. Only occupied buckets
 // own storage. A zero code address marks the end of an allocated chain.
 class HashBucket
 {
-	std::array<nVifBlock*, 1u << 16u> m_bucket{};
+	std::array<nVifBlock*, 1u << 14u> m_bucket{};
 
 public:
+	static constexpr u16 MakeKey(u32 command, u32 usn, u32 num)
+	{
+		// Ignore the interrupt bit and keep restored USN values in range.
+		return static_cast<u16>(((usn & 1u) << 13) | ((command & 0x1fu) << 8) | (num & 0xffu));
+	}
+
 	HashBucket() = default;
 	HashBucket(const HashBucket&) = delete;
 	HashBucket& operator=(const HashBucket&) = delete;
@@ -49,6 +56,7 @@ public:
 
 	PCSX2_FORCE_INLINE nVifBlock* find(const nVifBlock& key)
 	{
+		pxAssert(key.hash_key < m_bucket.size());
 		nVifBlock* entry = m_bucket[key.hash_key];
 		if (!entry)
 		{
@@ -68,6 +76,7 @@ public:
 
 	void add(const nVifBlock& block)
 	{
+		pxAssert(block.hash_key < m_bucket.size());
 		nVifBlock*& chain = m_bucket[block.hash_key];
 		std::size_t count = 0;
 		if (chain)
@@ -78,15 +87,20 @@ public:
 			}
 		}
 
-		// Keep the chain cache-line aligned. Only the live entries need copying.
-		nVifBlock* const grown = static_cast<nVifBlock*>(pcsx2_aligned_realloc(chain,
-			(count + 2) * sizeof(nVifBlock), 64, count * sizeof(nVifBlock)));
-		if (!grown)
+		// Chains grow one entry at a time and never shrink before clear().
+		// Double capacity when the new sentinel would cross a power of two.
+		const std::size_t next = count + 1;
+		if (std::has_single_bit(next))
 		{
-			pxFailRel("Failed to allocate HashBucket Chain");
-			return;
+			nVifBlock* const grown = static_cast<nVifBlock*>(pcsx2_aligned_realloc(chain,
+				2 * next * sizeof(nVifBlock), 64, count * sizeof(nVifBlock)));
+			if (!grown)
+			{
+				pxFailRel("Failed to allocate HashBucket Chain");
+				return;
+			}
+			chain = grown;
 		}
-		chain = grown;
 		chain[count] = block;
 		chain[count + 1].startPtr = 0;
 

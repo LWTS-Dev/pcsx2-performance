@@ -5,7 +5,6 @@
 #include "common/Perf.h"
 
 #define xMOV8(regX, loc) xMOVSSZX(regX, loc)
-#define xMOV16(regX, loc) xMOVSSZX(regX, loc)
 #define xMOV32(regX, loc) xMOVSSZX(regX, loc)
 #define xMOV64(regX, loc) xMOVUPS(regX, loc)
 #define xMOV128(regX, loc) xMOVUPS(regX, loc)
@@ -274,23 +273,21 @@ void VifUnpackSSE_Base::xUPK_V4_8() const
 void VifUnpackSSE_Base::xUPK_V4_5() const
 {
 	if (IsInputMasked())
+	{
 		return;
+	}
 
-	xMOV16(workReg, ptr32[srcIndirect]);
-	xPSHUF.D(workReg, workReg, _v0);
-	xPSLL.D(workReg, 3); // ABG|R5.000
-	xMOVAPS(destReg, workReg); // x|x|x|R
-	xPSRL.D(workReg, 8); // ABG
-	xPSLL.D(workReg, 3); // AB|G5.000
-	mVUmergeRegs(destReg, workReg, 0x4); // x|x|G|R
-	xPSRL.D(workReg, 8); // AB
-	xPSLL.D(workReg, 3); // A|B5.000
-	mVUmergeRegs(destReg, workReg, 0x2); // x|B|G|R
-	xPSRL.D(workReg, 8); // A
-	xPSLL.D(workReg, 7); // A.0000000
-	mVUmergeRegs(destReg, workReg, 0x1); // A|B|G|R
-	xPSLL.D(destReg, 24); // can optimize to
-	xPSRL.D(destReg, 24); // single AND...
+	// Only two bytes remain at the end of an even-length V4-5 packet.
+	// Multiply each low word so the top bit of R/G/B/A lands at bit 15.
+	// PMULLW discards higher channels. The mask removes lower channels.
+	alignas(16) static constexpr u32 scale[4] = {1u << 11, 1u << 6, 1u << 1, 1u};
+	alignas(16) static constexpr u32 mask[4] = {0xf8, 0xf8, 0xf8, 0x80};
+	xPXOR(destReg, destReg);
+	xPINSR.W(destReg, ptr16[srcIndirect], 0);
+	xPSHUF.D(destReg, destReg, _v0);
+	xPMUL.LW(destReg, ptr128[scale]);
+	xPSRL.D(destReg, 8);
+	xPAND(destReg, ptr128[mask]);
 }
 
 void VifUnpackSSE_Base::xUnpack(int upknum) const
@@ -354,41 +351,103 @@ void VifUnpackSSE_Base::xUnpack(int upknum) const
 //  VifUnpackSSE_Simple
 // =====================================================================================================
 
-VifUnpackSSE_Simple::VifUnpackSSE_Simple(bool usn_, bool domask_, int curCycle_)
+VifUnpackSSE_Simple::VifUnpackSSE_Simple(bool usn_, bool domask_)
 {
-	curCycle = curCycle_;
 	usn = usn_;
 	doMask = domask_;
 	IsAligned = true;
 }
 
+// Interpreter calls consume one vector, even at the end of a packet.
+// Only the block compiler can share a wide load across iterations.
+void VifUnpackSSE_Simple::xUnpack(int upknum) const
+{
+	switch (upknum)
+	{
+		case 0:
+			xMOVSSZX(destReg, ptr32[srcIndirect]);
+			break;
+		case 1:
+			if (usn)
+			{
+				xMOVZX(eax, ptr16[srcIndirect]);
+			}
+			else
+			{
+				xMOVSX(eax, ptr16[srcIndirect]);
+			}
+			xMOVDZX(destReg, eax);
+			break;
+		case 2:
+			if (usn)
+			{
+				xMOVZX(eax, ptr8[srcIndirect]);
+			}
+			else
+			{
+				xMOVSX(eax, ptr8[srcIndirect]);
+			}
+			xMOVDZX(destReg, eax);
+			break;
+		case 4:
+			xMOVQZX(destReg, ptr64[srcIndirect]);
+			break;
+		case 5:
+			xMOVSSZX(destReg, ptr32[srcIndirect]);
+			if (usn)
+			{
+				xPMOVZX.WD(destReg, destReg);
+			}
+			else
+			{
+				xPMOVSX.WD(destReg, destReg);
+			}
+			break;
+		case 6:
+			xMOVZX(eax, ptr16[srcIndirect]);
+			xMOVDZX(destReg, eax);
+			if (usn)
+			{
+				xPMOVZX.BD(destReg, destReg);
+			}
+			else
+			{
+				xPMOVSX.BD(destReg, destReg);
+			}
+			break;
+		default:
+			_parent::xUnpack(upknum);
+			return;
+	}
+	xPSHUF.D(destReg, destReg, upknum < 4 ? 0 : 0x44);
+}
+
 void VifUnpackSSE_Simple::doMaskWrite(const xRegisterSSE& regX) const
 {
 	xMOVAPS(xmm3, ptr[dstIndirect]);
-	const int offX = std::min(curCycle, 3);
-	sptr base = reinterpret_cast<sptr>(nVifMask[2]);
-	xLoadFarAddr(rax, nVifMask);
-	xPAND(regX, ptr128[rax + (reinterpret_cast<sptr>(nVifMask[0][offX]) - base)]);
-	xPAND(xmm3, ptr128[rax + (reinterpret_cast<sptr>(nVifMask[1][offX]) - base)]);
-	xPOR(regX, ptr128[rax + (reinterpret_cast<sptr>(nVifMask[2][offX]) - base)]);
+	xPAND(regX, ptr128[arg3reg + offsetof(VifUnpackMask, input)]);
+	xPAND(xmm3, ptr128[arg3reg + offsetof(VifUnpackMask, protect)]);
+	xPOR(regX, ptr128[arg3reg + offsetof(VifUnpackMask, replacement)]);
 	xPOR(regX, xmm3);
 	xMOVAPS(ptr[dstIndirect], regX);
 }
 
-// ecx = dest, edx = src
-static void nVifGen(int usn, int mask, int curCycle)
+// Arguments are destination, source and optional mask row.
+static void nVifGen(int usn, int mask)
 {
 	int usnpart = usn * 2 * 16;
 	int maskpart = mask * 16;
 
-	VifUnpackSSE_Simple vpugen(!!usn, !!mask, curCycle);
+	VifUnpackSSE_Simple vpugen(!!usn, !!mask);
 
 	for (int i = 0; i < 16; ++i)
 	{
-		nVifCall& ucall(nVifUpk[((usnpart + maskpart + i) * 4) + curCycle]);
+		nVifCall& ucall(nVifUpk[usnpart + maskpart + i]);
 		ucall = nullptr;
 		if (nVifT[i] == 0)
+		{
 			continue;
+		}
 
 		ucall = (nVifCall)xGetAlignedCallTarget();
 		vpugen.xUnpack(i);
@@ -405,9 +464,12 @@ void VifUnpackSSE_Init()
 	xSetPtr(SysMemory::GetVIFUnpackRec());
 
 	for (int a = 0; a < 2; a++)
+	{
 		for (int b = 0; b < 2; b++)
-			for (int c = 0; c < 4; c++)
-				nVifGen(a, b, c);
+		{
+			nVifGen(a, b);
+		}
+	}
 
 	DevCon.WriteLn("Unpack function generation complete.  Generated function statistics:");
 	DevCon.WriteLn(

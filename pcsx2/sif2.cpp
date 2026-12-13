@@ -26,7 +26,11 @@ PCSX2_FORCE_INLINE bool WriteFifoSingleWord()
 
 	SIF_LOG("Write Single word to SIF2 Fifo");
 
-	sif2.fifo.write((u32*)&psxHu32(HW_PS1_GPU_DATA), 1);
+	if (sif2.fifo.sif_free() <= 0)
+	{
+		return false;
+	}
+	sif2.fifo.write(&psxHu32(HW_PS1_GPU_DATA), 1);
 	if (sif2.fifo.size > 0)
 	{
 		psxHu32(0x1000f300) &= ~0x4000000;
@@ -36,14 +40,14 @@ PCSX2_FORCE_INLINE bool WriteFifoSingleWord()
 
 PCSX2_FORCE_INLINE bool ReadFifoSingleWord()
 {
-	u32 ptag[4];
-
-	//SIF_LOG(" EE SIF doing transfer %04Xqw to %08X", readSize, sif2dma.madr);
+	// A wide EE read may exhaust the FIFO before the last word.
+	if (sif2.fifo.size <= 0)
+	{
+		psHu32(0x1000f3e0) = 0;
+		return false;
+	}
 	SIF_LOG("Read Fifo SIF2 Single Word IOP Busy %x Fifo Size %x SIF2 CHCR %x", sif2.iop.busy, sif2.fifo.size, HW_DMA2_CHCR);
-
-
-	sif2.fifo.read((u32*)&ptag[0], 1);
-	psHu32(0x1000f3e0) = ptag[0];
+	sif2.fifo.read(&psHu32(0x1000f3e0), 1);
 	if (sif2.fifo.size == 0)
 	{
 		psxHu32(0x1000f300) |= 0x4000000;
@@ -58,21 +62,22 @@ PCSX2_FORCE_INLINE bool ReadFifoSingleWord()
 // Write from Fifo to EE.
 static PCSX2_FORCE_INLINE bool WriteFifoToEE()
 {
-	const int readSize = std::min((s32)sif2dma.qwc, sif2.fifo.size >> 2);
-
-	tDMA_TAG* ptag;
+	u32 readSize = std::min(sif2dma.qwc, static_cast<u32>(sif2.fifo.size >> 2));
 
 	//SIF_LOG(" EE SIF doing transfer %04Xqw to %08X", readSize, sif2dma.madr);
 	SIF_LOG("Write Fifo to EE: ----------- %lX of %lX", readSize << 2, sif2dma.qwc << 2);
 
-	ptag = sif2dma.getAddr(sif2dma.madr, DMAC_SIF2, true);
-	if (ptag == NULL)
+	u8* const memory = sif2dma.getSpan(sif2dma.madr, DMAC_SIF2, true, readSize);
+	if (!memory)
 	{
-		DevCon.Warning("Write Fifo to EE: ptag == NULL");
 		return false;
 	}
 
-	sif2.fifo.read((u32*)ptag, readSize << 2);
+	sif2.fifo.read(reinterpret_cast<u32*>(memory), static_cast<int>(readSize << 2));
+	if (DmaProfile::enabled)
+	{
+		DmaProfile::Payload(DMAC_SIF2, readSize * 16);
+	}
 
 	// Clearing handled by vtlb memory protection and manual blocks.
 	//Cpu->Clear(sif2dma.madr, readSize*4);
@@ -251,7 +256,7 @@ static PCSX2_FORCE_INLINE void HandleEETransfer()
 	if (sif2dma.qwc > 0) // If we're writing something, continue to do so.
 	{
 		// Write from Fifo to EE.
-		if (sif2.fifo.size > 0)
+		if (sif2.fifo.size >= 4)
 		{
 			WriteFifoToEE();
 		}
@@ -347,7 +352,10 @@ PCSX2_FORCE_INLINE void SIF2Dma()
 		}
 		if (sif2.ee.busy)
 		{
-			if (sif2.fifo.size >= 4 || (sif2.ee.end && sif2dma.qwc == 0))
+			// A normal-mode transfer can consume the last word in the FIFO.
+			// Its completion must not depend on another IOP write.
+			const bool complete = sif2dma.qwc == 0 && (sif2.ee.end || sif2dma.chcr.MOD == NORMAL_MODE);
+			if (sif2.fifo.size >= 4 || complete)
 			{
 				BusyCheck++;
 				HandleEETransfer();

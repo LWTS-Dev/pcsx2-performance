@@ -40,20 +40,11 @@ void mVUdispatcherAB(mV)
 		// Load Regs
 		xMOVAPS(xmmT1, ptr128[&mVU.regs().VI[REG_P].UL]);
 		xMOVAPS(xmmPQ, ptr128[&mVU.regs().VI[REG_Q].UL]);
-		xMOVDZX(xmmT2, ptr32[&mVU.regs().pending_q]);
-		xSHUF.PS(xmmPQ, xmmT1, 0); // wzyx = PPQQ
-		//Load in other Q instance
-		xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-		xMOVSS(xmmPQ, xmmT2);
-		xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-
+		xSHUF.PS(xmmPQ, xmmT1, 0); // Low to high lanes: Q, Q, P, P.
+		xINSERTPS(xmmPQ, ptr32[&mVU.regs().pending_q], 0x10);
 		if (isVU1)
 		{
-			//Load in other P instance
-			xMOVDZX(xmmT2, ptr32[&mVU.regs().pending_p]);
-			xPSHUF.D(xmmPQ, xmmPQ, 0x1B);
-			xMOVSS(xmmPQ, xmmT2);
-			xPSHUF.D(xmmPQ, xmmPQ, 0x1B);
+			xINSERTPS(xmmPQ, ptr32[&mVU.regs().pending_p], 0x30);
 		}
 
 		xMOVAPS(xmmT1, ptr128[&mVU.regs().micro_macflags]);
@@ -205,6 +196,26 @@ static void mVUGenerateWaitMTVU(mV)
 
 	Perf::any.Register(Perf::CodeRegion{.data = mVU.waitMTVU, .size = static_cast<u32>(xGetPtr() - mVU.waitMTVU)},
 		mVU.index ? "VU1WaitMTVU" : "VU0WaitMTVU");
+}
+
+// Keep xmmPQ live until SavePipelineScalars, even on ABIs with volatile xmm15.
+static void mVUGenerateClearPipelineState(mV)
+{
+	static_assert(sizeof(microRegInfo) == 96);
+	mVU.clearPLState = xGetAlignedCallTarget();
+	xCMP(ptr32[&mVU.prog.cleared], 0);
+	xForwardJNZ8 skip;
+	xLoadFarAddr(rdx, reinterpret_cast<u8*>(&mVU.prog.lpState));
+	xPXOR(xmm0, xmm0);
+	for (u32 offset = 0; offset < sizeof(microRegInfo); offset += 16)
+	{
+		xMOVUPS(ptr[rdx + offset], xmm0);
+	}
+	skip.SetTarget();
+	xRET();
+
+	Perf::any.Register(Perf::CodeRegion{.data = mVU.clearPLState, .size = static_cast<u32>(xGetPtr() - mVU.clearPLState)},
+		mVU.index ? "VU1ClearPLState" : "VU0ClearPLState");
 }
 
 static void mVUGenerateCopyPipelineState(mV)

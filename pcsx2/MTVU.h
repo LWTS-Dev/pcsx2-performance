@@ -34,7 +34,14 @@ class VU_Thread final
 	RingCursor<std::atomic<int>> m_ato_read_pos;
 	RingCursor<std::atomic<int>> m_ato_write_pos;
 	RingCursor<int> m_read_pos;
-	RingCursor<int> m_write_pos;
+	struct alignas(HostCacheLineSize) WriteCursor
+	{
+		s32 position;
+		s32 limit;
+		u32 batch_depth;
+		u32 pending_writes;
+	};
+	WriteCursor m_write_pos;
 	// Keep worker wakeups separate from VIF state updated during packet decoding.
 	struct alignas(HostCacheLineSize) WorkerControl
 	{
@@ -58,7 +65,9 @@ public:
 	static constexpr u32 InterruptFlagVUEBit = 1u << 3u;
 	static constexpr u32 InterruptFlagVUTBit = 1u << 4u;
 
-	std::atomic<u32> mtvuInterrupts; // Used for GS Signal, Finish etc, plus VU End/T-Bit
+	// The EE polls this on every event. Keep worker cycle writes and
+	// semaphore traffic off the interrupt and GS payload cache line.
+	alignas(HostCacheLineSize) std::atomic<u32> mtvuInterrupts;
 	std::atomic<u64> gsLabel; // Used for GS Label command
 	std::atomic<u64> gsSignal; // Used for GS Signal command
 
@@ -81,17 +90,37 @@ public:
 	// Get MTVU to start processing its packets if it isn't already
 	void KickStart();
 
+	// EE producer only. Publish each packet, but share the wakeup across
+	// adjacent VIF writes until a program, wait, or transfer boundary.
+	void BeginVifTransfer() { ++m_write_pos.batch_depth; }
+	void EndVifTransfer()
+	{
+		pxAssert(m_write_pos.batch_depth);
+		if (--m_write_pos.batch_depth == 0 && m_write_pos.pending_writes)
+		{
+			KickStart();
+		}
+	}
+
 	// Used for assertions...
 	bool IsDone();
 
 	// Waits till MTVU is done processing
 	void WaitVU();
 
-	void Get_MTVUChanges();
+	PCSX2_FORCE_INLINE void Get_MTVUChanges()
+	{
+		const u32 interrupts = mtvuInterrupts.load(std::memory_order_relaxed);
+		if (interrupts != 0)
+		{
+			ProcessInterrupts(interrupts);
+		}
+	}
 
 	void ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst);
 
-	void VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size);
+	void VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size,
+		const u8* prefix, u32 prefix_size, u32 padding, bool copy);
 
 	// Writes to VU's Micro Memory (size in bytes)
 	void WriteMicroMem(u32 vu_micro_addr, const void* data, u32 size);
@@ -99,16 +128,19 @@ public:
 	// Writes to VU's Data Memory (size in bytes)
 	void WriteDataMem(u32 vu_data_addr, const void* data, u32 size);
 
-	void WriteVIRegs(REG_VI* viRegs);
-
-	void WriteVFRegs(VECTOR* vfRegs);
-
 	void WriteCol(vifStruct& _vif);
 
 	void WriteRow(vifStruct& _vif);
+	void WriteMasks(const vifStruct& source);
+	void WriteMaskLane(u32 lane, u32 value);
+	void SyncVifMasks(bool to_worker);
 
 private:
+	void ProcessInterrupts(u32 interrupts);
+	void ProcessSignal();
+
 	void ExecuteRingBuffer();
+	void DrainPackets(s32 end);
 
 	void WaitOnSize(s32 size);
 	void ReserveSpace(s32 size);
@@ -119,6 +151,7 @@ private:
 	u32* GetWritePtr();
 
 	void CommitWritePos();
+	void CommitVifWrite(u32 writes = 1);
 	void CommitReadPos();
 
 	u32 Read();
@@ -127,7 +160,6 @@ private:
 
 	void Write(u32 val);
 	void Write(const void* src, u32 size);
-	void WriteRegs(VIFregisters* src);
 
 	u32 Get_vuCycles();
 };

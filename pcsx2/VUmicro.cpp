@@ -7,15 +7,43 @@
 #include "GS.h"
 #include "Gif_Unit.h"
 
+#include <algorithm>
+#include <cstring>
+
 BaseVUmicroCPU* CpuVU0 = nullptr;
 BaseVUmicroCPU* CpuVU1 = nullptr;
+
+// Run on the owning VU thread. Both sides of a wrapped upload
+// invalidate translated instructions before replacing their bytes.
+void BaseVUmicroCPU::WriteMicroProgram(u32 address, const void* data, u32 bytes)
+{
+	const u32 capacity = m_Idx ? 0x4000u : 0x1000u;
+	const u8* source = static_cast<const u8*>(data);
+	address &= capacity - 1;
+	while (bytes)
+	{
+		const u32 chunk = std::min(bytes, capacity - address);
+		WriteMicroChunk(address, source, chunk);
+		source += chunk;
+		bytes -= chunk;
+		address = 0;
+	}
+}
+
+void BaseVUmicroCPU::WriteMicroChunk(u32 address, const u8* source, u32 bytes)
+{
+	Clear(address, bytes);
+	std::memcpy((m_Idx ? VU1.Micro : VU0.Micro) + address, source, bytes);
+}
 
 __inline u32 CalculateMinRunCycles(u32 cycles, bool requiresAccurateCycles)
 {
 	// If we're running an interlocked COP2 operation
 	// run for an exact amount of cycles
-	if(requiresAccurateCycles)
+	if (requiresAccurateCycles)
+	{
 		return cycles;
+	}
 
 	// Allow a minimum of 16 cycles to avoid running small blocks
 	// Running a block of like 3 cycles is highly inefficient
@@ -55,7 +83,9 @@ void BaseVUmicroCPU::ExecuteBlock(bool startUp)
 		s32 delta = (s32)(u32)(cpuRegs.cycle - cycle);
 
 		if (delta > 0)
+		{
 			Execute(CalculateMinRunCycles(delta, false));
+		}
 	}
 }
 

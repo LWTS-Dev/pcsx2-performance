@@ -212,14 +212,25 @@ struct VIFregisters {
 	u32 addr;
 };
 
-struct VIFregistersMTVU {
-	vifCycle cycle; //data write cycle
+// Private queue record. Only the state consumed by VU1 belongs here.
+// The UNPACK command word plus this record occupies 32 bytes.
+struct VIFregistersMTVU
+{
+	u16 address;
+	u16 payload_bytes;
+	u8 command;
+	u8 usn;
+	u8 start_aligned;
+	u8 reserved;
+	u16 num;
+	u8 cl;
+	u8 wl;
 	u32 mode;
-	u32 num;
 	u32 mask;
 	u32 itop;
-	u32 top;       // Not used in VIF0
+	u32 top;
 };
+static_assert(sizeof(VIFregistersMTVU) == 28);
 
 static VIFregisters& vif0Regs = (VIFregisters&)eeHw[0x3800];
 static VIFregisters& vif1Regs = (VIFregisters&)eeHw[0x3C00];

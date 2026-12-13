@@ -356,23 +356,80 @@ void VifUnpackNEON_Base::xUnpack(int upknum) const
 //  VifUnpackSSE_Simple
 // =====================================================================================================
 
-VifUnpackNEON_Simple::VifUnpackNEON_Simple(bool usn_, bool domask_, int curCycle_)
+VifUnpackNEON_Simple::VifUnpackNEON_Simple(bool usn_, bool domask_)
 {
-	curCycle = curCycle_;
 	usn = usn_;
 	doMask = domask_;
 	IsAligned = true;
+}
+
+// Interpreter calls consume one vector, even at the end of a packet.
+// Only the block compiler can share a wide load across iterations.
+void VifUnpackNEON_Simple::xUnpack(int upknum) const
+{
+	switch (upknum)
+	{
+		case 0:
+			armAsm->Ldr(destReg.S(), srcIndirect);
+			break;
+		case 1:
+			armAsm->Ldr(destReg.H(), srcIndirect);
+			break;
+		case 2:
+			armAsm->Ldr(destReg.B(), srcIndirect);
+			break;
+		case 4:
+			armAsm->Ldr(destReg.D(), srcIndirect);
+			break;
+		case 5:
+			armAsm->Ldr(destReg.S(), srcIndirect);
+			break;
+		case 6:
+			armAsm->Ldr(destReg.H(), srcIndirect);
+			break;
+		default:
+			_parent::xUnpack(upknum);
+			return;
+	}
+	if ((upknum & 3) == 2)
+	{
+		if (usn)
+		{
+			armAsm->Ushll(destReg.V8H(), destReg.V8B(), 0);
+		}
+		else
+		{
+			armAsm->Sshll(destReg.V8H(), destReg.V8B(), 0);
+		}
+	}
+	if (upknum & 3)
+	{
+		if (usn)
+		{
+			armAsm->Ushll(destReg.V4S(), destReg.V4H(), 0);
+		}
+		else
+		{
+			armAsm->Sshll(destReg.V4S(), destReg.V4H(), 0);
+		}
+	}
+	if (upknum < 4)
+	{
+		armAsm->Dup(destReg.V4S(), destReg.V4S(), 0);
+	}
+	else
+	{
+		armAsm->Dup(destReg.V2D(), destReg.V2D(), 0);
+	}
 }
 
 void VifUnpackNEON_Simple::doMaskWrite(const vixl::aarch64::VRegister& regX) const
 {
 	armAsm->Ldr(a64::q7, dstIndirect);
 
-	int offX = std::min(curCycle, 3);
-	armMoveAddressToReg(RXVIXLSCRATCH, nVifMask);
-	armAsm->Ldr(a64::q29, a64::MemOperand(RXVIXLSCRATCH, reinterpret_cast<const u8*>(nVifMask[0][offX]) - reinterpret_cast<const u8*>(nVifMask)));
-	armAsm->Ldr(a64::q30, a64::MemOperand(RXVIXLSCRATCH, reinterpret_cast<const u8*>(nVifMask[1][offX]) - reinterpret_cast<const u8*>(nVifMask)));
-	armAsm->Ldr(a64::q31, a64::MemOperand(RXVIXLSCRATCH, reinterpret_cast<const u8*>(nVifMask[2][offX]) - reinterpret_cast<const u8*>(nVifMask)));
+	armAsm->Ldr(a64::q29, a64::MemOperand(RXARG3, offsetof(VifUnpackMask, input)));
+	armAsm->Ldr(a64::q30, a64::MemOperand(RXARG3, offsetof(VifUnpackMask, protect)));
+	armAsm->Ldr(a64::q31, a64::MemOperand(RXARG3, offsetof(VifUnpackMask, replacement)));
 	armAsm->And(regX.V16B(), regX.V16B(), a64::q29.V16B());
 	armAsm->And(a64::q7.V16B(), a64::q7.V16B(), a64::q30.V16B());
 	armAsm->Orr(regX.V16B(), regX.V16B(), a64::q31.V16B());
@@ -380,21 +437,23 @@ void VifUnpackNEON_Simple::doMaskWrite(const vixl::aarch64::VRegister& regX) con
 	armAsm->Str(regX, dstIndirect);
 }
 
-// ecx = dest, edx = src
-static void nVifGen(int usn, int mask, int curCycle)
+// Arguments are destination, source and optional mask row.
+static void nVifGen(int usn, int mask)
 {
 
 	int usnpart = usn * 2 * 16;
 	int maskpart = mask * 16;
 
-	VifUnpackNEON_Simple vpugen(!!usn, !!mask, curCycle);
+	VifUnpackNEON_Simple vpugen(!!usn, !!mask);
 
 	for (int i = 0; i < 16; ++i)
 	{
-		nVifCall& ucall(nVifUpk[((usnpart + maskpart + i) * 4) + curCycle]);
+		nVifCall& ucall(nVifUpk[usnpart + maskpart + i]);
 		ucall = NULL;
 		if (nVifT[i] == 0)
+		{
 			continue;
+		}
 
 		ucall = (nVifCall)armStartBlock();
 		vpugen.xUnpack(i);
@@ -415,10 +474,7 @@ void VifUnpackSSE_Init()
 	{
 		for (int b = 0; b < 2; b++)
 		{
-			for (int c = 0; c < 4; c++)
-			{
-				nVifGen(a, b, c);
-			}
+			nVifGen(a, b);
 		}
 	}
 

@@ -2449,14 +2449,12 @@ void vuXGKICKTransfer(s32 cycles, bool flush)
 
 	while (VU1.xgkickenable && (flush || VU1.xgkickcyclecount >= 2))
 	{
-		u32 transfersize = 0;
-
 		if (VU1.xgkicksizeremaining == 0)
 		{
 			VUM_LOG("XGKICK reading new tag from %x", VU1.xgkickaddr);
-			u32 const size = gifUnit.GetGSPacketSize(GIF_PATH_1, vuRegs[1].Mem, {.offset = VU1.xgkickaddr}, flush);
-			VU1.xgkicksizeremaining = size & 0xFFFFu;
-			VU1.xgkickendpacket = size >> 31u;
+			const auto packet = Gif_Unit::ScanXgkick(vuRegs[1].Mem, VU1.xgkickaddr, flush);
+			VU1.xgkicksizeremaining = packet.bytes;
+			VU1.xgkickendpacket = packet.end;
 			VU1.xgkickdiff = 0x4000 - VU1.xgkickaddr;
 
 			if (VU1.xgkicksizeremaining == 0)
@@ -2471,43 +2469,27 @@ void vuXGKICKTransfer(s32 cycles, bool flush)
 			}
 		}
 
-		if (!flush)
+		// Keep whole-quadword timing, but finish a half-quadword left by the JIT.
+		// Dividing the remaining bytes by 16 first can leave a zero-progress loop.
+		const u32 contiguous = std::min(VU1.xgkicksizeremaining, VU1.xgkickdiff);
+		const u32 bytes = flush ? contiguous : std::min(contiguous, std::min(VU1.xgkickcyclecount / 2, 1024u) * 16u);
+		if (bytes == 0)
 		{
-			transfersize = std::min(VU1.xgkicksizeremaining / 0x10, VU1.xgkickcyclecount / 2);
-			transfersize = std::min(transfersize, VU1.xgkickdiff / 0x10);
+			VU1.xgkickenable = false;
+			break;
 		}
-		else
-		{
-			transfersize = VU1.xgkicksizeremaining / 0x10;
-			transfersize = std::min(transfersize, VU1.xgkickdiff / 0x10);
-		}
+		const u32 spent = bytes / 8;
+		VUM_LOG("XGKICK Transferring %x bytes from %x size %x", bytes, VU1.xgkickaddr, VU1.xgkicksizeremaining);
 
-		VUM_LOG("XGKICK Transferring %x bytes from %x size %x", transfersize * 0x10, VU1.xgkickaddr, VU1.xgkicksizeremaining);
-
-		// Would be "nicer" to do the copy until it's all up, however this really screws up PATH3 masking stuff
-		// So lets just do it the other way :)
-		/*if (THREAD_VU1)
-		{
-			if ((transfersize * 0x10) < VU1.xgkicksizeremaining)
-				gifUnit.gifPath[GIF_PATH_1].CopyGSPacketData(&VU1.Mem[VU1.xgkickaddr], transfersize * 0x10, true);
-			else
-				gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], transfersize * 0x10, true);
-		}
-		else*/
-		//{
-		gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], transfersize * 0x10, true);
-		//}
-
+		gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], bytes, true);
 		if ((VU0.VI[REG_VPU_STAT].UL & 0x100u) && flush)
 		{
-			// Preserve the 32-bit product before adding it to the cycle counter.
-			VU1.cycle += static_cast<u64>(transfersize * 2u);
+			VU1.cycle += spent;
 		}
 
-		VU1.xgkickcyclecount -= transfersize * 2;
-
-		VU1.xgkickaddr = (VU1.xgkickaddr + (transfersize * 0x10)) & 0x3FFFu;
-		VU1.xgkicksizeremaining -= (transfersize * 0x10);
+		VU1.xgkickcyclecount -= spent;
+		VU1.xgkickaddr = (VU1.xgkickaddr + bytes) & 0x3fffu;
+		VU1.xgkicksizeremaining -= bytes;
 		VU1.xgkickdiff = 0x4000 - VU1.xgkickaddr;
 
 		if (VU1.xgkicksizeremaining || !VU1.xgkickendpacket)

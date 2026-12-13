@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-#define MIPS_PC	// disables MIPS opcode macros.
+#define MIPS_PC // disables MIPS opcode macros.
 
 #include "R3000A.h"
 #include "Common.h"
@@ -105,9 +105,21 @@ void sifFifo::queueIopTag(u32 address, sifData& tag)
 	// The EE receives the high half of this tag and the low half of the following tag.
 	static_assert(std::is_trivially_copyable_v<sifData> && sizeof(sifData) == 4 * sizeof(u32));
 	static_assert(offsetof(sifData, tag_lo) == 2 * sizeof(u32));
-	std::array<u32, 6> packet;
 	const std::span<const u8> ram = GetSifIopRam();
-	CopySifBytes({reinterpret_cast<u8*>(packet.data()), sizeof(packet)}, 0, ram, address & (ram.size() - 1u), sizeof(packet));
+	const size_t offset = address & (ram.size() - 1u);
+	constexpr size_t packet_bytes = 6 * sizeof(u32);
+	if (offset <= ram.size() - packet_bytes) [[likely]]
+	{
+		// Tags can be unaligned. Read the two overlapping quadwords
+		// directly, without staging the six words on the stack.
+		const u8* const source = ram.data() + offset;
+		std::memcpy(&tag, source, sizeof(tag));
+		write(source + offsetof(sifData, tag_lo), 4);
+		return;
+	}
+
+	std::array<u32, 6> packet;
+	CopySifBytes({reinterpret_cast<u8*>(packet.data()), sizeof(packet)}, 0, ram, offset, sizeof(packet));
 	std::memcpy(&tag, packet.data(), sizeof(tag));
 	write(packet.data() + 2, 4);
 }
@@ -116,6 +128,15 @@ void sifReset()
 {
 	std::memset(&sif0, 0, sizeof(sif0));
 	std::memset(&sif1, 0, sizeof(sif1));
+	std::memset(&sif2, 0, sizeof(sif2));
+}
+
+static bool ValidSifFifo(const sifFifo& fifo)
+{
+	return static_cast<u32>(fifo.readPos) < FIFO_SIF_W &&
+	       static_cast<u32>(fifo.writePos) < FIFO_SIF_W &&
+	       static_cast<u32>(fifo.size) <= FIFO_SIF_W &&
+	       ((fifo.readPos + fifo.size) & (FIFO_SIF_W - 1)) == fifo.writePos;
 }
 
 bool SaveStateBase::sifFreeze()
@@ -127,5 +148,28 @@ bool SaveStateBase::sifFreeze()
 
 	Freeze(sif0);
 	Freeze(sif1);
-	return IsOkay();
+	if (m_version & STATE_HAS_SIF2)
+	{
+		Freeze(sif2);
+	}
+	if (!(m_version & STATE_HAS_SIF2) && !IsSaving())
+	{
+		// Legacy and idle snapshots have no SIF2 payload. Never inherit
+		// buffered GPU words or DMA activity from the previous timeline.
+		sif2 = {};
+	}
+
+	if (!IsOkay())
+	{
+		return false;
+	}
+	for (const sifFifo* fifo : {&sif0.fifo, &sif1.fifo, &sif2.fifo})
+	{
+		if (!ValidSifFifo(*fifo))
+		{
+			SetError("Invalid SIF FIFO position or size.");
+			return false;
+		}
+	}
+	return true;
 }

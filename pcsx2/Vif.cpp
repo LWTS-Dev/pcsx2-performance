@@ -33,14 +33,26 @@ void vif1Reset()
 bool SaveStateBase::vif0Freeze()
 {
 	if (!FreezeTag("VIF0dma"))
+	{
 		return false;
+	}
 
 	Freeze(g_vif0Cycles);
 
 	Freeze(vif0);
 
-	Freeze(nVif[0].bSize);
-	FreezeMem(nVif[0].buffer, nVif[0].bSize);
+	u32 bytes = nVif[0].bSize;
+	Freeze(bytes);
+	if (bytes > sizeof(nVif[0].buffer) || (bytes & 3u) != 0)
+	{
+		SetError("Invalid VIF0 partial unpack length.");
+		return false;
+	}
+	FreezeMem(nVif[0].buffer, static_cast<int>(bytes));
+	if (IsOkay() && !IsSaving())
+	{
+		nVif[0].bSize = bytes;
+	}
 
 	return IsOkay();
 }
@@ -48,14 +60,30 @@ bool SaveStateBase::vif0Freeze()
 bool SaveStateBase::vif1Freeze()
 {
 	if (!FreezeTag("VIF1dma"))
+	{
 		return false;
+	}
 
 	Freeze(g_vif1Cycles);
 
+	if (IsSaving() && THREAD_VU1)
+	{
+		vu1Thread.SyncVifMasks(false);
+	}
 	Freeze(vif1);
 
-	Freeze(nVif[1].bSize);
-	FreezeMem(nVif[1].buffer, nVif[1].bSize);
+	u32 bytes = nVif[1].bSize;
+	Freeze(bytes);
+	if (bytes > sizeof(nVif[1].buffer) || (bytes & 3u) != 0)
+	{
+		SetError("Invalid VIF1 partial unpack length.");
+		return false;
+	}
+	FreezeMem(nVif[1].buffer, static_cast<int>(bytes));
+	if (IsOkay() && !IsSaving())
+	{
+		nVif[1].bSize = bytes;
+	}
 
 	return IsOkay();
 }
@@ -94,7 +122,9 @@ PCSX2_FORCE_INLINE void vif0FBRST(u32 value)
 
 		/* Cancel stall, first check if there is a stall to cancel, and then clear VIF0_STAT VSS|VFS|VIS|INT|ER0|ER1 bits */
 		if (vif0Regs.stat.test(VIF0_STAT_VSS | VIF0_STAT_VIS | VIF0_STAT_VFS))
+		{
 			cancel = true;
+		}
 
 		vif0Regs.stat.clear_flags(VIF0_STAT_VSS | VIF0_STAT_VFS | VIF0_STAT_VIS |
 								  VIF0_STAT_INT | VIF0_STAT_ER0 | VIF0_STAT_ER1);
@@ -103,7 +133,9 @@ PCSX2_FORCE_INLINE void vif0FBRST(u32 value)
 			g_vif0Cycles = 0;
 			// loop necessary for spiderman
 			if (vif0ch.chcr.STR)
+			{
 				CPU_INT(DMAC_VIF0, 0); // Gets the timing right - Flatout
+			}
 		}
 	}
 
@@ -132,6 +164,7 @@ PCSX2_FORCE_INLINE void vif0FBRST(u32 value)
 		vif0.irqoffset.enabled = false;
 		vif0.inprogress = 0;
 		vif0.cmd = 0;
+		nVif[0].bSize = 0; // Discard any unfinished UNPACK with the command.
 		vif0.done = true;
 		vif0ch.chcr.STR = false;
 		vif0Regs.err.reset();
@@ -190,7 +223,9 @@ PCSX2_FORCE_INLINE void vif1FBRST(u32 value)
 					//Console.WriteLn("MFIFO Stall");
 					//MFIFO active and not empty
 					if (vif1ch.chcr.STR && !vif1Regs.stat.test(VIF1_STAT_FDR))
+					{
 						CPU_INT(DMAC_MFIFO_VIF, 0);
+					}
 					break;
 
 				case NO_MFD:
@@ -198,7 +233,9 @@ PCSX2_FORCE_INLINE void vif1FBRST(u32 value)
 				case MFD_GIF: // Wonder if this should be with VIF?
 					// Gets the timing right - Flatout
 					if (vif1ch.chcr.STR && !vif1Regs.stat.test(VIF1_STAT_FDR))
+					{
 						CPU_INT(DMAC_VIF1, 0);
+					}
 					break;
 			}
 
@@ -230,6 +267,7 @@ PCSX2_FORCE_INLINE void vif1FBRST(u32 value)
 		vif1Regs.err.reset();
 		vif1.inprogress = mfifo_empty;
 		vif1.cmd = 0;
+		nVif[1].bSize = 0; // Discard any unfinished UNPACK with the command.
 		vif1.vifstalled.enabled = false;
 		vif1Regs.stat._u32 = 0;
 	}
@@ -288,7 +326,9 @@ PCSX2_FORCE_INLINE void vif1STAT(u32 value)
 		//Other times it can read it off ;)
 		vif1Regs.stat.FQC = 0;
 		if (vif1ch.chcr.STR)
+		{
 			CPU_INT(DMAC_VIF1, 0);
+		}
 	}
 }
 
@@ -303,36 +343,52 @@ _vifT PCSX2_FORCE_INLINE u32 vifRead32(u32 mem)
 	{
 		case caseVif(ROW0):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskRow._u32[0];
 		case caseVif(ROW1):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskRow._u32[1];
 		case caseVif(ROW2):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskRow._u32[2];
 		case caseVif(ROW3):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskRow._u32[3];
 
 		case caseVif(COL0):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskCol._u32[0];
 		case caseVif(COL1):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskCol._u32[1];
 		case caseVif(COL2):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskCol._u32[2];
 		case caseVif(COL3):
 			if (wait)
+			{
 				vu1Thread.WaitVU();
+			}
 			return vif.MaskCol._u32[3];
 	}
 
@@ -355,9 +411,13 @@ _vifT PCSX2_FORCE_INLINE bool vifWrite32(u32 mem, u32 value)
 
 		case caseVif(FBRST):
 			if (!idx)
+			{
 				vif0FBRST(value);
+			}
 			else
+			{
 				vif1FBRST(value);
+			}
 			return false;
 
 		case caseVif(STAT):
@@ -373,38 +433,23 @@ _vifT PCSX2_FORCE_INLINE bool vifWrite32(u32 mem, u32 value)
 			break;
 
 		case caseVif(ROW0):
-			vif.MaskRow._u32[0] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
 		case caseVif(ROW1):
-			vif.MaskRow._u32[1] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
 		case caseVif(ROW2):
-			vif.MaskRow._u32[2] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
 		case caseVif(ROW3):
-			vif.MaskRow._u32[3] = value;
-			vu1Thread.WriteRow(vif);
-			return false;
-
 		case caseVif(COL0):
-			vif.MaskCol._u32[0] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL1):
-			vif.MaskCol._u32[1] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL2):
-			vif.MaskCol._u32[2] = value;
-			vu1Thread.WriteCol(vif);
-			return false;
 		case caseVif(COL3):
-			vif.MaskCol._u32[3] = value;
-			vu1Thread.WriteCol(vif);
+		{
+			const u32 lane = (mem - caseVif(ROW0)) >> 4;
+			u128& mask = lane < 4 ? vif.MaskRow : vif.MaskCol;
+			mask._u32[lane & 3u] = value;
+			if (idx && THREAD_VU1)
+			{
+				vu1Thread.WriteMaskLane(lane, value);
+			}
 			return false;
+		}
 	}
 
 	// fall-through case: issue standard writeback behavior.

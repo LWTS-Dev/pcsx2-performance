@@ -78,14 +78,14 @@ struct vifStruct
 	alignas(16) u128 MaskCol;
 
 	struct
-	{ // These must be together for MTVU
+	{ // Preserve the serialized VIF layout.
 		vifCode tag;
 		int cmd;
 		int pass;
 		int cl;
 		u8 usn;
 		u8 start_aligned;
-		u8 StructEnd; // Address of this is used to calculate end of struct
+		u8 StructEnd; // Legacy save-state padding
 	};
 
 	int irq;
@@ -136,6 +136,59 @@ typedef int FnType_VifCmdHandler(int pass, const u32* data);
 typedef FnType_VifCmdHandler* Fnptr_VifCmdHandler;
 
 alignas(16) extern const Fnptr_VifCmdHandler vifCmdHandler[2][128];
+
+// These commands have no payload and complete on the first pass.
+// The normal handlers use the same updates when command tracing is active.
+template <int idx>
+static PCSX2_FORCE_INLINE bool ApplyVifSetup(VIFregisters& regs, vifStruct& vif, u32 command)
+{
+	switch (command)
+	{
+		case 0x01: // STCYCL
+			regs.cycle.cl = static_cast<u8>(regs.code);
+			regs.cycle.wl = static_cast<u8>(regs.code >> 8u);
+			break;
+		case 0x02: // OFFSET
+			if constexpr (!idx)
+			{
+				return false;
+			}
+			regs.stat.DBF = false;
+			regs.ofst = regs.code & 0x3ffu;
+			regs.tops = regs.base;
+			break;
+		case 0x03: // BASE
+			if constexpr (!idx)
+			{
+				return false;
+			}
+			regs.base = regs.code & 0x3ffu;
+			break;
+		case 0x04: // ITOP
+			regs.itops = regs.code & 0x3ffu;
+			break;
+		case 0x05: // STMOD
+			regs.mode = regs.code & 3u;
+			break;
+		case 0x07: // MARK
+			regs.mark = static_cast<u16>(regs.code);
+			regs.stat.MRK = true;
+			break;
+		default:
+			return false;
+	}
+	vif.cmd = 0;
+	vif.pass = 0;
+	return true;
+}
+
+static PCSX2_FORCE_INLINE void ApplyVifMask(VIFregisters& regs, vifStruct& vif, u32 mask)
+{
+	regs.mask = mask;
+	vif.tag.size = 0;
+	vif.cmd = 0;
+	vif.pass = 0;
+}
 
 PCSX2_FORCE_INLINE static int vifLimit(int a, int max)
 {

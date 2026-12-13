@@ -6,7 +6,8 @@
 //#define mVUlogProg // Dumps MicroPrograms to \logs\*.html
 //#define mVUprofileProg // Shows opcode statistics in console
 
-#include <deque>
+#include <array>
+#include <vector>
 #include <algorithm>
 #include <memory>
 #include "Common.h"
@@ -45,25 +46,39 @@ struct microRange
 #define mProgSize (0x4000 / 4)
 struct microProgram
 {
-	u32 data[mProgSize]; // Holds a copy of the VU microProgram
-	microBlockManager* block[mProgSize / 2]; // Array of Block Managers
-	std::deque<microRange>* ranges; // The ranges of the microProgram that have already been recompiled
+	static constexpr u32 BlocksPerPage = 64;
+	struct BlockPage
+	{
+		microBlockManager* slots[BlocksPerPage];
+	};
+
+	microBlockManager* GetBlockManager(u32 slot);
+	microBlockManager* entryManager = nullptr;
+	std::vector<microRange> ranges;
 	u32 startPC; // Start PC of this program
 	int idx; // Program index
+	microProgram* next = nullptr;
+	microBlockManager* managers = nullptr;
+	BlockPage* pages[mProgSize / 2 / BlocksPerPage]{};
+	u64 cachedPages = 0;
+	// Only compiled ranges are compared. The diagnostic dump also
+	// reads gaps, so initialize the entire backing store in that mode.
+#ifdef mVUlogProg
+	alignas(64) u32 data[mProgSize]{};
+#else
+	alignas(64) u32 data[mProgSize];
+#endif
 };
-
-typedef std::deque<microProgram*> microProgramList;
 
 struct microProgramQuick
 {
-	microBlockManager* block; // Quick reference to valid microBlockManager for current startPC
-	microProgram* prog; // The microProgram who is the owner of 'block'
+	microProgram* prog; // Valid until a microcode write overlaps cached pages
 };
 
 struct microProgManager
 {
 	microIR<mProgSize> IRinfo; // IR information
-	microProgramList* prog[mProgSize / 2]; // List of microPrograms indexed by startPC values
+	microProgram* variants[mProgSize / 2]; // Most recently used variant first
 	microProgramQuick quick[mProgSize / 2]; // Quick reference to valid microPrograms for current execution
 	microProgram* cur; // Pointer to currently running MicroProgram
 	int total; // Total Number of valid MicroPrograms
@@ -74,6 +89,49 @@ struct microProgManager
 	u8* x86start; // Start of program's rec-cache
 	u8* x86end; // Limit of program's rec-cache
 	microRegInfo lpState; // Pipeline state from where program left off (useful for continuing execution)
+
+	// Each empty-to-valid transition records one slot until the next microcode write.
+	std::array<u16, mProgSize / 2> activeQuickSlots;
+	u32 activeQuickCount;
+	// Union of live pages, including blocks compiled after slot insertion.
+	// Unknown ranges conservatively intersect every write.
+	u64 activeQuickPages;
+
+	void InvalidateQuickSlots(u64 written)
+	{
+		if (!(activeQuickPages & written))
+		{
+			return;
+		}
+
+		u64 kept = 0;
+		for (u32 i = activeQuickCount; i != 0;)
+		{
+			const u16 slot = activeQuickSlots[--i];
+			const u64 pages = quick[slot].prog->cachedPages;
+			if (pages != 0 && !(pages & written))
+			{
+				kept |= pages;
+				continue;
+			}
+
+			quick[slot] = {};
+			activeQuickSlots[i] = activeQuickSlots[--activeQuickCount];
+		}
+		activeQuickPages = kept;
+	}
+
+	void CacheProgram(u32 slot, microProgram* program)
+	{
+		pxAssert(program != nullptr);
+		if (!quick[slot].prog)
+		{
+			pxAssert(activeQuickCount < activeQuickSlots.size());
+			activeQuickSlots[activeQuickCount++] = static_cast<u16>(slot);
+		}
+		quick[slot].prog = program;
+		activeQuickPages |= program->cachedPages ? program->cachedPages : ~u64{0};
+	}
 };
 
 static const uint mVUcacheSafeZone = 3; // Safe-Zone for program recompilation (in megabytes)
@@ -107,6 +165,7 @@ struct microVU
 	u8* exitFunctXG; // Function Ptr to the recompiler dispatcher (xgkick exit)
 	u8* compareStateF; // Function Ptr to search which compares all state.
 	u8* waitMTVU; // Ptr to function to save registers/sync VU1 thread
+	u8* clearPLState;
 	u8* copyPLState; // Ptr to function to copy pipeline state into microVU
 	u8* resumePtrXG; // Ptr to recompiled code position to resume xgkick
 	u32 code; // Contains the current Instruction
@@ -144,13 +203,36 @@ class microBlockManager
 private:
 	microBlockLink *qBlockList, *qBlockEnd; // Quick Search
 	microBlockLink *fBlockList, *fBlockEnd; // Full  Search
-	std::vector<microBlockLinkRef> quickLookup;
+	microBlockLinkRef firstQuick{};
+	std::vector<microBlockLinkRef> extraQuick;
+	microBlockManager* nextManager;
 	int qListI, fListI;
+
+	void PromoteFullBlock(microBlockLink* previous)
+	{
+		if (!previous)
+		{
+			return;
+		}
+
+		microBlockLink* const current = previous->next;
+		// Appending through a stale tail would detach the rest of the list.
+		if (current == fBlockEnd)
+		{
+			fBlockEnd = previous;
+		}
+		previous->next = current->next;
+		current->next = fBlockList;
+		fBlockList = current;
+	}
 
 public:
 	inline int getFullListCount() const { return fListI; }
-	microBlockManager()
+	microBlockManager* NextManager() const { return nextManager; }
+	explicit microBlockManager(microProgram& owner)
+		: nextManager(owner.managers)
 	{
+		owner.managers = this;
 		qListI = fListI = 0;
 		qBlockEnd = qBlockList = nullptr;
 		fBlockEnd = fBlockList = nullptr;
@@ -175,7 +257,8 @@ public:
 		qListI = fListI = 0;
 		qBlockEnd = qBlockList = nullptr;
 		fBlockEnd = fBlockList = nullptr;
-		quickLookup.clear();
+		firstQuick = {};
+		extraQuick.clear();
 	};
 	microBlock* add(microVU& mVU, microBlock* pBlock)
 	{
@@ -191,7 +274,6 @@ public:
 			microBlockLink*& blockList = fullCmp ? fBlockList : qBlockList;
 			microBlockLink*& blockEnd = fullCmp ? fBlockEnd : qBlockEnd;
 			microBlockLink* newBlock = (microBlockLink*)_aligned_malloc(sizeof(microBlockLink), 32);
-			newBlock->block.jumpCache = nullptr;
 			newBlock->next = nullptr;
 
 			if (blockEnd)
@@ -205,9 +287,18 @@ public:
 			}
 
 			std::memcpy(&newBlock->block, pBlock, sizeof(microBlock));
+			newBlock->block.jumpCache = nullptr;
 			thisBlock = &newBlock->block;
 
-			quickLookup.push_back({&newBlock->block, pBlock->pState.quick64[0]});
+			const microBlockLinkRef ref{thisBlock, pBlock->pState.quick64[0]};
+			if (!firstQuick.pBlock)
+			{
+				firstQuick = ref;
+			}
+			else
+			{
+				extraQuick.push_back(ref);
+			}
 		}
 		return thisBlock;
 	}
@@ -215,41 +306,44 @@ public:
 	{
 		if (pState->needExactMatch) // Needs Detailed Search (Exact Match of Pipeline State)
 		{
-			microBlockLink* prevI = nullptr;
-			for (microBlockLink* linkI = fBlockList; linkI != nullptr; prevI = linkI, linkI = linkI->next)
+			microBlockLink* previous = nullptr;
+			for (microBlockLink* current = fBlockList; current; current = current->next)
 			{
-				if (mVU.compareState(pState, &linkI->block.pState) == 0)
+				if (mVU.compareState(pState, &current->block.pState) == 0)
 				{
-					if (linkI != fBlockList)
-					{
-						prevI->next = linkI->next;
-						linkI->next = fBlockList;
-						fBlockList = linkI;
-					}
-
-					return &linkI->block;
+					PromoteFullBlock(previous);
+					return &current->block;
 				}
+				previous = current;
 			}
 		}
 		else // Can do Simple Search (Only Matches the Important Pipeline Stuff)
 		{
-			const u64 quick64 = pState->quick64[0];
-			for (const microBlockLinkRef& ref : quickLookup)
-			{
-				// if we're using the flag hack, ignore the mac flags going in to the new block too if an exact match wasn't requested.
-				if (mVUsFlagHack)
+			// Preserve insertion order. The common single-state block needs
+			// no separate allocation for its lookup key.
+			const u64 mask = mVUsFlagHack ? ~u64{0x3002} : ~u64{0};
+			const u64 key = pState->quick64[0] & mask;
+			const auto matches = [mask, key, pState](const microBlockLinkRef& ref) {
+				if ((ref.quick & mask) != key)
 				{
-					if ((ref.quick & ~0x3002) != (quick64 & ~0x3002))
-						continue;
+					return false;
 				}
-				else if (ref.quick != quick64)
-					continue;
-
-				if (doConstProp && (ref.pBlock->pState.vi15 != pState->vi15))
-					continue;
-				if (doConstProp && (ref.pBlock->pState.vi15v != pState->vi15v))
-					continue;
-				return ref.pBlock;
+				return !doConstProp || (ref.pBlock->pState.vi15 == pState->vi15 && ref.pBlock->pState.vi15v == pState->vi15v);
+			};
+			if (!firstQuick.pBlock)
+			{
+				return nullptr;
+			}
+			if (matches(firstQuick))
+			{
+				return firstQuick.pBlock;
+			}
+			for (const microBlockLinkRef& ref : extraQuick)
+			{
+				if (matches(ref))
+				{
+					return ref.pBlock;
+				}
 			}
 		}
 		return nullptr;
@@ -281,6 +375,26 @@ public:
 	}
 };
 
+inline microBlockManager* microProgram::GetBlockManager(u32 slot)
+{
+	pxAssert(slot < mProgSize / 2);
+	// Entry-only variants need no secondary table. Keep the common path in the first cache line.
+	if (slot == startPC)
+	{
+		if (!entryManager)
+			entryManager = new microBlockManager(*this);
+		return entryManager;
+	}
+
+	BlockPage*& page = pages[slot / BlocksPerPage];
+	if (!page)
+		page = new BlockPage{};
+	microBlockManager*& manager = page->slots[slot % BlocksPerPage];
+	if (!manager)
+		manager = new microBlockManager(*this);
+	return manager;
+}
+
 // microVU rec structs
 alignas(16) microVU microVU0;
 alignas(16) microVU microVU1;
@@ -303,7 +417,7 @@ mVUop(mVUopL);
 
 // Private Functions
 extern void mVUcacheProg(microVU& mVU, microProgram& prog);
-extern void mVUdeleteProg(microVU& mVU, microProgram*& prog);
+extern void mVUdeleteProg(microProgram*& prog);
 _mVUt extern void* mVUsearchProg(u32 startPC, uptr pState);
 extern void* mVUexecuteVU0(u32 startPC, u32 cycles);
 extern void* mVUexecuteVU1(u32 startPC, u32 cycles);

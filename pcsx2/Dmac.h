@@ -213,6 +213,7 @@ struct DMACh
 	bool transfer(const char* s, tDMA_TAG* ptag);
 	void unsafeTransfer(tDMA_TAG* ptag);
 	tDMA_TAG* getAddr(u32 addr, u32 num, bool write);
+	u8* getSpan(u32 addr, u32 num, bool write, u32& count);
 	tDMA_TAG* DMAtransfer(u32 addr, u32 num);
 	tDMA_TAG dma_tag();
 
@@ -602,6 +603,10 @@ struct INTCregisters
 
 static DMACregisters& dmacRegs = (DMACregisters&)eeHw[0xE000];
 
+inline constexpr u32 DMAC_SUSPEND_MASK = 1u << 16;
+u16 GetQueuedDMA();
+void RestoreQueuedDMA(u16 channels);
+
 // Various useful locations
 static DMACh& vif0ch = (DMACh&)eeHw[0x8000];
 static DMACh& vif1ch = (DMACh&)eeHw[0x9000];
@@ -618,6 +623,8 @@ extern void throwBusError(const char* s);
 extern void setDmacStat(u32 num);
 extern tDMA_TAG* SPRdmaGetAddr(u32 addr, bool write);
 extern tDMA_TAG* dmaGetAddr(u32 addr, bool write);
+// Limits qwc to contiguous quadwords in this mapping. Remap after each span.
+u8* dmaGetSpan(u32 addr, bool write, u32& qwc);
 
 extern void hwIntcIrq(int n);
 extern void hwDmacIrq(int n);

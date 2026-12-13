@@ -9,44 +9,48 @@
 
 Gif_Unit gifUnit;
 
-// Returns true on stalling SIGNAL
-bool Gif_HandlerAD(u8* pMem)
+static u64 ReadGifPayload(const u8* packet)
 {
-	u32 reg = pMem[8];
-	u32* data = (u32*)pMem;
-	if (reg >= GIF_A_D_REG_BITBLTBUF && reg <= GIF_A_D_REG_TRXREG)
+	u64 value;
+	std::memcpy(&value, packet, sizeof(value));
+	return value;
+}
+
+static void SetGifDownloadSize()
+{
+	// The low three format bits select the transfer depth. Keep the
+	// 32-bit fallback for uninitialized or unsupported source formats.
+	static constexpr u8 depths[] = {32, 24, 16, 8, 4, 32, 32, 32};
+	const u32 index = vif1.BITBLTBUF.SPSM & 7u;
+	if (index > 4) [[unlikely]]
 	{
-		vif1.transfer_registers[reg - GIF_A_D_REG_BITBLTBUF] = *(u64*)pMem;
+		Console.Error("Illegal format for GS download: SPSM=0%02o", vif1.BITBLTBUF.SPSM);
 	}
-	else if (reg == GIF_A_D_REG_TRXDIR)
-	{ // TRXDIR
-		if ((pMem[0] & 3) == 1)
-		{                // local -> host
-			u8 bpp = 32; // Onimusha does TRXDIR without BLTDIVIDE first, assume 32bit
-			switch (vif1.BITBLTBUF.SPSM & 7)
-			{
-				case 0:
-					bpp = 32;
-					break;
-				case 1:
-					bpp = 24;
-					break;
-				case 2:
-					bpp = 16;
-					break;
-				case 3:
-					bpp = 8;
-					break;
-				default: // 4 is 4 bit but this is forbidden
-					Console.Error("Illegal format for GS upload: SPSM=0%02o", vif1.BITBLTBUF.SPSM);
-					break;
-			}
-			// qwords, rounded down; any extra bits are lost
-			// games must take care to ensure transfer rectangles are exact multiples of a qword
-			vif1.GSLastDownloadSize = vif1.TRXREG.RRW * vif1.TRXREG.RRH * bpp >> 7;
+	const u32 pixels = static_cast<u32>(vif1.TRXREG.RRW) * static_cast<u32>(vif1.TRXREG.RRH);
+	vif1.GSLastDownloadSize = (pixels * depths[index]) >> 7;
+}
+
+// Returns true on stalling SIGNAL
+bool Gif_HandlerAD(u8* pMem, u8 reg)
+{
+	const u64 payload = ReadGifPayload(pMem);
+	const u32 value = static_cast<u32>(payload);
+	const u32 mask = static_cast<u32>(payload >> 32);
+	const u32 transfer_index = static_cast<u32>(reg) - GIF_A_D_REG_BITBLTBUF;
+	if (transfer_index <= GIF_A_D_REG_TRXREG - GIF_A_D_REG_BITBLTBUF)
+	{
+		vif1.transfer_registers[transfer_index] = payload;
+		return false;
+	}
+	if (reg == GIF_A_D_REG_TRXDIR)
+	{
+		if ((value & 3u) == 1u)
+		{
+			SetGifDownloadSize();
 		}
+		return false;
 	}
-	else if (reg == GIF_A_D_REG_SIGNAL)
+	if (reg == GIF_A_D_REG_SIGNAL)
 	{ // SIGNAL
 		if (CSRreg.SIGNAL)
 		{ // Time to ignore all subsequent drawing operations.
@@ -54,78 +58,92 @@ bool Gif_HandlerAD(u8* pMem)
 			if (!gifUnit.gsSIGNAL.queued)
 			{
 				gifUnit.gsSIGNAL.queued = true;
-				gifUnit.gsSIGNAL.data[0] = data[0];
-				gifUnit.gsSIGNAL.data[1] = data[1];
+				gifUnit.gsSIGNAL.data[0] = value;
+				gifUnit.gsSIGNAL.data[1] = mask;
 				return true; // Stalling SIGNAL
 			}
 		}
 		else
 		{
 			GUNIT_WARN("GIF Handler - SIGNAL");
-			GSSIGLBLID.SIGID = (GSSIGLBLID.SIGID & ~data[1]) | (data[0] & data[1]);
+			GSSIGLBLID.SIGID = (GSSIGLBLID.SIGID & ~mask) | (value & mask);
 			if (!GSIMR.SIGMSK)
+			{
 				gsIrq();
+			}
 			CSRreg.SIGNAL = true;
 		}
+		return false;
 	}
-	else if (reg == GIF_A_D_REG_FINISH)
+	if (reg == GIF_A_D_REG_FINISH)
 	{ // FINISH
 		GUNIT_WARN("GIF Handler - FINISH");
 		gifUnit.gsFINISH.gsFINISHFired = false;
 		gifUnit.gsFINISH.gsFINISHPending = true;
+		return false;
 	}
-	else if (reg == GIF_A_D_REG_LABEL)
+	if (reg == GIF_A_D_REG_LABEL)
 	{ // LABEL
 		GUNIT_WARN("GIF Handler - LABEL");
-		GSSIGLBLID.LBLID = (GSSIGLBLID.LBLID & ~data[1]) | (data[0] & data[1]);
-	}
-	else if (reg >= 0x63 && reg != 0x7f)
-	{
-		//DevCon.Warning("GIF Handler - Write to unknown register! [reg=%x]", reg);
+		GSSIGLBLID.LBLID = (GSSIGLBLID.LBLID & ~mask) | (value & mask);
 	}
 	return false;
 }
 
-void Gif_HandlerAD_MTVU(u8* pMem)
+void Gif_HandlerAD_MTVU(u8* pMem, u8 reg)
 {
-	// Note: Atomic communication is with MTVU.cpp Get_GSChanges
-	const u8 reg = pMem[8] & 0x7f;
-	const u32* data = (u32*)pMem;
-
+	// The EE consumes these flags in VU_Thread::ProcessInterrupts.
 	if (reg == GIF_A_D_REG_SIGNAL)
 	{ // SIGNAL
 		GUNIT_WARN("GIF Handler - SIGNAL");
 		if (vu1Thread.mtvuInterrupts.load(std::memory_order_acquire) & VU_Thread::InterruptFlagSignal)
+		{
 			Console.Error("GIF Handler MTVU - Double SIGNAL Not Handled");
-		vu1Thread.gsSignal.store(((u64)data[1] << 32) | data[0], std::memory_order_relaxed);
+		}
+		vu1Thread.gsSignal.store(ReadGifPayload(pMem), std::memory_order_relaxed);
 		vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagSignal, std::memory_order_release);
+		return;
 	}
-	else if (reg == GIF_A_D_REG_FINISH)
+	if (reg == GIF_A_D_REG_FINISH)
 	{ // FINISH
 		GUNIT_WARN("GIF Handler - FINISH");
 		u32 old = vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagFinish, std::memory_order_relaxed);
 		if (old & VU_Thread::InterruptFlagFinish)
+		{
 			Console.Error("GIF Handler MTVU - Double FINISH Not Handled");
+		}
+		return;
 	}
-	else if (reg == GIF_A_D_REG_LABEL)
+	if (reg == GIF_A_D_REG_LABEL)
 	{ // LABEL
 		GUNIT_WARN("GIF Handler - LABEL");
 		// It's okay to coalesce label updates
-		u32 labelData = data[0];
-		u32 labelMsk = data[1];
-		u64 existing = 0;
-		u64 wanted = ((u64)labelMsk << 32) | labelData;
-		while (!vu1Thread.gsLabel.compare_exchange_weak(existing, wanted, std::memory_order_relaxed))
+		const u64 payload = ReadGifPayload(pMem);
+		const u32 mask = static_cast<u32>(payload >> 32);
+		if (!mask)
 		{
-			u32 existingData = (u32)existing;
-			u32 existingMsk = (u32)(existing >> 32);
-			u32 wantedData = (existingData & ~labelMsk) | (labelData & labelMsk);
-			u32 wantedMsk = existingMsk | labelMsk;
-			wanted = ((u64)wantedMsk << 32) | wantedData;
+			return;
+		}
+		// A full mask supersedes all pending bits. Retry partial updates
+		// only if the EE consumed the previous value concurrently.
+		if (mask == 0xffffffffu)
+		{
+			vu1Thread.gsLabel.store(payload, std::memory_order_relaxed);
+		}
+		else
+		{
+			const u64 bits = (static_cast<u64>(mask) << 32) | (static_cast<u32>(payload) & mask);
+			u64 previous = vu1Thread.gsLabel.load(std::memory_order_relaxed);
+			u64 combined;
+			do
+			{
+				combined = (previous & ~static_cast<u64>(mask)) | bits;
+			} while (!vu1Thread.gsLabel.compare_exchange_weak(previous, combined, std::memory_order_relaxed));
 		}
 		vu1Thread.mtvuInterrupts.fetch_or(VU_Thread::InterruptFlagLabel, std::memory_order_release);
+		return;
 	}
-	else if (reg >= 0x63 && reg != 0x7f)
+	if (reg >= 0x63 && reg != 0x7f)
 	{
 		DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x]", reg);
 	}
@@ -140,32 +158,32 @@ bool Gif_HandlerAD_Debug(u8* pMem)
 		Console.Error("GIF Handler Debug - BITBLTBUF");
 		return 1;
 	}
-	else if (reg == 0x52)
+	if (reg == 0x52)
 	{
 		Console.Error("GIF Handler Debug - TRXREG");
 		return 1;
 	}
-	else if (reg == 0x53)
+	if (reg == 0x53)
 	{
 		Console.Error("GIF Handler Debug - TRXDIR");
 		return 1;
 	}
-	else if (reg == 0x60)
+	if (reg == 0x60)
 	{
 		Console.Error("GIF Handler Debug - SIGNAL");
 		return 1;
 	}
-	else if (reg == 0x61)
+	if (reg == 0x61)
 	{
 		Console.Error("GIF Handler Debug - FINISH");
 		return 1;
 	}
-	else if (reg == 0x62)
+	if (reg == 0x62)
 	{
 		Console.Error("GIF Handler Debug - LABEL");
 		return 1;
 	}
-	else if (reg >= 0x63 && reg != 0x7f)
+	if (reg >= 0x63 && reg != 0x7f)
 	{
 		DevCon.Warning("GIF Handler Debug - Write to unknown register! [reg=%x]", reg);
 	}
@@ -186,34 +204,99 @@ void Gif_FinishIRQ()
 	}
 }
 
+// Match the legacy path prefix without serializing a host pointer or
+// restoring allocation limits from a file. Keep the MTVU queue out of it.
+struct alignas(Gif_Path_MTVU) GifPathState
+{
+	u32 retired;
+	uptr unused_pointer;
+	u32 capacity;
+	u32 limit;
+	u32 size;
+	u32 cursor;
+	u32 rewind;
+	Gif_Tag tag;
+	GS_Packet packet;
+	s32 index;
+	s32 state;
+};
+static_assert(sizeof(GifPathState) == sizeof(Gif_Path) - sizeof(Gif_Path_MTVU));
+static_assert(offsetof(GifPathState, size) == offsetof(Gif_Path, curSize));
+static_assert(offsetof(GifPathState, tag) == offsetof(Gif_Path, gifTag));
+static_assert(offsetof(GifPathState, packet) == offsetof(Gif_Path, gsPack));
+static_assert(offsetof(GifPathState, state) == offsetof(Gif_Path, state));
+
+static bool ValidGifPathState(const GifPathState& saved, const Gif_Path& path)
+{
+	if (saved.size > path.buffSize || saved.cursor > saved.size)
+	{
+		return false;
+	}
+	if (saved.packet.size > saved.cursor || saved.packet.offset > saved.size - saved.packet.size)
+	{
+		return false;
+	}
+	if (saved.tag.isValid && saved.tag.hasAD)
+	{
+		return saved.tag.nRegs > 0 && saved.tag.nRegs <= 16 && saved.tag.nRegIdx < saved.tag.nRegs;
+	}
+	return true;
+}
+
 bool SaveStateBase::gifPathFreeze(u32 path)
 {
-
-	Gif_Path& gifPath = gifUnit.gifPath[path];
-	pxAssertMsg(!gifPath.readAmount, "Gif Path readAmount should be 0!");
-	pxAssertMsg(!gifPath.gsPack.readAmount, "GS Pack readAmount should be 0!");
-	pxAssertMsg(!gifPath.GetPendingGSPackets(), "MTVU GS Pack Queue should be 0!");
-
-	if (!gifPath.isMTVU())
-	{ // FixMe: savestate freeze bug (Gust games) with MTVU enabled
-		if (IsSaving())
-		{                            // Move all the buffered data to the start of buffer
-			gifPath.RealignPacket(); // May add readAmount which we need to clear on load
+	Gif_Path& live = gifUnit.gifPath[path];
+	pxAssert(!live.getReadAmount());
+	pxAssert(!live.GetPendingGSPackets());
+	u32 fake_packets = live.mtvu.fakePackets;
+	GifPathState saved{};
+	u32 start = 0;
+	if (IsSaving())
+	{
+		saved.capacity = live.buffSize;
+		saved.limit = live.buffLimit;
+		saved.size = live.curSize;
+		saved.cursor = live.curOffset;
+		saved.rewind = live.dmaRewind;
+		saved.tag = live.gifTag;
+		saved.packet = live.gsPack;
+		saved.index = live.idx;
+		saved.state = live.state;
+		// After WaitGS the prefix before the pending packet is retired.
+		// Rebase the serialized copy without moving the live ring or
+		// submitting a blank packet to adjust the reader's position.
+		if (saved.cursor >= saved.packet.size && saved.cursor <= saved.size && saved.size <= live.buffSize)
+		{
+			start = saved.cursor - saved.packet.size;
+			saved.size -= start;
+			saved.cursor -= start;
+			saved.packet.offset = 0;
+			saved.packet.readAmount = 0;
 		}
 	}
-	u8* bufferPtr = gifPath.buffer; // Backup current buffer ptr
-	Freeze(gifPath.mtvu.fakePackets);
-	FreezeMem(&gifPath, sizeof(gifPath) - sizeof(gifPath.mtvu));
-	FreezeMem(bufferPtr, gifPath.curSize);
-	gifPath.buffer = bufferPtr;
-	if (!IsSaving())
+	Freeze(fake_packets);
+	Freeze(saved);
+	if (!IsOkay() || !ValidGifPathState(saved, live))
 	{
-		gifPath.readAmount = 0;
-		gifPath.gsPack.readAmount = 0;
+		SetError("Invalid GIF path packet range.");
+		return false;
 	}
-
+	FreezeMem(live.buffer + start, static_cast<int>(saved.size));
+	if (!IsSaving() && IsOkay())
+	{
+		live.mtvu.fakePackets = fake_packets;
+		live.curSize = saved.size;
+		live.curOffset = saved.cursor;
+		live.dmaRewind = saved.rewind;
+		live.gifTag = saved.tag;
+		live.gsPack = saved.packet;
+		live.state = saved.state;
+		live.ResetReadAmount();
+		live.gsPack.readAmount = 0;
+	}
 	return IsOkay();
 }
+
 
 bool SaveStateBase::gifFreeze()
 {
@@ -221,16 +304,17 @@ bool SaveStateBase::gifFreeze()
 	pxAssert(vu1Thread.IsDone());
 	MTGS::WaitGS();
 	if (!FreezeTag("Gif Unit"))
+	{
 		return false;
+	}
 
 	Freeze(mtvuMode);
 	Freeze(gifUnit.stat);
 	Freeze(gifUnit.gsSIGNAL);
 	Freeze(gifUnit.gsFINISH);
 	Freeze(gifUnit.lastTranType);
-	gifPathFreeze(GIF_PATH_1);
-	gifPathFreeze(GIF_PATH_2);
-	gifPathFreeze(GIF_PATH_3);
+	if (!gifPathFreeze(GIF_PATH_1) || !gifPathFreeze(GIF_PATH_2) || !gifPathFreeze(GIF_PATH_3))
+		return false;
 	if (!IsSaving())
 	{
 		if (mtvuMode != THREAD_VU1)

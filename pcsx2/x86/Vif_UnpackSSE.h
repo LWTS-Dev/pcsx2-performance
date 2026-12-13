@@ -70,18 +70,16 @@ class VifUnpackSSE_Simple : public VifUnpackSSE_Base
 	typedef VifUnpackSSE_Base _parent;
 
 public:
-	int curCycle;
-
-public:
-	VifUnpackSSE_Simple(bool usn_, bool domask_, int curCycle_);
+	VifUnpackSSE_Simple(bool usn_, bool domask_);
 	virtual ~VifUnpackSSE_Simple() = default;
+	void xUnpack(int upknum) const override;
 
-	virtual bool IsWriteProtectedOp() const { return false; }
-	virtual bool IsInputMasked() const { return false; }
-	virtual bool IsUnmaskedOp() const { return !doMask; }
+	bool IsWriteProtectedOp() const override { return false; }
+	bool IsInputMasked() const override { return false; }
+	bool IsUnmaskedOp() const override { return !doMask; }
 
 protected:
-	virtual void doMaskWrite(const xRegisterSSE& regX) const;
+	void doMaskWrite(const xRegisterSSE& regX) const override;
 };
 
 // --------------------------------------------------------------------------------------

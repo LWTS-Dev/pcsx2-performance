@@ -9,6 +9,7 @@
 #include "ps2/HwInternal.h"
 
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <string_view>
 
@@ -119,8 +120,14 @@ void DMACh::unsafeTransfer(tDMA_TAG* ptag)
 
 tDMA_TAG* DMACh::getAddr(u32 addr, u32 num, bool write)
 {
-	tDMA_TAG* ptr = dmaGetAddr(addr, write);
-	if (ptr == NULL)
+	u32 count = 1;
+	return reinterpret_cast<tDMA_TAG*>(getSpan(addr, num, write, count));
+}
+
+u8* DMACh::getSpan(u32 addr, u32 num, bool write, u32& count)
+{
+	u8* const ptr = dmaGetSpan(addr, write, count);
+	if (!ptr)
 	{
 		throwBusError("dmaGetAddr");
 		setDmacStat(num);
@@ -237,108 +244,96 @@ PCSX2_FORCE_INLINE tDMA_TAG* SPRdmaGetAddr(u32 addr, bool write)
 }
 
 // Note: Dma addresses are guaranteed to be aligned to 16 bytes (128 bits)
+static PCSX2_FORCE_INLINE u8* MapDmaSpan(u32 addr, bool write, u32& qwc)
+{
+	// Preserve the SPR selector in the comparison so main RAM needs one bounds check.
+	addr &= 0x9ffffff0u;
+	const u32 ram_size = Ps2MemSize::ExposedRam;
+	if (addr < ram_size) [[likely]]
+	{
+		qwc = std::min(qwc, (ram_size - addr) / 16u);
+		return &eeMem->Main[addr];
+	}
+	if ((addr & 0x80000000u) || (addr - 0x10000000u) < Ps2MemSize::Scratch)
+	{
+		const u32 offset = addr & (Ps2MemSize::Scratch - 1u);
+		qwc = std::min(qwc, (Ps2MemSize::Scratch - offset) / 16u);
+		return &eeMem->Scratch[offset];
+	}
+	if (addr < 0x10000000u)
+	{
+		constexpr u32 capacity = sizeof(eeMem->ZeroRead) / 16u;
+		qwc = std::min({qwc, capacity, (0x10000000u - addr) / 16u});
+		return write ? eeMem->ZeroWrite : eeMem->ZeroRead;
+	}
+
+	Console.Error("*PCSX2*: DMA error: %8.8x", addr);
+	qwc = 0;
+	return nullptr;
+}
+
+u8* dmaGetSpan(u32 addr, bool write, u32& qwc)
+{
+	return MapDmaSpan(addr, write, qwc);
+}
+
 PCSX2_RELEASE_INLINE tDMA_TAG* dmaGetAddr(u32 addr, bool write)
 {
-	// if (addr & 0xf) { DMA_LOG("*PCSX2*: DMA address not 128bit aligned: %8.8x", addr); }
-	if (DMA_TAG(addr).SPR)
-		return (tDMA_TAG*)&eeMem->Scratch[addr & 0x3ff0];
-
-	// FIXME: Why??? DMA uses physical addresses
-	addr &= 0x1ffffff0;
-
-	if (addr < Ps2MemSize::ExposedRam)
-	{
-		return (tDMA_TAG*)&eeMem->Main[addr];
-	}
-	else if (addr < 0x10000000)
-	{
-		return (tDMA_TAG*)(write ? eeMem->ZeroWrite : eeMem->ZeroRead);
-	}
-	else if (addr < 0x10004000)
-	{
-		// Secret scratchpad address for DMA = end of maximum main memory?
-		//Console.Warning("Writing to the scratchpad without the SPR flag set!");
-		return (tDMA_TAG*)&eeMem->Scratch[addr & 0x3ff0];
-	}
-	else
-	{
-		Console.Error("*PCSX2*: DMA error: %8.8x", addr);
-		return NULL;
-	}
+	u32 qwc = 1;
+	return reinterpret_cast<tDMA_TAG*>(MapDmaSpan(addr, write, qwc));
 }
 
 
-// Returns true if the DMA is enabled and executed successfully.  Returns false if execution
-// was blocked (DMAE or master DMA enabler).
-static bool QuickDmaExec(void (*func)(), u32 mem)
-{
-	bool ret = false;
-	DMACh& reg = (DMACh&)psHu32(mem);
-
-	if (reg.chcr.STR && dmacRegs.ctrl.DMAE && !psHu8(DMAC_ENABLER + 2))
-	{
-		func();
-		ret = true;
-	}
-
-	return ret;
-}
-
-
+// Starts deferred by DMAE or the master suspend bit.
 static tDMAC_QUEUE QueuedDMA(0);
-static u32 oldvalue = 0;
+
+u16 GetQueuedDMA()
+{
+	return QueuedDMA._u16 & 0x03ffu;
+}
+
+void RestoreQueuedDMA(u16 channels)
+{
+	QueuedDMA._u16 = channels & 0x03ffu;
+}
+
+static bool DmaEnabled()
+{
+	return dmacRegs.ctrl.DMAE && !(psHu32(DMAC_ENABLER) & DMAC_SUSPEND_MASK);
+}
 
 static void StartQueuedDMA()
 {
-	if (QueuedDMA.VIF0)
+	struct Channel
 	{
-		DMA_LOG("Resuming DMA for VIF0");
-		QueuedDMA.VIF0 = !QuickDmaExec(dmaVIF0, D0_CHCR);
-	}
-	if (QueuedDMA.VIF1)
+		u32 address;
+		void (*start)();
+	};
+	static constexpr Channel channels[] = {
+		{D0_CHCR, dmaVIF0}, {D1_CHCR, dmaVIF1}, {D2_CHCR, dmaGIF}, {D3_CHCR, dmaIPU0}, {D4_CHCR, dmaIPU1},
+		{D5_CHCR, dmaSIF0}, {D6_CHCR, dmaSIF1}, {D7_CHCR, dmaSIF2}, {D8_CHCR, dmaSPR0}, {D9_CHCR, dmaSPR1}};
+
+	// Preserve channel order. Consume each request before dispatch, so a
+	// callback can cancel a later channel or enqueue another transfer.
+	for (u32 pending = GetQueuedDMA(); pending; pending &= pending - 1)
 	{
-		DMA_LOG("Resuming DMA for VIF1");
-		QueuedDMA.VIF1 = !QuickDmaExec(dmaVIF1, D1_CHCR);
-	}
-	if (QueuedDMA.GIF)
-	{
-		DMA_LOG("Resuming DMA for GIF");
-		QueuedDMA.GIF = !QuickDmaExec(dmaGIF, D2_CHCR);
-	}
-	if (QueuedDMA.IPU0)
-	{
-		DMA_LOG("Resuming DMA for IPU0");
-		QueuedDMA.IPU0 = !QuickDmaExec(dmaIPU0, D3_CHCR);
-	}
-	if (QueuedDMA.IPU1)
-	{
-		DMA_LOG("Resuming DMA for IPU1");
-		QueuedDMA.IPU1 = !QuickDmaExec(dmaIPU1, D4_CHCR);
-	}
-	if (QueuedDMA.SIF0)
-	{
-		DMA_LOG("Resuming DMA for SIF0");
-		QueuedDMA.SIF0 = !QuickDmaExec(dmaSIF0, D5_CHCR);
-	}
-	if (QueuedDMA.SIF1)
-	{
-		DMA_LOG("Resuming DMA for SIF1");
-		QueuedDMA.SIF1 = !QuickDmaExec(dmaSIF1, D6_CHCR);
-	}
-	if (QueuedDMA.SIF2)
-	{
-		DMA_LOG("Resuming DMA for SIF2");
-		QueuedDMA.SIF2 = !QuickDmaExec(dmaSIF2, D7_CHCR);
-	}
-	if (QueuedDMA.SPR0)
-	{
-		DMA_LOG("Resuming DMA for SPR0");
-		QueuedDMA.SPR0 = !QuickDmaExec(dmaSPR0, D8_CHCR);
-	}
-	if (QueuedDMA.SPR1)
-	{
-		DMA_LOG("Resuming DMA for SPR1");
-		QueuedDMA.SPR1 = !QuickDmaExec(dmaSPR1, D9_CHCR);
+		if (!DmaEnabled())
+		{
+			break;
+		}
+		const u32 index = std::countr_zero(pending);
+		const u32 bit = 1u << index;
+		if (!(QueuedDMA._u16 & bit))
+		{
+			continue;
+		}
+		QueuedDMA._u16 &= static_cast<u16>(~bit);
+		const Channel& channel = channels[index];
+		if (psHu32(channel.address) & 0x100u)
+		{
+			DMA_LOG("Resuming DMA for %s", ChcrName(channel.address));
+			channel.start();
+		}
 	}
 }
 
@@ -402,15 +397,15 @@ static PCSX2_RELEASE_INLINE void DmaExec(void (*func)(), u32 mem, u32 value)
 	if (reg.chcr.STR && !reg.chcr.MOD && reg.qwc == 0)
 		reg.qwc = 0x10000;
 
-	if (reg.chcr.STR && dmacRegs.ctrl.DMAE && !psHu8(DMAC_ENABLER + 2))
+	if (reg.chcr.STR && DmaEnabled())
 	{
 		func();
 	}
 	else if (reg.chcr.STR)
 	{
 		//DevCon.Warning(L"32bit %s DMA Start while DMAC Disabled\n", ChcrName(mem));
-		QueuedDMA._u16 |= (1 << ChannelNumber(mem)); //Queue the DMA up to be started then the DMA's are Enabled and or the Suspend is lifted
-	} //else QueuedDMA._u16 &~= (1 << ChannelNumber(mem)); //
+		QueuedDMA._u16 |= static_cast<u16>(1u << ChannelNumber(mem));
+	}
 }
 
 template <uint page>
@@ -443,7 +438,7 @@ PCSX2_FORCE_INLINE bool dmacWrite32(u32 mem, mem32_t& value)
 	// to have finished before it writes the new information, otherwise the game breaks.
 	if (CHECK_DMABUSYHACK && (mem & 0xf0) && mem >= 0x10008000 && mem <= 0x1000E000)
 	{
-		if ((psHu32(mem & ~0xff) & 0x100) && dmacRegs.ctrl.DMAE && !psHu8(DMAC_ENABLER + 2))
+		if ((psHu32(mem & ~0xff) & 0x100) && DmaEnabled())
 		{
 			//DevCon.Warning("Gamefix: Write to DMA addr %x while STR is busy!", mem);
 			while (psHu32(mem & ~0xff) & 0x100)
@@ -681,10 +676,10 @@ PCSX2_FORCE_INLINE bool dmacWrite32(u32 mem, mem32_t& value)
 		case (DMAC_ENABLEW):
 		{
 			HW_LOG("DMAC_ENABLEW Write 32bit %lx", value);
-			oldvalue = psHu8(DMAC_ENABLEW + 2);
+			const u32 suspended = psHu32(DMAC_ENABLEW) & DMAC_SUSPEND_MASK;
 			psHu32(DMAC_ENABLEW) = value;
 			psHu32(DMAC_ENABLER) = value;
-			if (((oldvalue & 0x1) == 1) && (((value >> 16) & 0x1) == 0))
+			if (suspended && !(value & DMAC_SUSPEND_MASK))
 			{
 				if (!QueuedDMA.empty())
 					StartQueuedDMA();

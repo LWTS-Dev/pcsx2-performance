@@ -63,13 +63,9 @@ static_assert(sizeof(microRegInfo) == 96, "microRegInfo was not 96 bytes");
 struct microProgram;
 struct microJumpCache
 {
-	microJumpCache()
-		: prog(NULL)
-		, x86ptrStart(NULL)
-	{
-	}
-	microProgram* prog; // Program to which the entry point below is part of
-	void* x86ptrStart; // Start of code (Entry point for block)
+	static constexpr u32 EntryCount = 16;
+	microProgram* prog = nullptr;
+	void* x86ptrStart = nullptr;
 };
 
 struct alignas(16) microBlock
@@ -77,7 +73,7 @@ struct alignas(16) microBlock
 	microRegInfo pState; // Detailed State of Pipeline
 	microRegInfo pStateEnd; // Detailed State of Pipeline at End of Block (needed by JR/JALR opcodes)
 	u8* x86ptrStart; // Start of code (Entry point for block)
-	microJumpCache* jumpCache; // Will point to an array of entry points of size [16k/8] if block ends in JR/JALR
+	microJumpCache* jumpCache; // Allocated only for indirect jumps.
 };
 
 struct microTempRegInfo
@@ -260,32 +256,29 @@ protected:
 			{
 				xMOVDZX(reg, xRegister32(i));
 				if (!_XYZWss(xyzw))
+				{
 					xSHUF.PS(reg, reg, 0);
+				}
 
 				return;
 			}
 		}
 
-		xMOVSSZX(reg, ptr32[&getVI(REG_I)]);
-		if (!_XYZWss(xyzw))
-			xSHUF.PS(reg, reg, 0);
-	}
-
-	int findFreeRegRec(int startIdx)
-	{
-		for (int i = startIdx; i < xmmTotal; i++)
+		// VI slots are aligned 16-byte records. A memory shuffle broadcasts
+		// the low word directly without interpreting the padding as data.
+		static_assert(sizeof(REG_VI) == 16 && offsetof(VURegs, VI) % 16 == 0);
+		if (_XYZWss(xyzw))
 		{
-			if (!xmmMap[i].isNeeded)
-			{
-				int x = findFreeRegRec(i + 1);
-				if (x == -1)
-					return i;
-				return ((xmmMap[i].count < xmmMap[x].count) ? i : x);
-			}
+			xMOVSSZX(reg, ptr32[&getVI(REG_I)]);
 		}
-		return -1;
+		else
+		{
+			xPSHUF.D(reg, ptr128[&getVI(REG_I)], 0);
+		}
 	}
 
+	// Prefer the first free temporary. On a spill, keep the highest
+	// register index on equal ages, matching the old recursive search.
 	int findFreeReg(int vfreg)
 	{
 		if (regAllocCOP2)
@@ -293,48 +286,53 @@ protected:
 			return _allocVFtoXMMreg(vfreg, 0);
 		}
 
+		int oldest = -1;
 		for (int i = 0; i < xmmTotal; i++)
 		{
-			if (!xmmMap[i].isNeeded && (xmmMap[i].VFreg < 0))
+			const microMapXMM& slot = xmmMap[i];
+			if (slot.isNeeded)
 			{
-				return i; // Reg is not needed and was a temp reg
+				continue;
+			}
+			if (slot.VFreg < 0)
+			{
+				return i;
+			}
+			if (oldest < 0 || slot.count <= xmmMap[oldest].count)
+			{
+				oldest = i;
 			}
 		}
-		int x = findFreeRegRec(0);
-		pxAssertMsg(x >= 0, "microVU register allocation failure!");
-		return x;
-	}
-
-	int findFreeGPRRec(int startIdx)
-	{
-		for (int i = startIdx; i < gprTotal; i++)
-		{
-			if (gprMap[i].usable && !gprMap[i].isNeeded)
-			{
-				int x = findFreeGPRRec(i + 1);
-				if (x == -1)
-					return i;
-				return ((gprMap[i].count < gprMap[x].count) ? i : x);
-			}
-		}
-		return -1;
+		pxAssertMsg(oldest >= 0, "microVU register allocation failure!");
+		return oldest;
 	}
 
 	int findFreeGPR(int vireg)
 	{
 		if (regAllocCOP2)
+		{
 			return _allocX86reg(X86TYPE_VIREG, vireg, MODE_COP2);
+		}
 
+		int oldest = -1;
 		for (int i = 0; i < gprTotal; i++)
 		{
-			if (gprMap[i].usable && !gprMap[i].isNeeded && (gprMap[i].VIreg < 0))
+			const microMapGPR& slot = gprMap[i];
+			if (!slot.usable || slot.isNeeded)
 			{
-				return i; // Reg is not needed and was a temp reg
+				continue;
+			}
+			if (slot.VIreg < 0)
+			{
+				return i;
+			}
+			if (oldest < 0 || slot.count <= gprMap[oldest].count)
+			{
+				oldest = i;
 			}
 		}
-		int x = findFreeGPRRec(0);
-		pxAssertMsg(x >= 0, "microVU register allocation failure!");
-		return x;
+		pxAssertMsg(oldest >= 0, "microVU register allocation failure!");
+		return oldest;
 	}
 
 	void writeVIBackup(const xRegisterInt& reg);
@@ -361,62 +359,50 @@ public:
 		reset(false);
 	}
 
-	// Fully resets the regalloc by clearing all cached data
-	void reset(bool cop2mode)
+private:
+	void setAllocationMode(bool cop2mode)
 	{
-		// we run this at the of cop2, so don't free fprs
-		regAllocCOP2 = false;
-
-		for (int i = 0; i < xmmTotal; i++)
-			clearReg(i);
-		for (int i = 0; i < gprTotal; i++)
-			clearGPR(i);
-
 		counter = 0;
 		regAllocCOP2 = cop2mode;
 		pxmmregs = cop2mode ? xmmregs : nullptr;
+		gprMap[RTEXTPTR.GetId()].usable = !xGetTextPtr();
+		gprMap[RFASTMEMBASE.GetId()].usable = !cop2mode || !CHECK_FASTMEM;
+	}
 
-		if (cop2mode)
+public:
+	// Import live EE mappings while clearing stale allocation state. A reset
+	// must not release any register owned by the EE allocator.
+	void reset(bool cop2mode)
+	{
+		setAllocationMode(cop2mode);
+		for (int i = 0; i < xmmTotal; i++)
 		{
-			for (int i = 0; i < xmmTotal; i++)
+			if (cop2mode && pxmmregs[i].inuse && pxmmregs[i].type == XMMTYPE_VFREG && pxmmregs[i].reg >= 0)
 			{
-				if (!pxmmregs[i].inuse || pxmmregs[i].type != XMMTYPE_VFREG)
-					continue;
-
-				// we shouldn't have any temp registers in here.. except for PQ, which
-				// isn't allocated here yet.
-				// pxAssertRel(fprregs[i].reg >= 0, "Valid full register preserved");
-				if (pxmmregs[i].reg >= 0)
-				{
-					MVURALOG("Preserving VF reg %d in host reg %d across instruction\n", pxmmregs[i].reg, i);
-					pxAssert(pxmmregs[i].reg >= 0);
-					pxmmregs[i].needed = false;
-					xmmMap[i].isNeeded = false;
-					xmmMap[i].VFreg = pxmmregs[i].reg;
-					xmmMap[i].xyzw = ((pxmmregs[i].mode & MODE_WRITE) != 0) ? 0xf : 0x0;
-				}
+				pxmmregs[i].needed = false;
+				const int dirty = (pxmmregs[i].mode & MODE_WRITE) ? 0xf : 0;
+				xmmMap[i] = {pxmmregs[i].reg, dirty, 0, false, false};
 			}
-
-			for (int i = 0; i < gprTotal; i++)
+			else
 			{
-				if (!x86regs[i].inuse || x86regs[i].type != X86TYPE_VIREG)
-					continue;
-
-				// pxAssertRel(armregs[i].reg >= 0, "Valid full register preserved");
-				if (x86regs[i].reg >= 0)
-				{
-					MVURALOG("Preserving VI reg %d in host reg %d across instruction\n", x86regs[i].reg, i);
-					x86regs[i].needed = false;
-					gprMap[i].isNeeded = false;
-					gprMap[i].isZeroExtended = false;
-					gprMap[i].VIreg = x86regs[i].reg;
-					gprMap[i].dirty = ((x86regs[i].mode & MODE_WRITE) != 0);
-				}
+				xmmMap[i] = {-1, 0, 0, false, false};
 			}
 		}
 
-		gprMap[RTEXTPTR.GetId()].usable = !xGetTextPtr();
-		gprMap[RFASTMEMBASE.GetId()].usable = !cop2mode || !CHECK_FASTMEM;
+		for (int i = 0; i < gprTotal; i++)
+		{
+			const bool usable = gprMap[i].usable;
+			if (cop2mode && x86regs[i].inuse && x86regs[i].type == X86TYPE_VIREG && x86regs[i].reg >= 0)
+			{
+				x86regs[i].needed = false;
+				const bool dirty = (x86regs[i].mode & MODE_WRITE) != 0;
+				gprMap[i] = {x86regs[i].reg, 0, false, dirty, false, usable};
+			}
+			else
+			{
+				gprMap[i] = {-1, 0, false, false, false, usable};
+			}
+		}
 	}
 
 	int getXmmCount()
@@ -530,7 +516,7 @@ public:
 		}
 	}
 
-	void flushPartialForCOP2()
+	void finishCOP2()
 	{
 		for (int i = 0; i < xmmTotal; i++)
 		{
@@ -558,8 +544,18 @@ public:
 		{
 			microMapGPR& clear = gprMap[i];
 			if (clear.VIreg < 0)
+			{
 				clearGPR(i);
+			}
+			else
+			{
+				// Leave the EE's cached VI mapping intact and preserve host
+				// register availability, just as reset(false) would.
+				clear = {-1, 0, false, false, false, clear.usable};
+			}
 		}
+
+		setAllocationMode(false);
 	}
 
 	void TDwritebackAll()
@@ -698,6 +694,32 @@ public:
 		}
 	}
 
+	// A three-component microprogram result normally spills in two stores.
+	// Merge the untouched lane once so subsequent reads can use the vector
+	// without a partial store followed by a full-width reload.
+	void finishPartialVF(const xmm& reg)
+	{
+		microMapXMM& map = xmmMap[reg.Id];
+		const bool vector = map.VFreg > 0 && map.VFreg < 32;
+		const bool three_components = map.xyzw == 7 || map.xyzw == 11 || map.xyzw == 13 || map.xyzw == 14;
+		if (vector && (regAllocCOP2 ? EEINST_VFUSEDTEST(map.VFreg) : three_components))
+		{
+			// Single-component instructions leave the result in lane zero.
+			if (map.xyzw == 1 || map.xyzw == 2 || map.xyzw == 4)
+			{
+				xPSHUF.D(reg, reg, 0);
+			}
+			xBLEND.PS(reg, ptr128[&getVF(map.VFreg)], mVULaneMask[map.xyzw ^ 0xf]);
+			map.xyzw = 0xf;
+			map.isZero = false;
+			updateCOP2AllocState(reg.Id);
+		}
+		else
+		{
+			writeBackReg(reg);
+		}
+	}
+
 	// Use this when done using the allocated register, it clears its "Needed" status.
 	// The register that was written to, should be cleared before other registers are cleared.
 	// This is to guarantee proper merging between registers... When a written-to reg is cleared,
@@ -715,6 +737,8 @@ public:
 		{
 			if (clear.VFreg > 0)
 			{
+				// A result computed from VF00 no longer has its known input range.
+				clear.isZero = false;
 				int mergeRegs = 0;
 				if (clear.xyzw < 0xf) // Try to merge partial writes
 					mergeRegs = 1;
@@ -732,6 +756,7 @@ public:
 						if (mergeRegs == 1)
 						{
 							mVUmergeRegs(xmm(i), reg, clear.xyzw, true);
+							mapI.isZero = false;
 							mapI.xyzw = 0xf;
 							mapI.count = counter;
 							mergeRegs = 2;
@@ -743,8 +768,8 @@ public:
 				}
 				if (mergeRegs == 2) // Clear Current Reg if Merged
 					clearReg(reg);
-				else if (mergeRegs == 1) // Write Back Partial Writes if couldn't merge
-					writeBackReg(reg);
+				else if (mergeRegs == 1)
+					finishPartialVF(reg);
 			}
 			else
 				clearReg(reg); // If Reg was temp or vf0, then invalidate itself
@@ -765,9 +790,21 @@ public:
 	// To load a temp reg use the default param values, vfLoadReg = -1 and vfWriteReg = -1.
 	// To load a full reg which won't be modified and you want cached, specify vfLoadReg >= 0 and vfWriteReg = -1
 	// To load a reg which you don't want written back or cached, specify vfLoadReg >= 0 and vfWriteReg = 0
+	template <int Shuffle = -1>
 	const xmm& allocReg(int vfLoadReg = -1, int vfWriteReg = -1, int xyzw = 0, bool cloneWrite = true)
 	{
-		//DevCon.WriteLn("vfLoadReg = %02d, vfWriteReg = %02d, xyzw = %x, clone = %d",vfLoadReg,vfWriteReg,xyzw,(int)cloneWrite);
+		if constexpr (Shuffle >= 0)
+		{
+			// Cross products permute XYZ, leaving W untouched. Preserve the
+			// scalar load convention for unusual single-component masks.
+			pxAssert(vfLoadReg >= 0 && vfLoadReg < 32 && vfWriteReg >= 0 && cloneWrite);
+			if (xyzw == 1 || xyzw == 2 || xyzw == 4 || xyzw == 8)
+			{
+				const xmm& result = allocReg<>(vfLoadReg, vfWriteReg, xyzw);
+				xPSHUF.D(result, result, Shuffle);
+				return result;
+			}
+		}
 		counter++;
 		if (vfLoadReg >= 0) // Search For Cached Regs
 		{
@@ -787,7 +824,9 @@ public:
 							const xmm& xmmZ = xmm::GetInstance(z);
 							writeBackReg(xmmZ);
 
-							if (xyzw == 4)
+							if constexpr (Shuffle >= 0)
+								xPSHUF.D(xmmZ, xmmI, Shuffle);
+							else if (xyzw == 4)
 								xPSHUF.D(xmmZ, xmmI, 1);
 							else if (xyzw == 2)
 								xPSHUF.D(xmmZ, xmmI, 2);
@@ -830,6 +869,8 @@ public:
 		{
 			if ((vfLoadReg == 0) && !(xyzw & 1))
 				xPXOR(xmmX, xmmX);
+			else if constexpr (Shuffle >= 0)
+				xPSHUF.D(xmmX, ptr128[&getVF(vfLoadReg)], Shuffle);
 			else if (vfLoadReg == 33)
 				loadIreg(xmmX, xyzw);
 			else if (vfLoadReg == 32)
@@ -857,6 +898,28 @@ public:
 		xmmMap[x].isNeeded = true;
 		updateCOP2AllocState(x);
 		return xmmX;
+	}
+
+	// Full writes can reuse the destination once every input has
+	// been reserved. Partial updates still need the old lanes.
+	const xmm& allocOverwriteVF(int dest, int mask)
+	{
+		if (!regAllocCOP2 && dest > 0 && mask == 0xf)
+		{
+			for (int i = 0; i < xmmTotal; ++i)
+			{
+				microMapXMM& slot = xmmMap[i];
+				if (slot.VFreg == dest && !slot.isNeeded)
+				{
+					slot.count = ++counter;
+					slot.xyzw = 0xf;
+					slot.isNeeded = true;
+					slot.isZero = false;
+					return xmm::GetInstance(i);
+				}
+			}
+		}
+		return allocReg(-1, dest, mask);
 	}
 
 	void clearGPR(const xRegisterInt& reg) { clearGPR(reg.GetId()); }
@@ -1019,18 +1082,30 @@ public:
 
 							writeBackReg(gprX, true);
 
-							// writeReg not cached, needs backing up
-							if (backup && gprMap[x].VIreg != viWriteReg)
+							const bool save_dest = backup && gprMap[x].VIreg != viWriteReg;
+							if (save_dest)
 							{
 								xMOVZX(gprX, ptr16[&getVI(viWriteReg)]);
 								writeVIBackup(gprX);
 								backup = false;
 							}
 
-							if (zext_if_dirty)
+							// Under pressure the chosen victim can be the source.
+							// The backup load then replaced its value, but the spill
+							// above made the architectural low word current.
+							if (save_dest && x == i)
+							{
+								xMOVZX(gprX, ptr16[&getVI(viLoadReg)]);
+							}
+							else if (zext_if_dirty)
+							{
 								xMOVZX(gprX, xRegister16(i));
+							}
 							else
+							{
 								xMOV(gprX, xRegister32(i));
+							}
+							gprMap[x].count = this_counter;
 							gprMap[x].isZeroExtended = zext_if_dirty;
 							MVURALOG("  clone write %d in %d to %d for %d\n", viLoadReg, i, x, viWriteReg);
 							std::swap(x, i);

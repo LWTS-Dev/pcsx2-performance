@@ -22,29 +22,9 @@ PCSX2_FORCE_INLINE void vif1FLUSH()
 	}
 }
 
-void vif1TransferToMemory()
+static void vif1TransferToMemory()
 {
-	u128* pMem = (u128*)dmaGetAddr(vif1ch.madr, false);
-
-	// VIF from gsMemory
-	if (pMem == nullptr)
-	{ // Is vif0ptag empty?
-		Console.WriteLn("Vif1 Tag BUSERR");
-		dmacRegs.stat.BEIS = true; // Bus Error
-		vif1Regs.stat.FQC = 0;
-
-		vif1ch.qwc = 0;
-		vif1.done = true;
-		CPU_INT(DMAC_VIF1, 0);
-		return; // An error has occurred.
-	}
-
-	// MTGS concerns:  The MTGS is inherently disagreeable with the idea of downloading
-	// stuff from the GS.  The *only* way to handle this case safely is to flush the GS
-	// completely and execute the transfer there-after.
-	//Console.Warning("Real QWC %x", vif1ch.qwc);
-	const u32 size = std::min(vif1.GSLastDownloadSize, (u32)vif1ch.qwc);
-	//const u128* pMemEnd  = vif1.GSLastDownloadSize + pMem;
+	const u32 size = std::min(vif1.GSLastDownloadSize, vif1ch.qwc);
 
 #ifdef PCSX2_DEVBUILD
 	if (size)
@@ -60,48 +40,48 @@ void vif1TransferToMemory()
 	}
 #endif
 
-	MTGS::InitAndReadFIFO(reinterpret_cast<u8*>(pMem), size);
-	//	pMem += size;
-
-	//Some games such as Alex Ferguson's Player Manager 2001 reads less than GSLastDownloadSize by VIF then reads the remainder by FIFO
-	//Clearing the memory is clearing memory it shouldn't be and kills it.
-	//The only scenario where this could be used is the transfer size really is less than QWC, not the other way around as it was doing
-	//That said, I think this is pointless and a waste of cycles and could cause more problems than good. We will alert this situation below anyway.
-	/*if (vif1.GSLastDownloadSize < vif1ch.qwc) {
-		if (pMem < pMemEnd) {
-			DevCon.Warning("GS Transfer < VIF QWC, Clearing end of space GST %x QWC %x", vif1.GSLastDownloadSize, (u32)vif1ch.qwc);
-
-			__m128 zeroreg = _mm_setzero_ps();
-			do {
-				_mm_store_ps((float*)pMem, zeroreg);
-			} while (++pMem < pMemEnd);
+	// A download can cross a RAM boundary or wrap scratchpad. Keep the
+	// VIF count current so unsynchronized reads resume at the next pixel.
+	u32 remaining = size;
+	do
+	{
+		u32 count = remaining;
+		u8* const destination = dmaGetSpan(vif1ch.madr, true, count);
+		if (!destination)
+		{
+			Console.WriteLn("Vif1 Tag BUSERR");
+			dmacRegs.stat.BEIS = true;
+			vif1Regs.stat.FQC = 0;
+			vif1ch.qwc = 0;
+			vif1.done = true;
+			CPU_INT(DMAC_VIF1, 0);
+			return;
 		}
-	}*/
+
+		if (count != 0)
+		{
+			MTGS::InitAndReadFIFO(destination, count);
+		}
+		vif1ch.madr += count * 16u;
+		vif1ch.qwc -= count;
+		vif1.GSLastDownloadSize -= count;
+		remaining -= count;
+	} while (remaining != 0);
 
 	if (DmaProfile::enabled)
+	{
 		DmaProfile::Payload(dmacRegs.ctrl.MFD == MFD_VIF1 ? DMAC_MFIFO_VIF : DMAC_VIF1, size * 16);
-	g_vif1Cycles += EmuConfig.Speedhacks.GraphicsDmaCycles(size * BIAS);
-	vif1ch.madr += size * 16; // mgs3 scene changes
-	if (vif1.GSLastDownloadSize >= vif1ch.qwc)
-	{
-		vif1.GSLastDownloadSize -= vif1ch.qwc;
-		vif1Regs.stat.FQC = std::min((u32)16, vif1.GSLastDownloadSize);
-		vif1ch.qwc = 0;
 	}
-	else
+	g_vif1Cycles += EmuConfig.Speedhacks.GraphicsDmaCycles(size * BIAS);
+	vif1Regs.stat.FQC = std::min(16u, vif1.GSLastDownloadSize);
+	if (vif1ch.qwc != 0)
 	{
-		vif1Regs.stat.FQC = 0;
-		vif1ch.qwc -= vif1.GSLastDownloadSize;
-		vif1.GSLastDownloadSize = 0;
-		//This could be potentially bad and cause hangs. I guess we will find out.
 		DevCon.Warning("QWC left on VIF FIFO Reverse");
 	}
 }
 
 bool _VIF1chain()
 {
-	u32* pMem;
-
 	if (vif1ch.qwc == 0)
 	{
 		vif1.inprogress &= ~1;
@@ -118,7 +98,8 @@ bool _VIF1chain()
 		return true;
 	}
 
-	pMem = (u32*)dmaGetAddr(vif1ch.madr, !vif1ch.chcr.DIR);
+	u32 count = vif1ch.qwc;
+	u32* const pMem = reinterpret_cast<u32*>(dmaGetSpan(vif1ch.madr, !vif1ch.chcr.DIR, count));
 	if (pMem == nullptr)
 	{
 		vif1.cmd = 0;
@@ -130,10 +111,8 @@ bool _VIF1chain()
 	VIF_LOG("VIF1chain size=%d, madr=%lx, tadr=%lx",
 		vif1ch.qwc, vif1ch.madr, vif1ch.tadr);
 
-	if (vif1.irqoffset.enabled)
-		return VIF1transfer(pMem + vif1.irqoffset.value, vif1ch.qwc * 4 - vif1.irqoffset.value, false);
-	else
-		return VIF1transfer(pMem, vif1ch.qwc * 4, false);
+	const u32 offset = vif1.irqoffset.enabled ? vif1.irqoffset.value : 0;
+	return VIF1transfer(pMem + offset, static_cast<int>(count * 4 - offset), false);
 }
 
 PCSX2_FORCE_INLINE void vif1SetupTransfer()

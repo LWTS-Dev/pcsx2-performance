@@ -27,6 +27,7 @@
 #include "SIO/Sio2.h"
 #include "SPU2/spu2.h"
 #include "SaveState.h"
+#include "Sif.h"
 #include "StateWrapper.h"
 #include "USB/USB.h"
 #include "VMManager.h"
@@ -71,18 +72,30 @@ static void PostLoadPrep(bool rebuilt_memory_map)
 {
 	DmaProfile::Reset();
 	resetCache();
-	//	WriteCP0Status(cpuRegs.CP0.n.Status.val);
+	// The legacy PFN table was serialized independently of the TLB slots.
+	// Discard its count before removing mappings from the previous VM.
+	cachedTlbs.count = 0;
+	// Slots can trade virtual pages across a load. Retire all old ranges
+	// before installing any new ones so a later unmap cannot erase one.
+	if (!rebuilt_memory_map)
+	{
+		for (int i = 0; i < 48; i++)
+		{
+			if (s_tlb_backup[i] != tlb[i])
+			{
+				UnmapTLB(s_tlb_backup[i], i);
+			}
+		}
+	}
 	for (int i = 0; i < 48; i++)
 	{
-		if (rebuilt_memory_map)
-			MapTLB(tlb[i], i);
-		else if (s_tlb_backup[i] != tlb[i])
+		if (rebuilt_memory_map || s_tlb_backup[i] != tlb[i])
 		{
-			UnmapTLB(s_tlb_backup[i], i);
 			MapTLB(tlb[i], i);
 		}
 	}
 
+	RebuildCachedTLBs();
 	if (EmuConfig.Gamefixes.GoemonTlbHack)
 		GoemonPreloadTlb();
 	CBreakPoints::SetSkipFirst(BREAKPOINT_EE, 0);
@@ -299,6 +312,18 @@ bool SaveStateBase::FreezeInternals(Error* error)
 	if (!FreezeTag("EE-Subsystems"))
 		return false;
 
+	// STR alone cannot distinguish a deferred start from a running channel.
+	// Legacy states must never inherit requests from the preceding VM.
+	u16 queued_dma = IsSaving() ? GetQueuedDMA() : 0;
+	if (m_version & STATE_HAS_QUEUED_DMA)
+	{
+		Freeze(queued_dma);
+	}
+	if (!IsSaving())
+	{
+		RestoreQueuedDMA(queued_dma);
+	}
+
 	bool okay = rcntFreeze();
 	okay = okay && memFreeze(error);
 	okay = okay && gsFreeze();
@@ -414,9 +439,10 @@ bool SaveStateBase::FreezeInternals(Error* error)
 // --------------------------------------------------------------------------------------
 // uncompressed to/from memory state saves implementation
 
-memSavingState::memSavingState(VmStateBuffer& save_to)
+memSavingState::memSavingState(VmStateBuffer& save_to, u32 version)
 	: SaveStateBase(save_to)
 {
+	m_version = version;
 }
 
 // Saving of state data
@@ -816,6 +842,36 @@ public:
 	bool IsRequired() const override { return true; }
 };
 
+class SavestateEntry_VoiceBlocks final : public BaseSavestateEntry
+{
+public:
+	const char* GetFilename() const override { return "SPU2-Voices-v1.bin"; }
+	bool IsRequired() const override { return false; }
+
+	bool FreezeIn(zip_file_t* zf) const override
+	{
+		if (!zf)
+		{
+			return true;
+		}
+		SPU2::VoiceBlocksV1 blocks;
+		if (zip_fread(zf, &blocks, sizeof(blocks)) != static_cast<zip_int64_t>(sizeof(blocks)))
+		{
+			return false;
+		}
+		SPU2::LoadVoiceBlocks(blocks);
+		return true;
+	}
+
+	bool FreezeOut(SaveStateBase& writer) const override
+	{
+		SPU2::VoiceBlocksV1 blocks;
+		SPU2::SaveVoiceBlocks(blocks);
+		writer.Freeze(blocks);
+		return writer.IsOkay();
+	}
+};
+
 class SavestateEntry_USB final : public BaseSavestateEntry
 {
 public:
@@ -926,6 +982,7 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_VU0prog),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_VU1prog),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_SPU2),
+	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_VoiceBlocks),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_USB),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_PAD),
 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_GS),
@@ -1001,14 +1058,16 @@ std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
 {
 	std::unique_ptr<ArchiveEntryList> destlist = std::make_unique<ArchiveEntryList>(
 		g_SaveVersion | (EmuConfig.Cpu.EnhancedHardware ? STATE_HAS_GUEST_HARDWARE : 0u) |
-		(cdr.Readed == 1 ? STATE_HAS_PS1_CD_CURSOR : 0u));
+		(cdr.Readed == 1 ? STATE_HAS_PS1_CD_CURSOR : 0u) |
+		(GetQueuedDMA() ? STATE_HAS_QUEUED_DMA : 0u) |
+		((sif2.fifo.size || sif2.ee.busy || sif2.iop.busy || sif2.iop.end || sif2.ee.end) ? STATE_HAS_SIF2 : 0u));
 	// Reserve guest RAM and room for device state before copying either memory bank.
 	// PrepBlock grows the buffer if a device needs more space.
 	auto& buffer = destlist->GetBuffer();
 	buffer.reserve(static_cast<size_t>(Ps2MemSize::ExposedRam) + Ps2MemSize::ExposedIopRam + Size16MiB);
 	buffer.resize(Size1MiB);
 
-	memSavingState saveme(buffer);
+	memSavingState saveme(buffer, destlist->save_version);
 	ArchiveEntry internals(EntryFilename_InternalStructures);
 	internals.SetDataIndex(saveme.GetCurrentPos());
 

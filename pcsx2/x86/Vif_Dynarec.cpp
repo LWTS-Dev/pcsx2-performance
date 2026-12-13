@@ -3,6 +3,8 @@
 
 #include "Vif_UnpackSSE.h"
 #include "MTVU.h"
+#include "GS/MultiISA.h"
+#include <immintrin.h>
 #include "common/Perf.h"
 #include "common/StringUtil.h"
 
@@ -39,13 +41,6 @@ PCSX2_FORCE_INLINE void makeMergeMask(u32& x)
 {
 	x = ((x & 0x40) >> 6) | ((x & 0x10) >> 3) | (x & 4) | ((x & 1) << 3);
 }
-
-#ifdef _WIN32
-PCSX2_FORCE_INLINE void makeMergeMaskAllColumns(u32& x)
-{
-	x = ((x & 0x40404040) >> 6) | ((x & 0x10101010) >> 3) | (x & 0x04040404) | ((x & 0x01010101) << 3);
-}
-#endif
 
 PCSX2_FORCE_INLINE void VifUnpackSSE_Dynarec::SetMasks(int cS) const
 {
@@ -284,17 +279,20 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 	VIF_LOG("Compiling new block, unpack number %x, mode %x, masking %x, vNum %x", upkNum, doMode, doMask, vNum);
 
 	pxAssume(vCL == 0);
-	xLoadFarAddr(vifPtr, &MTVU_VifX);
 
 	// Need a zero register for V2_32/V3 unpacks.
 	const bool needXmmZero = (upkNum >= 8 && upkNum <= 10) || upkNum == 4;
 
-#ifdef _WIN32
-	// See SetMasks()
+	// Only row, column and mode operations access the VIF state.
 	const u32 m0 = vB.mask;
-	u32 m3 = ((m0 & 0xaaaaaaaa) >> 1) & ~m0;
-	u32 m2 = (m0 & 0x55555555) & (~m0 >> 1);
+	const u32 m3 = ((m0 & 0xaaaaaaaa) >> 1) & ~m0;
+	const u32 m2 = (m0 & 0x55555555) & (~m0 >> 1);
+	if (doMode || m2 || m3)
+	{
+		xLoadFarAddr(vifPtr, &MTVU_VifX);
+	}
 
+#ifdef _WIN32
 	int regsUsed = 2;
 	// Allocate column registers
 	if (doMask && m3)
@@ -330,16 +328,8 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 		regsUsed++;
 	}
 
-	// see doMaskWrite()
-	u32 m4 = (m0 & ~((m3 << 1) | m2)) & 0x55555555;
-	makeMergeMaskAllColumns(m2);
-	makeMergeMaskAllColumns(m3);
-	makeMergeMaskAllColumns(m4);
-	const u32 m5 = ~(m2 | m3 | m4) & 0x0f0f0f0f;
-
-	// Allocate temp register
-	if (doMode && (doMode != 3) &&
-		doMask && m5 != 0x0f0f0f0f)
+	// Every nonzero selector replaces or protects an input lane.
+	if (doMode && doMode != 3 && doMask && m0 != 0)
 	{
 		tmpReg = xRegisterSSE(regsUsed);
 		if (regsUsed - 6 >= 0)
@@ -458,21 +448,7 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 	xRET();
 }
 
-static u16 dVifComputeLength(uint cl, uint wl, u8 num, bool isFill)
-{
-	uint length = (num > 0) ? (num * 16) : 4096; // 0 = 256
-
-	if (!isFill)
-	{
-		const uint skipSize = (cl - wl) * 16;
-		const uint blocks = (num + (wl - 1)) / wl; //Need to round up num's to calculate skip size correctly.
-		length += (blocks - 1) * skipSize;
-	}
-
-	return std::min(length, 0xFFFFu);
-}
-
-_vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
+_vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block)
 {
 	nVifStruct& v = nVif[idx];
 
@@ -489,7 +465,6 @@ _vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
 	xSetPtr(v.recWritePtr);
 
 	block.startPtr = (uptr)xGetAlignedCallTarget();
-	block.length = dVifComputeLength(block.cl, block.wl, block.num, isFill);
 	v.vifBlocks.add(block);
 
 	VifUnpackSSE_Dynarec(v, block).CompileRoutine();
@@ -500,61 +475,160 @@ _vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
 	return &block;
 }
 
+// Replicate S as XXXX and V2 as XYXY before widening. Unlike V3, these
+// layouts never consume a component from the next vector.
+template <int Components, bool Halfword>
+static PCSX2_FORCE_INLINE __m128i LoadVifGroup(const u8* src, bool pair)
+{
+	constexpr u32 bytes = Components * (Halfword ? 2u : 1u);
+	__m128i value = _mm_setzero_si128();
+	if (pair)
+	{
+		std::memcpy(&value, src, 2 * bytes);
+	}
+	else
+	{
+		std::memcpy(&value, src, bytes);
+	}
+
+	if constexpr (Components == 1 && Halfword)
+	{
+		return _mm_shuffle_epi8(value, _mm_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3));
+	}
+	if constexpr (Components == 1)
+	{
+		return _mm_shuffle_epi8(value, _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1));
+	}
+	if constexpr (Components == 2 && Halfword)
+	{
+		return _mm_unpacklo_epi32(value, value);
+	}
+	if constexpr (Components == 2)
+	{
+		return _mm_unpacklo_epi16(value, value);
+	}
+	return value;
+}
+
+template <int Components, bool Halfword, bool Unsigned>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+static PCSX2_NOINLINE void ExpandVifPairs(u8* dest, const u8* src, u32 count)
+{
+	constexpr u32 bytes = Components * (Halfword ? 2u : 1u);
+	while (count >= 2)
+	{
+		const __m128i v = LoadVifGroup<Components, Halfword>(src, true);
+		__m256i pair;
+		if constexpr (Halfword)
+		{
+			pair = Unsigned ? _mm256_cvtepu16_epi32(v) : _mm256_cvtepi16_epi32(v);
+		}
+		else
+		{
+			pair = Unsigned ? _mm256_cvtepu8_epi32(v) : _mm256_cvtepi8_epi32(v);
+		}
+		_mm256_storeu_si256(reinterpret_cast<__m256i*>(dest), pair);
+		src += bytes * 2;
+		dest += 32;
+		count -= 2;
+	}
+	if (count)
+	{
+		// Never read into the following command or across a packet boundary.
+		__m128i v = LoadVifGroup<Components, Halfword>(src, false);
+		if constexpr (Halfword)
+		{
+			v = Unsigned ? _mm_cvtepu16_epi32(v) : _mm_cvtepi16_epi32(v);
+		}
+		else
+		{
+			v = Unsigned ? _mm_cvtepu8_epi32(v) : _mm_cvtepi8_epi32(v);
+		}
+		_mm_store_si128(reinterpret_cast<__m128i*>(dest), v);
+	}
+}
+
+using VifExpansion = void (*)(u8*, const u8*, u32);
+
+template <int Components>
+static PCSX2_FORCE_INLINE VifExpansion SelectVifExpansion(bool halfword, bool zero_extend)
+{
+	if (halfword)
+	{
+		return zero_extend ? ExpandVifPairs<Components, true, true> : ExpandVifPairs<Components, true, false>;
+	}
+	return zero_extend ? ExpandVifPairs<Components, false, true> : ExpandVifPairs<Components, false, false>;
+}
+
+static PCSX2_FORCE_INLINE bool CanExpandVifPairs(const nVifBlock& block, u32 count, u32 capacity)
+{
+	const u32 format = static_cast<u32>(block.upkType) & 15u;
+	const u32 type = format & 3u;
+	if (type - 1u > 1u)
+	{
+		return false;
+	}
+	if ((format >> 2) == 2)
+	{
+		return false;
+	}
+	// Canonical CL=WL=1 means consecutive vectors without skips or fills.
+	if (block.mask || block.mode || block.cl != 1 || block.wl != 1)
+	{
+		return false;
+	}
+	if (count < 8 || count > capacity / 16u)
+	{
+		return false;
+	}
+	return g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX2;
+}
+
 _vifT PCSX2_FORCE_INLINE void dVifUnpack(const u8* data, bool isFill)
 {
 
 	nVifStruct& v = nVif[idx];
-	vifStruct& vif = MTVU_VifX;
-	VIFregisters& vifRegs = MTVU_VifXRegs;
+	const vifStruct& vif = MTVU_VifX;
+	const VIFregisters& vifRegs = MTVU_VifXRegs;
 
-	const u8 upkType = (vif.cmd & 0x1f) | (vif.usn << 5);
-	const int doMask = isFill ? 1 : (vif.cmd & 0x10);
+	// Direct V4-32 transfers were handled before staging or queueing.
+	pxAssert(!IsContiguousVifCopy(vif, vifRegs));
 
+	constexpr u32 vuMemLimit = idx ? 0x4000u : 0x1000u;
+	const u32 offset = vif.tag.addr & (vuMemLimit - 16u);
 	nVifBlock block;
-
-	// Performance note: initial code was using u8/u16 field of the struct
-	// directly. However reading back the data (as u32) in HashBucket.find
-	// leads to various memory stalls. So it is way faster to manually build the data
-	// in u32 (aka x86 register).
-	//
-	// Warning the order of data in hash_key/key0/key1 depends on the nVifBlock struct
-	const u32 hash_key = static_cast<u32>(upkType & 0xFF) << 8 | (vifRegs.num & 0xFF);
-
-	u32 key1 = (static_cast<u32>(vifRegs.cycle.wl) << 24) | (static_cast<u32>(vifRegs.cycle.cl) << 16) | (static_cast<u32>(vif.start_aligned & 0xFF) << 8) | (static_cast<u32>(vifRegs.mode) & 0xFF);
-	if ((upkType & 0xf) != 9)
+	SetVifUnpackKey(block, vif, vifRegs);
+	if (CanExpandVifPairs(block, vifRegs.num, vuMemLimit - offset))
 	{
-		key1 &= 0xFFFF01FF;
+		const bool halfword = (block.upkType & 3u) == 1;
+		const bool zero_extend = (block.upkType & 0x20u) != 0;
+		const u32 layout = (static_cast<u32>(block.upkType) >> 2) & 3u;
+		const VifExpansion expand = layout == 0 ? SelectVifExpansion<1>(halfword, zero_extend) :
+		                            layout == 1 ? SelectVifExpansion<2>(halfword, zero_extend) :
+		                                          SelectVifExpansion<4>(halfword, zero_extend);
+		expand(vuRegs[idx].Mem + offset, data, vifRegs.num);
+		return;
 	}
-
-	// Zero out the mask parameter if it's unused -- games leave random junk
-	// values here which cause false recblock cache misses.
-	const u32 key0 = doMask ? vifRegs.mask : 0;
-
-	block.hash_key = hash_key;
-	block.key0 = key0;
-	block.key1 = key1;
-
-	//DevCon.WriteLn("nVif%d: Recompiled Block!", idx);
-	//DevCon.WriteLn(L"[num=% 3d][upkType=0x%02x][scl=%d][cl=%d][wl=%d][mode=%d][m=%d][mask=%s]",
-	//	block.num, block.upkType, block.scl, block.cl, block.wl, block.mode,
-	//	doMask >> 4, doMask ? wxsFormat( L"0x%08x", block.mask ).c_str() : L"ignored"
-	//);
-
-	// Seach in cache before trying to compile the block
-	nVifBlock* b = v.vifBlocks.find(block);
+	const nVifBlock* b = v.vifBlocks.find(block);
 	if (!b) [[unlikely]]
 	{
-		b = dVifCompile<idx>(block, isFill);
+		// A wrapping transfer cannot run the generated code. Avoid emitting
+		// an unused block or evicting the cache just to call the interpreter.
+		block.length = VifUnpackWriteSpan(block);
+		if (block.length > vuMemLimit - offset)
+		{
+			nVifUnpack(idx, data, vifRegs.mode, isFill);
+			return;
+		}
+		b = dVifCompile<idx>(block);
 	}
 
 	{ // Execute the block
 		const VURegs& VU = vuRegs[idx];
-		constexpr uint vuMemLimit = idx ? 0x4000 : 0x1000;
-
-		u8* startmem = VU.Mem + (vif.tag.addr & (vuMemLimit - 0x10));
-		u8* endmem = VU.Mem + vuMemLimit;
-
-		if ((startmem + b->length) <= endmem) [[likely]]
+		u8* const startmem = VU.Mem + offset;
+		if (b->length <= vuMemLimit - offset) [[likely]]
 		{
 			// No wrapping, you can run the fast dynarec
 			((nVifrecCall)b->startPtr)((uptr)startmem, (uptr)data);

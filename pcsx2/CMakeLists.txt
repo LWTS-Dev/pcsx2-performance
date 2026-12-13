@@ -183,6 +183,7 @@ set(pcsx2Headers
 	MTVU.h
 	Memory.h
 	MemoryTypes.h
+	MFifoMemory.h
 	Patch.h
 	PerformanceMetrics.h
 	PrecompiledHeader.h

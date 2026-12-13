@@ -41,8 +41,8 @@ void vu0ResetRegs()
 
 static PCSX2_FORCE_INLINE u32 vu0DenormalizeMicroStatus(u32 nstatus)
 {
-	// from mVUallocSFLAGd()
-	return ((nstatus >> 3) & 0x18u) | ((nstatus >> 11) & 0x1800u) | ((nstatus >> 14) & 0x3cf0000u);
+	// Match mVUallocSFLAGd when starting a microprogram from COP2.
+	return ((nstatus >> 3) & 0x18u) | ((nstatus << 11) & 0x1800u) | ((nstatus << 14) & 0x3cf0000u);
 }
 
 static PCSX2_FORCE_INLINE void vu0SetMicroFlags(u32* flags, u32 value)

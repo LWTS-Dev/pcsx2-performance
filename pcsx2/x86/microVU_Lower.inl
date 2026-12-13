@@ -11,6 +11,47 @@
 // DIV/SQRT/RSQRT
 //------------------------------------------------------------------
 
+// Macro Q operations reserve ECX. Keep the final division result there
+// across the scalar SSE work, including RSQRT's zero override of invalid.
+// Micro mode needs the memory value for its delayed flag pipeline.
+static void SetDivisionFlags(microVU& mVU, u32 flags)
+{
+	if (!mVU.cop2)
+	{
+		xMOV(ptr32[&mVU.divFlag], flags);
+	}
+	else if (flags)
+	{
+		xMOV(gprT2, flags);
+	}
+	else
+	{
+		xXOR(gprT2, gprT2);
+	}
+}
+
+// Q writers change only I/D and sticky I/D. At an architectural
+// status boundary keep Z/S packed instead of expanding and gathering
+// their lanes. The delayed micro-mode flag retains its usual layout.
+static void CommitMacroDivisionFlags(microVU& mVU)
+{
+	if (!mVU.cop2)
+	{
+		return;
+	}
+
+	xMOV(ptr32[&mVU.divFlag], gprT2);
+	if (!sFLAG.doFlag)
+	{
+		return;
+	}
+
+	static_assert((divI >> 14) == 0x410 && (divD >> 14) == 0x820);
+	xSHR(gprT2, 14);
+	xAND(gprF0, 0xfcf);
+	xOR(gprF0, gprT2);
+}
+
 // Test if Vector is +/- Zero
 static PCSX2_FORCE_INLINE void testZero(const xmm& xmmReg, const xmm& xmmTemp, const x32& gprTemp)
 {
@@ -25,7 +66,7 @@ static PCSX2_FORCE_INLINE void testNeg(mV, const xmm& xmmReg, const x32& gprTemp
 	xMOVMSKPS(gprTemp, xmmReg);
 	xTEST(gprTemp, 1);
 	xForwardJZ8 skip;
-	xMOV(ptr32[&mVU.divFlag], divI);
+	SetDivisionFlags(mVU, divI);
 	xAND.PS(xmmReg, ptr128[mVUglob.absclip]);
 	skip.SetTarget();
 }
@@ -48,10 +89,10 @@ mVUop(mVU_DIV)
 
 		testZero(Fs, t1, gprT1); // Test if Fs is zero
 		xForwardJZ8 ajmp;
-		xMOV(ptr32[&mVU.divFlag], divI); // Set invalid flag (0/0)
+		SetDivisionFlags(mVU, divI); // Set invalid flag (0/0)
 		xForwardJump8 bjmp;
 		ajmp.SetTarget();
-		xMOV(ptr32[&mVU.divFlag], divD); // Zero divide (only when not 0/0)
+		SetDivisionFlags(mVU, divD); // Zero divide (only when not 0/0)
 		bjmp.SetTarget();
 
 		xXOR.PS(Fs, Ft);
@@ -60,18 +101,14 @@ mVUop(mVU_DIV)
 
 		xForwardJump8 djmp;
 		cjmp.SetTarget();
-		xMOV(ptr32[&mVU.divFlag], 0); // Clear I/D flags
+		SetDivisionFlags(mVU, 0); // Clear I/D flags
 		SSE_DIVSS(mVU, Fs, Ft);
 		mVUclamp1(mVU, Fs, t1, 8, true);
 		djmp.SetTarget();
 
 		writeQreg(Fs, mVUinfo.writeQ);
 
-		if (mVU.cop2)
-		{
-			xAND(gprF0, ~0xc0000);
-			xOR(gprF0, ptr32[&mVU.divFlag]);
-		}
+		CommitMacroDivisionFlags(mVU);
 
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.regAlloc->clearNeeded(Ft);
@@ -88,7 +125,7 @@ mVUop(mVU_SQRT)
 	{
 		const xmm& Ft = mVU.regAlloc->allocReg(_Ft_, 0, (1 << (3 - _Ftf_)));
 
-		xMOV(ptr32[&mVU.divFlag], 0); // Clear I/D flags
+		SetDivisionFlags(mVU, 0); // Clear I/D flags
 		testNeg(mVU, Ft, gprT1); // Check for negative sqrt
 
 		if (CHECK_VU_OVERFLOW(mVU.index)) // Clamp infinities (only need to do positive clamp since xmmFt is positive)
@@ -96,11 +133,7 @@ mVUop(mVU_SQRT)
 		xSQRT.SS(Ft, Ft);
 		writeQreg(Ft, mVUinfo.writeQ);
 
-		if (mVU.cop2)
-		{
-			xAND(gprF0, ~0xc0000);
-			xOR(gprF0, ptr32[&mVU.divFlag]);
-		}
+		CommitMacroDivisionFlags(mVU);
 
 		mVU.regAlloc->clearNeeded(Ft);
 		mVU.profiler.EmitOp(opSQRT);
@@ -117,7 +150,7 @@ mVUop(mVU_RSQRT)
 		const xmm& Ft = mVU.regAlloc->allocReg(_Ft_, 0, (1 << (3 - _Ftf_)));
 		const xmm& t1 = mVU.regAlloc->allocReg();
 
-		xMOV(ptr32[&mVU.divFlag], 0); // Clear I/D flags
+		SetDivisionFlags(mVU, 0); // Clear I/D flags
 		testNeg(mVU, Ft, gprT1); // Check for negative sqrt
 
 		xSQRT.SS(Ft, Ft);
@@ -126,10 +159,10 @@ mVUop(mVU_RSQRT)
 
 		testZero(Fs, t1, gprT1); // Test if Fs is zero
 		xForwardJZ8 bjmp; // Skip if none are
-		xMOV(ptr32[&mVU.divFlag], divI); // Set invalid flag (0/0)
+		SetDivisionFlags(mVU, divI); // Set invalid flag (0/0)
 		xForwardJump8 cjmp;
 		bjmp.SetTarget();
-		xMOV(ptr32[&mVU.divFlag], divD); // Zero divide flag (only when not 0/0)
+		SetDivisionFlags(mVU, divD); // Zero divide flag (only when not 0/0)
 		cjmp.SetTarget();
 
 		xAND.PS(Fs, ptr128[mVUglob.signbit]);
@@ -143,11 +176,7 @@ mVUop(mVU_RSQRT)
 
 		writeQreg(Fs, mVUinfo.writeQ);
 
-		if (mVU.cop2)
-		{
-			xAND(gprF0, ~0xc0000);
-			xOR(gprF0, ptr32[&mVU.divFlag]);
-		}
+		CommitMacroDivisionFlags(mVU);
 
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.regAlloc->clearNeeded(Ft);
@@ -600,10 +629,10 @@ mVUop(mVU_FCAND)
 	pass2
 	{
 		const xRegister32& dst = mVU.regAlloc->allocGPR(-1, 1, mVUlow.backupVI);
-		mVUallocCFLAGa(mVU, dst, cFLAG.read);
-		xAND(dst, _Imm24_);
-		xADD(dst, 0xffffff);
-		xSHR(dst, 24);
+		xXOR(dst, dst);
+		const u32* const flags = cFLAG.read < 4 ? &mVU.clipFlag[cFLAG.read] : &mVU.regs().VI[REG_CLIP_FLAG].UL;
+		xTEST(ptr32[flags], _Imm24_);
+		xSETNZ(xRegister8(dst));
 		mVU.regAlloc->clearNeeded(dst);
 		mVU.profiler.EmitOp(opFCAND);
 	}
@@ -617,10 +646,11 @@ mVUop(mVU_FCEQ)
 	pass2
 	{
 		const xRegister32& dst = mVU.regAlloc->allocGPR(-1, 1, mVUlow.backupVI);
-		mVUallocCFLAGa(mVU, dst, cFLAG.read);
-		xXOR(dst, _Imm24_);
-		xSUB(dst, 1);
-		xSHR(dst, 31);
+		xXOR(dst, dst);
+		mVUallocCFLAGa(mVU, gprT1, cFLAG.read);
+		xAND(gprT1, 0xffffff);
+		xCMP(gprT1, _Imm24_);
+		xSETZ(xRegister8(dst));
 		mVU.regAlloc->clearNeeded(dst);
 		mVU.profiler.EmitOp(opFCEQ);
 	}
@@ -649,10 +679,12 @@ mVUop(mVU_FCOR)
 	pass2
 	{
 		const xRegister32& dst = mVU.regAlloc->allocGPR(-1, 1, mVUlow.backupVI);
-		mVUallocCFLAGa(mVU, dst, cFLAG.read);
-		xOR(dst, _Imm24_);
-		xADD(dst, 1); // If 24 1's will make 25th bit 1, else 0
-		xSHR(dst, 24); // Get the 25th bit (also clears the rest of the garbage in the reg)
+		// Only the 24 architectural clip bits participate in the test.
+		xXOR(dst, dst);
+		mVUallocCFLAGa(mVU, gprT1, cFLAG.read);
+		xOR(gprT1, _Imm24_ | 0xff000000u);
+		xCMP(gprT1, -1);
+		xSETZ(xRegister8(dst));
 		mVU.regAlloc->clearNeeded(dst);
 		mVU.profiler.EmitOp(opFCOR);
 	}
@@ -681,9 +713,8 @@ mVUop(mVU_FMAND)
 	pass1 { mVUanalyzeMflag(mVU, _Is_, _It_); }
 	pass2
 	{
-		mVUallocMFLAGa(mVU, gprT1, mFLAG.read);
 		const xRegister32& regT = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-		xAND(regT, gprT1);
+		xAND(xRegister16(regT), ptr16[&mVU.macFlag[mFLAG.read]]);
 		mVU.regAlloc->clearNeeded(regT);
 		mVU.profiler.EmitOp(opFMAND);
 	}
@@ -696,11 +727,12 @@ mVUop(mVU_FMEQ)
 	pass1 { mVUanalyzeMflag(mVU, _Is_, _It_); }
 	pass2
 	{
-		mVUallocMFLAGa(mVU, gprT1, mFLAG.read);
 		const xRegister32& regT = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-		xXOR(regT, gprT1);
-		xSUB(regT, 1);
-		xSHR(regT, 31);
+		// Cached VI arithmetic may leave dirty high bits. Compare only
+		// the architectural halfword, including when Is aliases It.
+		xCMP(xRegister16(regT), ptr16[&mVU.macFlag[mFLAG.read]]);
+		xMOV(regT, 0, true);
+		xSETZ(xRegister8(regT));
 		mVU.regAlloc->clearNeeded(regT);
 		mVU.profiler.EmitOp(opFMEQ);
 	}
@@ -713,9 +745,8 @@ mVUop(mVU_FMOR)
 	pass1 { mVUanalyzeMflag(mVU, _Is_, _It_); }
 	pass2
 	{
-		mVUallocMFLAGa(mVU, gprT1, mFLAG.read);
 		const xRegister32& regT = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-		xOR(regT, gprT1);
+		xOR(xRegister16(regT), ptr16[&mVU.macFlag[mFLAG.read]]);
 		mVU.regAlloc->clearNeeded(regT);
 		mVU.profiler.EmitOp(opFMOR);
 	}
@@ -737,8 +768,7 @@ mVUop(mVU_FSAND)
 		if (_Imm12_ & 0x030c)
 			DevCon.WriteLn(Color_Green, "mVU_FSAND: Checking U/O/US/OS Flags");
 		const xRegister32& reg = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
-		mVUallocSFLAGc(reg, gprT1, sFLAG.read);
-		xAND(reg, _Imm12_);
+		mVUallocSFLAGc(reg, gprT1, sFLAG.read, _Imm12_);
 		mVU.regAlloc->clearNeeded(reg);
 		mVU.profiler.EmitOp(opFSAND);
 	}
@@ -752,8 +782,19 @@ mVUop(mVU_FSOR)
 	pass2
 	{
 		const xRegister32& reg = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
-		mVUallocSFLAGc(reg, gprT2, sFLAG.read);
-		xOR(reg, _Imm12_);
+		// Bits forced by OR need no status normalization.
+		if (_Imm12_ == 0xfffu)
+		{
+			xMOV(reg, 0xfff);
+		}
+		else
+		{
+			mVUallocSFLAGc(reg, gprT2, sFLAG.read, _Imm12_ ^ 0xfffu);
+			if (_Imm12_)
+			{
+				xOR(reg, _Imm12_);
+			}
+		}
 		mVU.regAlloc->clearNeeded(reg);
 		mVU.profiler.EmitOp(opFSOR);
 	}
@@ -766,45 +807,35 @@ mVUop(mVU_FSEQ)
 	pass1 { mVUanalyzeSflag(mVU, _It_); }
 	pass2
 	{
-		int imm = 0;
 		if (_Imm12_ & 0x0c30)
 			DevCon.WriteLn(Color_Green, "mVU_FSEQ: Checking I/D/IS/DS Flags");
 		if (_Imm12_ & 0x030c)
 			DevCon.WriteLn(Color_Green, "mVU_FSEQ: Checking U/O/US/OS Flags");
-		if (_Imm12_ & 0x0001)
-			imm |= 0x0000f00; // Z
-		if (_Imm12_ & 0x0002)
-			imm |= 0x000f000; // S
-		if (_Imm12_ & 0x0004)
-			imm |= 0x0010000; // U
-		if (_Imm12_ & 0x0008)
-			imm |= 0x0020000; // O
-		if (_Imm12_ & 0x0010)
-			imm |= 0x0040000; // I
-		if (_Imm12_ & 0x0020)
-			imm |= 0x0080000; // D
-		if (_Imm12_ & 0x0040)
-			imm |= 0x000000f; // ZS
-		if (_Imm12_ & 0x0080)
-			imm |= 0x00000f0; // SS
-		if (_Imm12_ & 0x0100)
-			imm |= 0x0400000; // US
-		if (_Imm12_ & 0x0200)
-			imm |= 0x0800000; // OS
-		if (_Imm12_ & 0x0400)
-			imm |= 0x1000000; // IS
-		if (_Imm12_ & 0x0800)
-			imm |= 0x2000000; // DS
-
 		const xRegister32& reg = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
-		mVUallocSFLAGa(reg, sFLAG.read);
-		setBitFSEQ(reg, 0x0f00); // Z  bit
-		setBitFSEQ(reg, 0xf000); // S  bit
-		setBitFSEQ(reg, 0x000f); // ZS bit
-		setBitFSEQ(reg, 0x00f0); // SS bit
-		xXOR(reg, imm);
-		xSUB(reg, 1);
-		xSHR(reg, 31);
+		const x32& status = getFlagReg(sFLAG.read);
+		// The four lane groups occupy the low 16 bits. A comparison
+		// against all-clear lanes can test them without gathering.
+		const u32 exceptions = (_Imm12_ & 0xf3cu) << 14;
+		xXOR(reg, reg);
+		if (_Imm12_ == 0)
+		{
+			xTEST(status, 0x03cfffff);
+		}
+		else if (!(_Imm12_ & 0xc3u))
+		{
+			xMOV(gprT1, status);
+			xAND(gprT1, 0x03cfffff);
+			xCMP(gprT1, exceptions);
+		}
+		else
+		{
+			const u32 lanes = ((_Imm12_ & 1u) << 11) | ((_Imm12_ & 2u) << 14) |
+			                  ((_Imm12_ & 0x40u) >> 3) | (_Imm12_ & 0x80u);
+			GatherStatusLanes(gprT1, status);
+			xAND(gprT1, 0x03cf8888);
+			xCMP(gprT1, exceptions | lanes);
+		}
+		xSETZ(xRegister8(reg));
 		mVU.regAlloc->clearNeeded(reg);
 		mVU.profiler.EmitOp(opFSEQ);
 	}
@@ -846,30 +877,128 @@ mVUop(mVU_FSSET)
 // IADD/IADDI/IADDIU/IAND/IOR/ISUB/ISUBIU
 //------------------------------------------------------------------
 
+// Keep the original VI reads in pass 1 for hazards. Even an identity
+// write must preserve the old value for a dependent branch.
+static void EmitViCopy(microVU& mVU, int source, bool negate = false)
+{
+	const xRegister32& dst = mVU.regAlloc->allocGPR(source ? source : -1, _Id_, mVUlow.backupVI);
+	if (!source)
+	{
+		xXOR(dst, dst);
+	}
+	else if (negate)
+	{
+		xNEG(dst);
+	}
+	mVU.regAlloc->clearNeeded(dst);
+}
+
+template <typename Op>
+static void EmitViCommutative(microVU& mVU, const Op& op)
+{
+	// Update the destination in place when it aliases either input.
+	const bool swap = _Id_ == _It_;
+	const xRegister32& other = mVU.regAlloc->allocGPR(swap ? _Is_ : _It_);
+	const xRegister32& dst = mVU.regAlloc->allocGPR(swap ? _It_ : _Is_, _Id_, mVUlow.backupVI);
+	op(dst, other);
+	mVU.regAlloc->clearNeeded(dst);
+	mVU.regAlloc->clearNeeded(other);
+}
+
 mVUop(mVU_IADD)
 {
 	pass1 { mVUanalyzeIALU1(mVU, _Id_, _Is_, _It_); }
 	pass2
 	{
-		if (_Is_ == 0 || _It_ == 0)
+		if (!_Is_ || !_It_)
 		{
-			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_ ? _Is_ : _It_, -1);
-			const xRegister32& regD = mVU.regAlloc->allocGPR(-1, _Id_, mVUlow.backupVI);
-			xMOV(regD, regS);
-			mVU.regAlloc->clearNeeded(regD);
-			mVU.regAlloc->clearNeeded(regS);
+			EmitViCopy(mVU, _Is_ | _It_);
+		}
+		else if (_Is_ == _It_)
+		{
+			const xRegister32& dst = mVU.regAlloc->allocGPR(_Is_, _Id_, mVUlow.backupVI);
+			xADD(dst, dst);
+			mVU.regAlloc->clearNeeded(dst);
 		}
 		else
 		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1);
-			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Id_, mVUlow.backupVI);
-			xADD(regS, regT);
-			mVU.regAlloc->clearNeeded(regS);
-			mVU.regAlloc->clearNeeded(regT);
+			EmitViCommutative(mVU, xADD);
 		}
 		mVU.profiler.EmitOp(opIADD);
 	}
 	pass3 { mVUlog("IADD vi%02d, vi%02d, vi%02d", _Fd_, _Fs_, _Ft_); }
+}
+
+// For a cached input, LEA adds the immediate without cloning the
+// source. Keep in-place updates and uncached loads in one register.
+static void EmitViImmediate(microVU& mVU, s32 delta)
+{
+	if (!_Is_)
+	{
+		const xRegister32& dst = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
+		if (delta)
+		{
+			xMOV(dst, delta);
+		}
+		else
+		{
+			xXOR(dst, dst);
+		}
+		mVU.regAlloc->clearNeeded(dst);
+		return;
+	}
+	if (_Is_ != _It_ && delta && mVU.regAlloc->hasRegVI(_Is_))
+	{
+		const xRegister32& src = mVU.regAlloc->allocGPR(_Is_);
+		const xRegister32& dst = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
+		xLEA(dst, ptr[xAddressReg(src.Id) + delta], true);
+		mVU.regAlloc->clearNeeded(dst);
+		mVU.regAlloc->clearNeeded(src);
+		return;
+	}
+	const xRegister32& dst = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
+	if (delta)
+	{
+		xADD(dst, delta);
+	}
+	mVU.regAlloc->clearNeeded(dst);
+}
+
+// The I-bit compatibility path reads the immediate at execution time.
+static void EmitRuntimeViImmediate(microVU& mVU, bool short_imm, bool subtract)
+{
+	const xRegister32& dst = mVU.regAlloc->allocGPR(_Is_ ? static_cast<int>(_Is_) : -1, _It_, mVUlow.backupVI);
+	const xRegister32& imm = _Is_ ? gprT1 : dst;
+	xMOV(imm, ptr32[&curI]);
+	if (short_imm)
+	{
+		xSHL(imm, 21);
+		xSAR(imm, 27);
+	}
+	else
+	{
+		xMOV(gprT2, imm);
+		xSHR(gprT2, 10);
+		xAND(gprT2, 0x7800);
+		xAND(imm, 0x7ff);
+		xOR(imm, gprT2);
+	}
+	if (!_Is_)
+	{
+		if (subtract)
+		{
+			xNEG(dst);
+		}
+	}
+	else if (subtract)
+	{
+		xSUB(dst, imm);
+	}
+	else
+	{
+		xADD(dst, imm);
+	}
+	mVU.regAlloc->clearNeeded(dst);
 }
 
 mVUop(mVU_IADDI)
@@ -877,41 +1006,13 @@ mVUop(mVU_IADDI)
 	pass1 { mVUanalyzeIADDI(mVU, _Is_, _It_, _Imm5_); }
 	pass2
 	{
-		if (_Is_ == 0)
+		if (EmuConfig.Gamefixes.IbitHack)
 		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm5_ != 0)
-					xMOV(regT, _Imm5_);
-				else
-					xXOR(regT, regT);
-			}
-			else
-			{
-				xMOV(regT, ptr32[&curI]);
-				xSHL(regT, 21);
-				xSAR(regT, 27);
-			}
-			mVU.regAlloc->clearNeeded(regT);
+			EmitRuntimeViImmediate(mVU, true, false);
 		}
 		else
 		{
-			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm5_ != 0)
-					xADD(regS, _Imm5_);
-			}
-			else
-			{
-				xMOV(gprT1, ptr32[&curI]);
-				xSHL(gprT1, 21);
-				xSAR(gprT1, 27);
-
-				xADD(regS, gprT1);
-			}
-			mVU.regAlloc->clearNeeded(regS);
+			EmitViImmediate(mVU, _Imm5_);
 		}
 		mVU.profiler.EmitOp(opIADDI);
 	}
@@ -923,47 +1024,13 @@ mVUop(mVU_IADDIU)
 	pass1 { mVUanalyzeIADDI(mVU, _Is_, _It_, _Imm15_); }
 	pass2
 	{
-		if (_Is_ == 0)
+		if (EmuConfig.Gamefixes.IbitHack)
 		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm15_ != 0)
-					xMOV(regT, _Imm15_);
-				else
-					xXOR(regT, regT);
-			}
-			else
-			{
-				xMOV(regT, ptr32[&curI]);
-				xMOV(gprT1, regT);
-				xSHR(gprT1, 10);
-				xAND(gprT1, 0x7800);
-				xAND(regT, 0x7FF);
-				xOR(regT, gprT1);
-			}
-			mVU.regAlloc->clearNeeded(regT);
+			EmitRuntimeViImmediate(mVU, false, false);
 		}
 		else
 		{
-			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm15_ != 0)
-					xADD(regS, _Imm15_);
-			}
-			else
-			{
-				xMOV(gprT1, ptr32[&curI]);
-				xMOV(gprT2, gprT1);
-				xSHR(gprT2, 10);
-				xAND(gprT2, 0x7800);
-				xAND(gprT1, 0x7FF);
-				xOR(gprT1, gprT2);
-
-				xADD(regS, gprT1);
-			}
-			mVU.regAlloc->clearNeeded(regS);
+			EmitViImmediate(mVU, static_cast<s32>(_Imm15_));
 		}
 		mVU.profiler.EmitOp(opIADDIU);
 	}
@@ -975,12 +1042,14 @@ mVUop(mVU_IAND)
 	pass1 { mVUanalyzeIALU1(mVU, _Id_, _Is_, _It_); }
 	pass2
 	{
-		const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1);
-		const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Id_, mVUlow.backupVI);
-		if (_It_ != _Is_)
-			xAND(regS, regT);
-		mVU.regAlloc->clearNeeded(regS);
-		mVU.regAlloc->clearNeeded(regT);
+		if (!_Is_ || !_It_ || _Is_ == _It_)
+		{
+			EmitViCopy(mVU, _Is_ && _It_ ? _Is_ : 0);
+		}
+		else
+		{
+			EmitViCommutative(mVU, xAND);
+		}
 		mVU.profiler.EmitOp(opIAND);
 	}
 	pass3 { mVUlog("IAND vi%02d, vi%02d, vi%02d", _Fd_, _Fs_, _Ft_); }
@@ -991,12 +1060,14 @@ mVUop(mVU_IOR)
 	pass1 { mVUanalyzeIALU1(mVU, _Id_, _Is_, _It_); }
 	pass2
 	{
-		const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1);
-		const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Id_, mVUlow.backupVI);
-		if (_It_ != _Is_)
-			xOR(regS, regT);
-		mVU.regAlloc->clearNeeded(regS);
-		mVU.regAlloc->clearNeeded(regT);
+		if (!_Is_ || !_It_ || _Is_ == _It_)
+		{
+			EmitViCopy(mVU, _Is_ | _It_);
+		}
+		else
+		{
+			EmitViCommutative(mVU, xOR);
+		}
 		mVU.profiler.EmitOp(opIOR);
 	}
 	pass3 { mVUlog("IOR vi%02d, vi%02d, vi%02d", _Fd_, _Fs_, _Ft_); }
@@ -1007,19 +1078,21 @@ mVUop(mVU_ISUB)
 	pass1 { mVUanalyzeIALU1(mVU, _Id_, _Is_, _It_); }
 	pass2
 	{
-		if (_It_ != _Is_)
+		if (_Is_ == _It_)
 		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1);
+			EmitViCopy(mVU, 0);
+		}
+		else if (!_It_ || !_Is_)
+		{
+			EmitViCopy(mVU, _Is_ | _It_, !_Is_);
+		}
+		else
+		{
+			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_);
 			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Id_, mVUlow.backupVI);
 			xSUB(regS, regT);
 			mVU.regAlloc->clearNeeded(regS);
 			mVU.regAlloc->clearNeeded(regT);
-		}
-		else
-		{
-			const xRegister32& regD = mVU.regAlloc->allocGPR(-1, _Id_, mVUlow.backupVI);
-			xXOR(regD, regD);
-			mVU.regAlloc->clearNeeded(regD);
 		}
 		mVU.profiler.EmitOp(opISUB);
 	}
@@ -1031,24 +1104,14 @@ mVUop(mVU_ISUBIU)
 	pass1 { mVUanalyzeIALU2(mVU, _Is_, _It_); }
 	pass2
 	{
-		const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _It_, mVUlow.backupVI);
-		if (!EmuConfig.Gamefixes.IbitHack)
+		if (EmuConfig.Gamefixes.IbitHack)
 		{
-			if (_Imm15_ != 0)
-				xSUB(regS, _Imm15_);
+			EmitRuntimeViImmediate(mVU, false, true);
 		}
 		else
 		{
-			xMOV(gprT1, ptr32[&curI]);
-			xMOV(gprT2, gprT1);
-			xSHR(gprT2, 10);
-			xAND(gprT2, 0x7800);
-			xAND(gprT1, 0x7FF);
-			xOR(gprT1, gprT2);
-
-			xSUB(regS, gprT1);
+			EmitViImmediate(mVU, -static_cast<s32>(_Imm15_));
 		}
-		mVU.regAlloc->clearNeeded(regS);
 		mVU.profiler.EmitOp(opISUBIU);
 	}
 	pass3 { mVUlog("ISUBIU vi%02d, vi%02d, %d", _Ft_, _Fs_, _Imm15_); }
@@ -1075,9 +1138,10 @@ mVUop(mVU_MFIR)
 		if (_Is_ != 0)
 		{
 			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, -1);
-			xMOVSX(xRegister32(regS), xRegister16(regS));
-			// TODO: Broadcast instead
-			xMOVDZX(Ft, regS);
+			// MFIR sign-extends its result, not the cached VI source.
+			// ISW can reuse that source as a zero-extended word.
+			xMOVSX(gprT1, xRegister16(regS));
+			xMOVDZX(Ft, gprT1);
 			if (!_XYZW_SS)
 				mVUunpack_xyzw(Ft, Ft, 0);
 			mVU.regAlloc->clearNeeded(regS);
@@ -1169,6 +1233,39 @@ mVUop(mVU_MTIR)
 // ILW/ILWR
 //------------------------------------------------------------------
 
+// Fold the signed displacement into the base copy. Both VU memory
+// maps discard bits above bit 10, including any dirty high VI bits.
+static std::optional<xAddressVoid> PrepareVuMemoryAddress(microVU& mVU, int base, int lane_offset)
+{
+	if (EmuConfig.Gamefixes.IbitHack)
+	{
+		mVU.regAlloc->moveVIToGPR(gprT1, base);
+		xMOV(gprT2, ptr32[&curI]);
+		xSHL(gprT2, 21);
+		xSAR(gprT2, 21);
+		xADD(gprT1, gprT2);
+	}
+	else if (base)
+	{
+		const xRegister32& vi = mVU.regAlloc->allocGPR(base);
+		if (_Imm11_)
+		{
+			xLEA(gprT1, ptr[xAddressReg(vi.Id) + _Imm11_], true);
+		}
+		else
+		{
+			xMOV(gprT1, vi);
+		}
+		mVU.regAlloc->clearNeeded(vi);
+	}
+	else
+	{
+		return ptr[mVUconstantAddress(mVU, _Imm11_) + lane_offset];
+	}
+	mVUaddrFix(mVU, gprT1q, gprT2q);
+	return std::nullopt;
+}
+
 mVUop(mVU_ILW)
 {
 	pass1
@@ -1182,25 +1279,7 @@ mVUop(mVU_ILW)
 	pass2
 	{
 		void* ptr = mVU.regs().Mem + offsetSS;
-		std::optional<xAddressVoid> optaddr(EmuConfig.Gamefixes.IbitHack ? std::nullopt : mVUoptimizeConstantAddr(mVU, _Is_, _Imm11_, offsetSS));
-		if (!optaddr.has_value())
-		{
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm11_ != 0)
-					xADD(gprT1, _Imm11_);
-			}
-			else
-			{
-				xMOV(gprT2, ptr32[&curI]);
-				xSHL(gprT2, 21);
-				xSAR(gprT2, 21);
-
-				xADD(gprT1, gprT2);
-			}
-			mVUaddrFix(mVU, gprT1q, gprT2q);
-		}
+		const auto optaddr = PrepareVuMemoryAddress(mVU, _Is_, offsetSS);
 
 		const xRegister32& regT = mVU.regAlloc->allocGPR(-1, _It_, mVUlow.backupVI);
 		xMOVZX(regT, ptr16[optaddr.has_value() ? optaddr.value() : xComplexAddress(gprT2q, ptr, gprT1q)]);
@@ -1247,6 +1326,49 @@ mVUop(mVU_ILWR)
 // ISW/ISWR
 //------------------------------------------------------------------
 
+static void StoreVIWords(microVU& mVU, xAddressVoid address)
+{
+	if (_X_Y_Z_W == 15)
+	{
+		const xmm& words = mVU.regAlloc->allocReg();
+		if (_It_)
+		{
+			const xRegister32& value = mVU.regAlloc->allocGPR(_It_, -1, false, true);
+			xMOVDZX(words, value);
+			xPSHUF.D(words, words, 0);
+			mVU.regAlloc->clearNeeded(value);
+		}
+		else
+		{
+			xPXOR(words, words);
+		}
+		xMOVAPS(ptr128[address], words);
+		mVU.regAlloc->clearNeeded(words);
+		return;
+	}
+
+	// Only the selected words may change. VI arithmetic can leave dirty
+	// high bits, so request a zero-extended source for the 32-bit stores.
+	const xRegister32& value = mVU.regAlloc->allocGPR(_It_, -1, false, true);
+	if (_X)
+	{
+		xMOV(ptr32[address], value);
+	}
+	if (_Y)
+	{
+		xMOV(ptr32[address + 4], value);
+	}
+	if (_Z)
+	{
+		xMOV(ptr32[address + 8], value);
+	}
+	if (_W)
+	{
+		xMOV(ptr32[address + 12], value);
+	}
+	mVU.regAlloc->clearNeeded(value);
+}
+
 mVUop(mVU_ISW)
 {
 	pass1
@@ -1257,38 +1379,8 @@ mVUop(mVU_ISW)
 	}
 	pass2
 	{
-		std::optional<xAddressVoid> optaddr(EmuConfig.Gamefixes.IbitHack ? std::nullopt : mVUoptimizeConstantAddr(mVU, _Is_, _Imm11_, 0));
-		if (!optaddr.has_value())
-		{
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm11_ != 0)
-					xADD(gprT1, _Imm11_);
-			}
-			else
-			{
-				xMOV(gprT2, ptr32[&curI]);
-				xSHL(gprT2, 21);
-				xSAR(gprT2, 21);
-
-				xADD(gprT1, gprT2);
-			}
-			mVUaddrFix(mVU, gprT1q, gprT2q);
-		}
-
-		// If regT is dirty, the high bits might not be zero.
-		const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1, false, true);
-		const xAddressVoid ptr(optaddr.has_value() ? optaddr.value() : xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q));
-		if (_X)
-			xMOV(ptr32[ptr], regT);
-		if (_Y)
-			xMOV(ptr32[ptr + 4], regT);
-		if (_Z)
-			xMOV(ptr32[ptr + 8], regT);
-		if (_W)
-			xMOV(ptr32[ptr + 12], regT);
-		mVU.regAlloc->clearNeeded(regT);
+		const auto optaddr = PrepareVuMemoryAddress(mVU, _Is_, 0);
+		StoreVIWords(mVU, optaddr.has_value() ? optaddr.value() : xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q));
 		mVU.profiler.EmitOp(opISW);
 	}
 	pass3 { mVUlog("ISW.%s vi%02d, vi%02d + %d", _XYZW_String, _Ft_, _Fs_, _Imm11_); }
@@ -1304,59 +1396,16 @@ mVUop(mVU_ISWR)
 	}
 	pass2
 	{
-		void* base = mVU.regs().Mem;
-		xAddressReg is = xEmptyReg;
 		if (_Is_)
 		{
 			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
 			mVUaddrFix(mVU, gprT1q, gprT2q);
-			is = gprT1q;
-		}
-		const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, -1, false, true);
-		if (!is.IsEmpty() && (sptr)base != (s32)(sptr)base)
-		{
-			int register_offset = -1;
-			auto writeBackAt = [&](int offset) {
-				if (register_offset == -1)
-				{
-					xLEA(gprT2q, ptr[(void*)((sptr)base + offset)]);
-					register_offset = offset;
-				}
-				xMOV(ptr32[gprT2q + is + (offset - register_offset)], regT);
-			};
-			if (_X)
-				writeBackAt(0);
-			if (_Y)
-				writeBackAt(4);
-			if (_Z)
-				writeBackAt(8);
-			if (_W)
-				writeBackAt(12);
-		}
-		else if (is.IsEmpty())
-		{
-			if (_X)
-				xMOV(ptr32[(void*)((uptr)base)], regT);
-			if (_Y)
-				xMOV(ptr32[(void*)((uptr)base + 4)], regT);
-			if (_Z)
-				xMOV(ptr32[(void*)((uptr)base + 8)], regT);
-			if (_W)
-				xMOV(ptr32[(void*)((uptr)base + 12)], regT);
+			StoreVIWords(mVU, xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q));
 		}
 		else
 		{
-			if (_X)
-				xMOV(ptr32[base + is], regT);
-			if (_Y)
-				xMOV(ptr32[base + is + 4], regT);
-			if (_Z)
-				xMOV(ptr32[base + is + 8], regT);
-			if (_W)
-				xMOV(ptr32[base + is + 12], regT);
+			StoreVIWords(mVU, xAddressVoid(mVU.regs().Mem));
 		}
-		mVU.regAlloc->clearNeeded(regT);
-
 		mVU.profiler.EmitOp(opISWR);
 	}
 	pass3 { mVUlog("ISWR.%s vi%02d, vi%02d", _XYZW_String, _Ft_, _Fs_); }
@@ -1371,27 +1420,9 @@ mVUop(mVU_LQ)
 	pass1 { mVUanalyzeLQ(mVU, _Ft_, _Is_, false); }
 	pass2
 	{
-		const std::optional<xAddressVoid> optaddr(EmuConfig.Gamefixes.IbitHack ? std::nullopt : mVUoptimizeConstantAddr(mVU, _Is_, _Imm11_, 0));
-		if (!optaddr.has_value())
-		{
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm11_ != 0)
-					xADD(gprT1, _Imm11_);
-			}
-			else
-			{
-				xMOV(gprT2, ptr32[&curI]);
-				xSHL(gprT2, 21);
-				xSAR(gprT2, 21);
+		const auto optaddr = PrepareVuMemoryAddress(mVU, _Is_, 0);
 
-				xADD(gprT1, gprT2);
-			}
-			mVUaddrFix(mVU, gprT1q, gprT2q);
-		}
-
-		const xmm& Ft = mVU.regAlloc->allocReg(-1, _Ft_, _X_Y_Z_W);
+		const xmm& Ft = mVU.regAlloc->allocOverwriteVF(_Ft_, _X_Y_Z_W);
 		mVUloadReg(Ft, optaddr.has_value() ? optaddr.value() : xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q), _X_Y_Z_W);
 		mVU.regAlloc->clearNeeded(Ft);
 		mVU.profiler.EmitOp(opLQ);
@@ -1406,22 +1437,22 @@ mVUop(mVU_LQD)
 	{
 		void* ptr = mVU.regs().Mem;
 		xAddressReg is = xEmptyReg;
-		if (_Is_ || isVU0) // Access VU1 regs mem-map in !_Is_ case
+		if (_Is_)
 		{
 			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Is_, mVUlow.backupVI);
 			xDEC(regS);
-			xMOVSX(gprT1, xRegister16(regS)); // TODO: Confirm
+			xMOV(gprT1, regS);
 			mVU.regAlloc->clearNeeded(regS);
 			mVUaddrFix(mVU, gprT1q, gprT2q);
 			is = gprT1q;
 		}
 		else
 		{
-			ptr = (void*)((sptr)ptr + (0xffff & (mVU.microMemSize - 8)));
+			ptr = mVUconstantAddress(mVU, -1);
 		}
 		if (!mVUlow.noWriteVF)
 		{
-			const xmm& Ft = mVU.regAlloc->allocReg(-1, _Ft_, _X_Y_Z_W);
+			const xmm& Ft = mVU.regAlloc->allocOverwriteVF(_Ft_, _X_Y_Z_W);
 			if (is.IsEmpty())
 			{
 				mVUloadReg(Ft, xAddressVoid(ptr), _X_Y_Z_W);
@@ -1447,7 +1478,7 @@ mVUop(mVU_LQI)
 		if (_Is_)
 		{
 			const xRegister32& regS = mVU.regAlloc->allocGPR(_Is_, _Is_, mVUlow.backupVI);
-			xMOVSX(gprT1, xRegister16(regS)); // TODO: Confirm
+			xMOV(gprT1, regS);
 			xINC(regS);
 			mVU.regAlloc->clearNeeded(regS);
 			mVUaddrFix(mVU, gprT1q, gprT2q);
@@ -1455,7 +1486,7 @@ mVUop(mVU_LQI)
 		}
 		if (!mVUlow.noWriteVF)
 		{
-			const xmm& Ft = mVU.regAlloc->allocReg(-1, _Ft_, _X_Y_Z_W);
+			const xmm& Ft = mVU.regAlloc->allocOverwriteVF(_Ft_, _X_Y_Z_W);
 			if (is.IsEmpty())
 				mVUloadReg(Ft, xAddressVoid(ptr), _X_Y_Z_W);
 			else
@@ -1476,28 +1507,10 @@ mVUop(mVU_SQ)
 	pass1 { mVUanalyzeSQ(mVU, _Fs_, _It_, false); }
 	pass2
 	{
-		const std::optional<xAddressVoid> optptr(EmuConfig.Gamefixes.IbitHack ? std::nullopt : mVUoptimizeConstantAddr(mVU, _It_, _Imm11_, 0));
-		if (!optptr.has_value())
-		{
-			mVU.regAlloc->moveVIToGPR(gprT1, _It_);
-			if (!EmuConfig.Gamefixes.IbitHack)
-			{
-				if (_Imm11_ != 0)
-					xADD(gprT1, _Imm11_);
-			}
-			else
-			{
-				xMOV(gprT2, ptr32[&curI]);
-				xSHL(gprT2, 21);
-				xSAR(gprT2, 21);
+		const auto optptr = PrepareVuMemoryAddress(mVU, _It_, 0);
 
-				xADD(gprT1, gprT2);
-			}
-			mVUaddrFix(mVU, gprT1q, gprT2q);
-		}
-
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _XYZW_PS ? -1 : 0, _X_Y_Z_W);
-		mVUsaveReg(Fs, optptr.has_value() ? optptr.value() : xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q), _X_Y_Z_W, 1);
+		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_);
+		mVUsaveReg(Fs, optptr.has_value() ? optptr.value() : xComplexAddress(gprT2q, mVU.regs().Mem, gprT1q), _X_Y_Z_W, false);
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.profiler.EmitOp(opSQ);
 	}
@@ -1511,24 +1524,28 @@ mVUop(mVU_SQD)
 	{
 		void* ptr = mVU.regs().Mem;
 		xAddressReg it = xEmptyReg;
-		if (_It_ || isVU0) // Access VU1 regs mem-map in !_It_ case
+		if (_It_)
 		{
 			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, _It_, mVUlow.backupVI);
 			xDEC(regT);
-			xMOVZX(gprT1, xRegister16(regT));
+			xMOV(gprT1, regT);
 			mVU.regAlloc->clearNeeded(regT);
 			mVUaddrFix(mVU, gprT1q, gprT2q);
 			it = gprT1q;
 		}
 		else
 		{
-			ptr = (void*)((sptr)ptr + (0xffff & (mVU.microMemSize - 8)));
+			ptr = mVUconstantAddress(mVU, -1);
 		}
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _XYZW_PS ? -1 : 0, _X_Y_Z_W);
+		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_);
 		if (it.IsEmpty())
-			mVUsaveReg(Fs, xAddressVoid(ptr), _X_Y_Z_W, 1);
+		{
+			mVUsaveReg(Fs, xAddressVoid(ptr), _X_Y_Z_W, false);
+		}
 		else
-			mVUsaveReg(Fs, xComplexAddress(gprT2q, ptr, it), _X_Y_Z_W, 1);
+		{
+			mVUsaveReg(Fs, xComplexAddress(gprT2q, ptr, it), _X_Y_Z_W, false);
+		}
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.profiler.EmitOp(opSQD);
 	}
@@ -1544,16 +1561,20 @@ mVUop(mVU_SQI)
 		if (_It_)
 		{
 			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_, _It_, mVUlow.backupVI);
-			xMOVZX(gprT1, xRegister16(regT));
+			xMOV(gprT1, regT);
 			xINC(regT);
 			mVU.regAlloc->clearNeeded(regT);
 			mVUaddrFix(mVU, gprT1q, gprT2q);
 		}
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _XYZW_PS ? -1 : 0, _X_Y_Z_W);
+		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_);
 		if (_It_)
-			mVUsaveReg(Fs, xComplexAddress(gprT2q, ptr, gprT1q), _X_Y_Z_W, 1);
+		{
+			mVUsaveReg(Fs, xComplexAddress(gprT2q, ptr, gprT1q), _X_Y_Z_W, false);
+		}
 		else
-			mVUsaveReg(Fs, xAddressVoid(ptr), _X_Y_Z_W, 1);
+		{
+			mVUsaveReg(Fs, xAddressVoid(ptr), _X_Y_Z_W, false);
+		}
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.profiler.EmitOp(opSQI);
 	}
@@ -1739,7 +1760,27 @@ void mVU_XGKICK_(u32 addr)
 {
 	addr = (addr & 0x3ff) * 16;
 	u32 diff = 0x4000 - addr;
-	u32 size = gifUnit.GetGSPacketSize(GIF_PATH_1, vuRegs[1].Mem, {.offset = addr}, true);
+	const auto packet = Gif_Unit::ScanXgkick(vuRegs[1].Mem, addr, true, THREAD_VU1);
+	const u32 size = packet.bytes;
+	if (size == 0)
+	{
+		return;
+	}
+
+	// The scan identified leading tags with no MTVU handlers. Reuse it
+	// even when the VU memory wraps, but never skip an older partial tag.
+	Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
+	if (THREAD_VU1 && path.curOffset == path.curSize)
+	{
+		const u32 first = std::min(size, diff);
+		path.CopyGSPacketData(&vuRegs[1].Mem[addr], first, true);
+		if (first < size)
+		{
+			path.CopyGSPacketData(vuRegs[1].Mem, size - first, true);
+		}
+		path.ExecuteGSPacketMTVU(packet.drawing_bytes);
+		return;
+	}
 
 	if (size > diff)
 	{
@@ -1762,9 +1803,9 @@ void _vuXGKICKTransfermVU(bool flush)
 		if (VU1.xgkicksizeremaining == 0)
 		{
 			//VUM_LOG("XGKICK reading new tag from %x", VU1.xgkickaddr);
-			u32 size = gifUnit.GetGSPacketSize(GIF_PATH_1, vuRegs[1].Mem, {.offset = VU1.xgkickaddr}, flush);
-			VU1.xgkicksizeremaining = size & 0xFFFF;
-			VU1.xgkickendpacket = size >> 31;
+			const auto packet = Gif_Unit::ScanXgkick(vuRegs[1].Mem, VU1.xgkickaddr, flush);
+			VU1.xgkicksizeremaining = packet.bytes;
+			VU1.xgkickendpacket = packet.end;
 			VU1.xgkickdiff = 0x4000 - VU1.xgkickaddr;
 
 			if (VU1.xgkicksizeremaining == 0)
@@ -1779,7 +1820,7 @@ void _vuXGKICKTransfermVU(bool flush)
 
 		if (!flush)
 		{
-			transfersize = std::min(VU1.xgkicksizeremaining, VU1.xgkickcyclecount * 8);
+			transfersize = std::min(VU1.xgkicksizeremaining, std::min(VU1.xgkickcyclecount, 2048u) * 8u);
 			transfersize = std::min(transfersize, VU1.xgkickdiff);
 		}
 		else
@@ -2061,30 +2102,63 @@ mVUop(mVU_BAL)
 	pass3 { mVUlog("BAL vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Ft_, branchAddr(mVU), branchAddr(mVU)); }
 }
 
+// Conditional exits consume only the low 16 bits. A comparison against
+// VI00 can store the cached operand directly, even with dirty high bits.
+static void EmitVICondition(microVU& mVU, JccComparisonType condition, int right)
+{
+	const bool pair = condition == Jcc_Equal || condition == Jcc_NotEqual;
+	const bool backup_right = pair && mVUlow.memReadIt;
+	if (!isBadOrEvil && !mVUlow.memReadIs && !backup_right && (!_Is_ || !right))
+	{
+		const int source = _Is_ ? _Is_ : right;
+		if (source)
+		{
+			const xRegister32& reg = mVU.regAlloc->allocGPR(source);
+			xMOV(ptr32[&mVU.branch], reg);
+			mVU.regAlloc->clearNeeded(reg);
+		}
+		else
+		{
+			xMOV(ptr32[&mVU.branch], 0);
+		}
+		return;
+	}
+
+	if (mVUlow.memReadIs)
+	{
+		xMOV(gprT1, ptr32[&mVU.VIbackup]);
+	}
+	else
+	{
+		mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
+	}
+	if (backup_right)
+	{
+		xXOR(gprT1, ptr32[&mVU.VIbackup]);
+	}
+	else if (right)
+	{
+		const xRegister32& reg = mVU.regAlloc->allocGPR(right);
+		xXOR(gprT1, reg);
+		mVU.regAlloc->clearNeeded(reg);
+	}
+	if (isBadOrEvil)
+	{
+		condEvilBranch(mVU, condition);
+	}
+	else
+	{
+		xMOV(ptr32[&mVU.branch], gprT1);
+	}
+}
+
 mVUop(mVU_IBEQ)
 {
 	setBranchA(mX, 3, 0);
 	pass1 { mVUanalyzeCondBranch2(mVU, _Is_, _It_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-
-		if (mVUlow.memReadIt)
-			xXOR(gprT1, ptr32[&mVU.VIbackup]);
-		else
-		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_);
-			xXOR(gprT1, regT);
-			mVU.regAlloc->clearNeeded(regT);
-		}
-
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_Equal);
+		EmitVICondition(mVU, Jcc_Equal, _It_);
 		mVU.profiler.EmitOp(opIBEQ);
 	}
 	pass3 { mVUlog("IBEQ vi%02d, vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Ft_, _Fs_, branchAddr(mVU), branchAddr(mVU)); }
@@ -2096,14 +2170,7 @@ mVUop(mVU_IBGEZ)
 	pass1 { mVUanalyzeCondBranch1(mVU, _Is_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_GreaterOrEqual);
+		EmitVICondition(mVU, Jcc_GreaterOrEqual, 0);
 		mVU.profiler.EmitOp(opIBGEZ);
 	}
 	pass3 { mVUlog("IBGEZ vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Fs_, branchAddr(mVU), branchAddr(mVU)); }
@@ -2115,14 +2182,7 @@ mVUop(mVU_IBGTZ)
 	pass1 { mVUanalyzeCondBranch1(mVU, _Is_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_Greater);
+		EmitVICondition(mVU, Jcc_Greater, 0);
 		mVU.profiler.EmitOp(opIBGTZ);
 	}
 	pass3 { mVUlog("IBGTZ vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Fs_, branchAddr(mVU), branchAddr(mVU)); }
@@ -2134,14 +2194,7 @@ mVUop(mVU_IBLEZ)
 	pass1 { mVUanalyzeCondBranch1(mVU, _Is_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_LessOrEqual);
+		EmitVICondition(mVU, Jcc_LessOrEqual, 0);
 		mVU.profiler.EmitOp(opIBLEZ);
 	}
 	pass3 { mVUlog("IBLEZ vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Fs_, branchAddr(mVU), branchAddr(mVU)); }
@@ -2153,14 +2206,7 @@ mVUop(mVU_IBLTZ)
 	pass1 { mVUanalyzeCondBranch1(mVU, _Is_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_Less);
+		EmitVICondition(mVU, Jcc_Less, 0);
 		mVU.profiler.EmitOp(opIBLTZ);
 	}
 	pass3 { mVUlog("IBLTZ vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Fs_, branchAddr(mVU), branchAddr(mVU)); }
@@ -2172,24 +2218,7 @@ mVUop(mVU_IBNE)
 	pass1 { mVUanalyzeCondBranch2(mVU, _Is_, _It_); }
 	pass2
 	{
-		if (mVUlow.memReadIs)
-			xMOV(gprT1, ptr32[&mVU.VIbackup]);
-		else
-			mVU.regAlloc->moveVIToGPR(gprT1, _Is_);
-
-		if (mVUlow.memReadIt)
-			xXOR(gprT1, ptr32[&mVU.VIbackup]);
-		else
-		{
-			const xRegister32& regT = mVU.regAlloc->allocGPR(_It_);
-			xXOR(gprT1, regT);
-			mVU.regAlloc->clearNeeded(regT);
-		}
-
-		if (!(isBadOrEvil))
-			xMOV(ptr32[&mVU.branch], gprT1);
-		else
-			condEvilBranch(mVU, Jcc_NotEqual);
+		EmitVICondition(mVU, Jcc_NotEqual, _It_);
 		mVU.profiler.EmitOp(opIBNE);
 	}
 	pass3 { mVUlog("IBNE vi%02d, vi%02d [<a href=\"#addr%04x\">%04x</a>]", _Ft_, _Fs_, branchAddr(mVU), branchAddr(mVU)); }

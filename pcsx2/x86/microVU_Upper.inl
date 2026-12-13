@@ -7,7 +7,7 @@
 // mVUupdateFlags() - Updates status/mac flags
 //------------------------------------------------------------------
 
-#define AND_XYZW ((_XYZW_SS && modXYZW) ? (1) : (mFLAG.doFlag ? (_X_Y_Z_W) : (flipMask[_X_Y_Z_W])))
+#define AND_XYZW ((_XYZW_SS && modXYZW) ? (1) : (mFLAG.doFlag ? (_X_Y_Z_W) : (mVULaneMask[_X_Y_Z_W])))
 #define ADD_XYZW ((_XYZW_SS && modXYZW) ? (_X ? 3 : (_Y ? 2 : (_Z ? 1 : 0))) : 0)
 #define SHIFT_XYZW(gprReg) \
 	do { \
@@ -23,13 +23,127 @@ alignas(16) const u32 sse4_compvals[2][4] = {
 	{0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff}, //1111
 };
 
-// Note: If modXYZW is true, then it adjusts XYZW for Single Scalar operations
-static void mVUupdateFlags(mV, const xmm& reg, const xmm& regT1in = xEmptyReg, const xmm& regT2in = xEmptyReg, bool modXYZW = 1)
+// The low and high nibbles each describe four active MAC lanes. Collapse
+// them to current and sticky bits without branching on vector data.
+alignas(64) static constexpr auto s_macro_status = [] {
+	std::array<u32, 256> flags{};
+	for (size_t i = 0; i < flags.size(); i++)
+	{
+		flags[i] = ((i & 0x0f) ? 0x041u : 0u) | ((i & 0xf0) ? 0x082u : 0u);
+	}
+	return flags;
+}();
+
+// After PACKSSDW each word's high byte carries its original sign.
+// Select zero/sign bytes in MAC order and zero inactive lanes in one shuffle.
+alignas(64) static constexpr auto s_flag_shuffle = [] {
+	std::array<std::array<u8, 16>, 36 * 2> masks{};
+	for (u32 index = 0; index < 36; ++index)
+	{
+		auto& mask = masks[index];
+		mask.fill(0x80);
+		if (index >= 32)
+		{
+			// Scalar operations compute in lane zero, even for Y, Z and W.
+			mask[index - 32] = 1;
+			mask[index - 32 + 4] = 9;
+			continue;
+		}
+		for (u32 lane = 0; lane < 4; ++lane)
+		{
+			if (index & (1u << lane))
+			{
+				const u32 source = (index & 16u) ? 3 - lane : lane;
+				mask[lane] = static_cast<u8>(source * 2 + 1);
+				mask[lane + 4] = static_cast<u8>(source * 2 + 9);
+			}
+		}
+	}
+	// Duplicate zero and sign masks for both current and sticky status.
+	for (u32 index = 0; index < 36; ++index)
+	{
+		for (u32 lane = 0; lane < 8; ++lane)
+		{
+			masks[36 + index][lane] = masks[index][lane];
+			masks[36 + index][lane + 8] = masks[index][lane];
+		}
+	}
+	return masks;
+}();
+
+// COP2 writes architectural flags. Microprograms retain the delayed lane masks.
+static bool PrepareStatusFlags(mV, const x32& sReg)
+{
+	const bool packed_status = mVU.cop2 && sFLAG.doFlag;
+	if (packed_status)
+	{
+		const u16 info = g_pCurInstInfo->info;
+		const bool resume = (info & EEINST_COP2_FMAC_RESUME) != 0;
+		const bool continues = (info & EEINST_COP2_FMAC_CONTINUES) != 0;
+		// Keep the original status above a byte of raw zero/sign masks.
+		// OR preserves "any lane" across FMACs even with different masks.
+		// The overflow compatibility path updates architectural bits directly.
+		if (!CHECK_VUOVERFLOWHACK && !resume && continues)
+		{
+			xSHL(sReg, 8);
+		}
+		if (!continues)
+		{
+			if (!CHECK_VUOVERFLOWHACK && resume)
+			{
+				xMOVZX(gprT1, xRegister8(sReg));
+				xSHR(sReg, 8);
+				xMOV64(gprT2q, reinterpret_cast<sptr>(s_macro_status.data()));
+				xOR(sReg, ptr32[gprT1q * 4 + gprT2q]);
+			}
+			xAND(sReg, 0xff0);
+		}
+	}
+	else if (sFLAG.doFlag)
+	{
+		mVUallocSFLAGa(sReg, sFLAG.lastWrite); // Get Prev Status Flag
+		if (sFLAG.doNonSticky)
+		{
+			xAND(sReg, 0xfffc00ff); // Clear O,U,S,Z flags
+		}
+	}
+	return packed_status;
+}
+
+// Self-subtraction already materialized +0 in every active lane.
+static void EmitPositiveZeroFlags(mV)
+{
+	if (!sFLAG.doFlag && !mFLAG.doFlag)
+	{
+		return;
+	}
+
+	const x32& sReg = getFlagReg(sFLAG.write);
+	const bool packed_status = PrepareStatusFlags(mVU, sReg);
+	const u32 mask = _X_Y_Z_W;
+	if (mFLAG.doFlag)
+	{
+		xMOV(gprT1, mask);
+		mVUallocMFLAGb(mVU, gprT1, mFLAG.write);
+	}
+	if (packed_status)
+	{
+		const bool chained = !CHECK_VUOVERFLOWHACK && (g_pCurInstInfo->info & EEINST_COP2_FMAC_CONTINUES);
+		xOR(sReg, chained ? mask : s_macro_status[mask]);
+	}
+	else if (sFLAG.doFlag)
+	{
+		const u32 zeros = mFLAG.doFlag ? mask : (_XYZW_SS ? 1u : mVULaneMask[mask]);
+		xOR(sReg, sFLAG.doNonSticky ? zeros * 0x101u : zeros);
+	}
+}
+
+// Scalar operations normally leave their result in lane zero.
+static void mVUupdateFlags(mV, const xmm& reg, const xmm& regT1in = xEmptyReg, const xmm& regT2in = xEmptyReg, bool modXYZW = true)
 {
 	const x32& mReg = gprT1;
 	const x32& sReg = getFlagReg(sFLAG.write);
 	bool regT1b = regT1in.IsEmpty(), regT2b = false;
-	static const u16 flipMask[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 
 	//SysPrintf("Status = %d; Mac = %d\n", sFLAG.doFlag, mFLAG.doFlag);
 	if (!sFLAG.doFlag && !mFLAG.doFlag)
@@ -38,7 +152,9 @@ static void mVUupdateFlags(mV, const xmm& reg, const xmm& regT1in = xEmptyReg, c
 	const xmm& regT1 = regT1b ? mVU.regAlloc->allocReg() : regT1in;
 
 	xmm regT2 = reg;
-	if ((mFLAG.doFlag && !(_XYZW_SS && modXYZW)))
+	const bool check_overflow = sFLAG.doFlag && CHECK_VUOVERFLOWHACK;
+	const bool reverse = mFLAG.doFlag && !(_XYZW_SS && modXYZW);
+	if (reverse && check_overflow)
 	{
 		regT2 = regT2in;
 		if (regT2.IsEmpty())
@@ -51,42 +167,36 @@ static void mVUupdateFlags(mV, const xmm& reg, const xmm& regT1in = xEmptyReg, c
 	else
 		regT2 = reg;
 
-	if (sFLAG.doFlag)
-	{
-		mVUallocSFLAGa(sReg, sFLAG.lastWrite); // Get Prev Status Flag
-		if (sFLAG.doNonSticky)
-			xAND(sReg, 0xfffc00ff); // Clear O,U,S,Z flags
-	}
+	const bool packed_status = PrepareStatusFlags(mVU, sReg);
 
 	//-------------------------Check for Signed flags------------------------------
 
-	xMOVMSKPS(mReg,  regT2); // Move the Sign Bits of the t2reg
-	xXOR.PS  (regT1, regT1); // Clear regT1
-	xCMPEQ.PS(regT1, regT2); // Set all F's if each vector is zero
-	xMOVMSKPS(gprT2, regT1); // Used for Zero Flag Calculation
-
-	xAND(mReg, AND_XYZW); // Grab "Is Signed" bits from the previous calculation
-	xSHL(mReg, 4);
-
-	//-------------------------Check for Zero flags------------------------------
-
-	xAND(gprT2, AND_XYZW); // Grab "Is Zero" bits from the previous calculation
-	xOR(mReg, gprT2);
+	xXOR.PS(regT1, regT1);
+	xCMPEQ.PS(regT1, regT2);
+	// Signed saturation preserves bit 31 even for negative zero. Gather
+	// four zero bits followed by four signs in a single vector-to-GPR move.
+	xPACK.SSDW(regT1, regT2);
+	const u32 active_lanes = AND_XYZW;
+	const bool scalar_mac = mFLAG.doFlag && _XYZW_SS && modXYZW && !check_overflow;
+	const u32 shuffle = scalar_mac ? 32u + ADD_XYZW : active_lanes + ((reverse && !check_overflow) ? 16u : 0u);
+	const bool duplicate = sFLAG.doFlag && !packed_status && sFLAG.doNonSticky && !(mFLAG.doFlag && check_overflow);
+	xPSHUF.B(regT1, ptr128[s_flag_shuffle[duplicate ? 36u + shuffle : shuffle].data()]);
+	xPMOVMSKB(mReg, regT1);
 
 	//-------------------------Overflow Flags-----------------------------------
 	// We can't really do this because of the limited range of x86 and the value MIGHT genuinely be FLT_MAX (x86)
 	// so this will need to remain as a gamefix for the one game that needs it (Superman Returns)
 	// until some sort of soft float implementation.
-	if (sFLAG.doFlag && CHECK_VUOVERFLOWHACK)
+	if (check_overflow)
 	{
 		//Calculate overflow
 		xAND.PS(regT1, regT2, ptr128[&sse4_compvals[1][0]]); // Remove sign flags (we don't care)
 		xCMPNLT.PS(regT1, ptr128[&sse4_compvals[0][0]]); // Compare if T1 == FLT_MAX
 		xMOVMSKPS(gprT2, regT1); // Grab sign bits  for equal results
-		xAND(gprT2, AND_XYZW); // Grab "Is FLT_MAX" bits from the previous calculation
+		xAND(gprT2, active_lanes); // Grab "Is FLT_MAX" bits from the previous calculation
 		xForwardJump32 oJMP(Jcc_Zero);
 
-		xOR(sReg, 0x820000);
+		xOR(sReg, packed_status ? 0x208 : 0x820000);
 		if (mFLAG.doFlag)
 		{
 			xSHL(gprT2, 12); // Add the results to the MAC Flag
@@ -99,14 +209,53 @@ static void mVUupdateFlags(mV, const xmm& reg, const xmm& regT1in = xEmptyReg, c
 	//-------------------------Write back flags------------------------------
 	if (mFLAG.doFlag)
 	{
-		SHIFT_XYZW(mReg); // If it was Single Scalar, move the flags in to the correct position
-		mVUallocMFLAGb(mVU, mReg, mFLAG.write); // Set Mac Flag
+		if (check_overflow)
+		{
+			// Compatibility mode combines overflow with the unshifted masks.
+			SHIFT_XYZW(mReg);
+		}
+		if (duplicate)
+		{
+			// The high byte belongs only to status. Extract MAC separately
+			// so its store can run in parallel with the status merge.
+			xMOVZX(gprT2, xRegister8(mReg));
+			mVUallocMFLAGb(mVU, gprT2, mFLAG.write);
+		}
+		else
+		{
+			mVUallocMFLAGb(mVU, mReg, mFLAG.write);
+		}
 	}
-	if (sFLAG.doFlag)
+	if (packed_status)
 	{
-		xAND(mReg, 0xFF); // Ignore overflow bits, they're handled separately
+		if (check_overflow && mFLAG.doFlag)
+		{
+			xAND(mReg, 0xff); // Overflow is already recorded in the packed status.
+		}
+		const u16 info = g_pCurInstInfo->info;
+		if (!check_overflow && (info & EEINST_COP2_FMAC_CONTINUES))
+		{
+			xOR(sReg, mReg);
+		}
+		else
+		{
+			// The final FMAC already loaded the table before computing the
+			// current flags. Only the overflow check uses gprT2 above.
+			if (check_overflow || !(info & EEINST_COP2_FMAC_RESUME))
+			{
+				xMOV64(gprT2q, reinterpret_cast<sptr>(s_macro_status.data()));
+			}
+			xOR(sReg, ptr32[gprT1q * 4 + gprT2q]);
+		}
+	}
+	else if (sFLAG.doFlag)
+	{
+		if (check_overflow && mFLAG.doFlag)
+		{
+			xAND(mReg, 0xff); // Overflow is recorded separately in status.
+		}
 		xOR(sReg, mReg);
-		if (sFLAG.doNonSticky)
+		if (sFLAG.doNonSticky && !duplicate)
 		{
 			xSHL(mReg, 8);
 			xOR(sReg, mReg);
@@ -178,7 +327,7 @@ static bool doSafeSub(microVU& mVU, int opCase, int opType, bool isACC)
 		{
 			const xmm& Fs = mVU.regAlloc->allocReg(-1, isACC ? 32 : _Fd_, _X_Y_Z_W);
 			xPXOR(Fs, Fs); // Set to Positive 0
-			mVUupdateFlags(mVU, Fs);
+			EmitPositiveZeroFlags(mVU);
 			mVU.regAlloc->clearNeeded(Fs);
 			return true;
 		}
@@ -186,8 +335,53 @@ static bool doSafeSub(microVU& mVU, int opCase, int opType, bool isACC)
 	return false;
 }
 
+static void SetupBroadcastFt(microVU& mVU, xmm& Ft, xmm& tempFt, int& clampType)
+{
+	if (_Ft_ == 0)
+	{
+		// VF00 is always (0, 0, 0, 1). Materialize the broadcast
+		// without allocating a second register for the source.
+		Ft = mVU.regAlloc->allocReg();
+		if (_bc_w)
+		{
+			xMOVAPS(Ft, ptr128[mVUglob.one]);
+		}
+		else
+		{
+			xPXOR(Ft, Ft);
+		}
+		// VF00 broadcasts are exact zero or one in every lane.
+		clampType &= ~cFt;
+		tempFt = Ft;
+		return;
+	}
+
+	// Fold a cold vector load into the shuffle. A live VF, a shared
+	// operand or the EE's COP2 allocator still needs the register path.
+	if (!mVU.cop2 && _Ft_ != _Fs_ && !mVU.regAlloc->hasRegVF(_Ft_))
+	{
+		Ft = mVU.regAlloc->allocReg();
+		xPSHUF.D(Ft, ptr128[&mVU.regs().VF[_Ft_]], static_cast<u8>(_bc_ * 0x55u));
+		tempFt = Ft;
+		return;
+	}
+
+	const xmm& source = mVU.regAlloc->allocReg(_Ft_);
+	if (_XYZW_SS && _bc_x && !clampE && !(clampType & cFt))
+	{
+		// Scalar X is already in the low lane. Keep this source read-only.
+		Ft = source;
+		tempFt = xEmptyReg;
+		return;
+	}
+	Ft = mVU.regAlloc->allocReg();
+	mVUunpack_xyzw(Ft, source, _bc_);
+	mVU.regAlloc->clearNeeded(source);
+	tempFt = Ft;
+}
+
 // Sets Up Ft Reg for Normal, BC, I, and Q Cases
-static void setupFtReg(microVU& mVU, xmm& Ft, xmm& tempFt, int opCase, int clampType)
+static void setupFtReg(microVU& mVU, xmm& Ft, xmm& tempFt, int opCase, int& clampType)
 {
 	opCase1
 	{
@@ -200,11 +394,7 @@ static void setupFtReg(microVU& mVU, xmm& Ft, xmm& tempFt, int opCase, int clamp
 	}
 	opCase2
 	{
-		tempFt = mVU.regAlloc->allocReg(_Ft_);
-		Ft     = mVU.regAlloc->allocReg();
-		mVUunpack_xyzw(Ft, tempFt, _bc_);
-		mVU.regAlloc->clearNeeded(tempFt);
-		tempFt = Ft;
+		SetupBroadcastFt(mVU, Ft, tempFt, clampType);
 	}
 	opCase3
 	{
@@ -227,6 +417,68 @@ static void setupFtReg(microVU& mVU, xmm& Ft, xmm& tempFt, int opCase, int clamp
 	}
 }
 
+// The other operand has already been prepared. A full self-write can
+// consume the cached source unless Ft could still alias it.
+static xmm AllocateFmacResult(microVU& mVU, const xmm& tempFt)
+{
+	const bool reuse = _X_Y_Z_W == 0xf && _Fs_ == _Fd_ && _Fs_ != 0 && (_Fs_ != _Ft_ || !tempFt.IsEmpty());
+	return mVU.regAlloc->allocReg(_Fs_, _Fd_, _X_Y_Z_W, !reuse);
+}
+
+// A cached source can feed the arithmetic or the first clamp directly.
+// Keep sign-preserving and extra-clamp modes on the general path.
+static bool TryVectorFmac(microVU& mVU, int dest, int opType, int clampType, const xmm& Ft, const xmm& tempFt, xmm& result)
+{
+	// A broadcast or clamped copy has already detached Ft from its VF.
+	// X is already in the low lane. Other scalar writes need a shuffle.
+	// Preserve the special scalar ADDi rounding path when requested.
+	const bool alias = tempFt.IsEmpty() && (_Fs_ == _Ft_ || dest == _Ft_);
+	const bool direct_write = _X_Y_Z_W == 0xf || (dest > 0 && dest < 32 && _X_Y_Z_W && !_XYZW_SS2);
+	const bool add_i = opType == 5 && (!_XYZW_SS || !CHECK_VUADDSUBHACK);
+	if (!x86Emitter::use_avx || !direct_write || (opType > 2 && !add_i) || clampE ||
+		dest == _Fs_ || alias ||
+		((clampType & cFs) && CHECK_VU_SIGN_OVERFLOW(mVU.index)) || !mVU.regAlloc->hasRegVF(_Fs_))
+	{
+		return false;
+	}
+
+	const xmm& source = mVU.regAlloc->allocReg(_Fs_);
+	result = mVU.regAlloc->allocOverwriteVF(dest, _X_Y_Z_W);
+	if (clampType & cFt)
+	{
+		mVUclamp2(mVU, Ft, xEmptyReg, _X_Y_Z_W);
+	}
+	const bool clamp = (clampType & cFs) && CHECK_VU_OVERFLOW(mVU.index) && _Fs_ != 0;
+	if (clamp)
+	{
+		if (_XYZW_SS)
+		{
+			xMIN.SS(result, source, ptr32[mVUglob.maxvals]);
+			xMAX.SS(result, ptr32[mVUglob.minvals]);
+		}
+		else
+		{
+			xMIN.PS(result, source, ptr128[mVUglob.maxvals]);
+			xMAX.PS(result, ptr128[mVUglob.minvals]);
+		}
+	}
+	const xmm& lhs = clamp ? result : source;
+	if (opType == 0 || add_i)
+	{
+		(_XYZW_SS ? xADD.SS : xADD.PS)(result, lhs, Ft);
+	}
+	else if (opType == 1)
+	{
+		(_XYZW_SS ? xSUB.SS : xSUB.PS)(result, lhs, Ft);
+	}
+	else
+	{
+		(_XYZW_SS ? xMUL.SS : xMUL.PS)(result, lhs, Ft);
+	}
+	mVU.regAlloc->clearNeeded(source);
+	return true;
+}
+
 // Normal FMAC Opcodes
 static void mVU_FMACa(microVU& mVU, int recPass, int opCase, int opType, bool isACC, microOpcode opEnum, int clampType)
 {
@@ -234,21 +486,36 @@ static void mVU_FMACa(microVU& mVU, int recPass, int opCase, int opType, bool is
 	pass2
 	{
 		if (doSafeSub(mVU, opCase, opType, isACC))
+		{
 			return;
+		}
 
 		xmm Fs, Ft, ACC, tempFt;
 		setupFtReg(mVU, Ft, tempFt, opCase, clampType);
 
-		if (isACC)
+		if (TryVectorFmac(mVU, isACC ? 32 : _Fd_, opType, clampType, Ft, tempFt, Fs))
+		{
+			mVUupdateFlags(mVU, Fs, tempFt);
+			mVU.regAlloc->clearNeeded(Fs);
+			mVU.regAlloc->clearNeeded(Ft);
+			mVU.profiler.EmitOp(opEnum);
+			return;
+		}
+
+		const bool partial_acc = isACC && _X_Y_Z_W != 0xf;
+		if (partial_acc)
 		{
 			Fs = mVU.regAlloc->allocReg(_Fs_, 0, _X_Y_Z_W);
-			ACC = mVU.regAlloc->allocReg((_X_Y_Z_W == 0xf) ? -1 : 32, 32, 0xf, 0);
-			if (_XYZW_SS2)
-				xPSHUF.D(ACC, ACC, shuffleSS(_X_Y_Z_W));
+			ACC = mVU.regAlloc->allocReg(32, 32, 0xf, false);
+		}
+		else if (isACC)
+		{
+			// Full writes can name the arithmetic result ACC immediately.
+			Fs = mVU.regAlloc->allocReg(_Fs_, 32, 0xf);
 		}
 		else
 		{
-			Fs = mVU.regAlloc->allocReg(_Fs_, _Fd_, _X_Y_Z_W);
+			Fs = AllocateFmacResult(mVU, tempFt);
 		}
 
 		if (clampType & cFt) mVUclamp2(mVU, Ft, xEmptyReg, _X_Y_Z_W);
@@ -257,18 +524,22 @@ static void mVU_FMACa(microVU& mVU, int recPass, int opCase, int opType, bool is
 		if (_XYZW_SS) SSE_SS[opType](mVU, Fs, Ft, xEmptyReg, xEmptyReg);
 		else          SSE_PS[opType](mVU, Fs, Ft, xEmptyReg, xEmptyReg);
 
-		if (isACC)
+		if (partial_acc)
 		{
-			if (_XYZW_SS)
-				xMOVSS(ACC, Fs);
-			else
-				mVUmergeRegs(ACC, Fs, _X_Y_Z_W);
-			mVUupdateFlags(mVU, ACC, Fs, tempFt);
+			// Scalar results are already in lane zero. Insert them directly
+			// and sample flags there instead of shuffling ACC out and back.
+			mVUmergeRegs(ACC, Fs, _X_Y_Z_W, true);
 			if (_XYZW_SS2)
-				xPSHUF.D(ACC, ACC, shuffleSS(_X_Y_Z_W));
+			{
+				mVUupdateFlags(mVU, Fs, tempFt);
+			}
+			else
+			{
+				mVUupdateFlags(mVU, ACC, Fs, tempFt);
+			}
 			mVU.regAlloc->clearNeeded(ACC);
 		}
-		else if (opType < 3 || opType == 5) // Not Min/Max or is ADDi(5) (TODO: Reorganise this so its < 4 including ADDi)
+		else if (isACC || opType < 3 || opType == 5)
 			mVUupdateFlags(mVU, Fs, tempFt);
 
 		mVU.regAlloc->clearNeeded(Fs); // Always Clear Written Reg First
@@ -292,7 +563,11 @@ static void mVU_FMACb(microVU& mVU, int recPass, int opCase, int opType, microOp
 		xmm Fs, Ft, ACC, tempFt;
 		setupFtReg(mVU, Ft, tempFt, opCase, clampType);
 
-		Fs = mVU.regAlloc->allocReg(_Fs_, 0, _X_Y_Z_W);
+		// The broadcast or immediate is disposable. Keep the source cached
+		// and multiply into that temporary without changing operand order.
+		const bool direct = x86Emitter::use_avx && !tempFt.IsEmpty() && !_XYZW_SS2 &&
+		                    !clampE && !(clampType & cFs);
+		Fs = direct ? mVU.regAlloc->allocReg(_Fs_) : mVU.regAlloc->allocReg(_Fs_, 0, _X_Y_Z_W);
 		ACC = mVU.regAlloc->allocReg(32, 32, 0xf, false);
 
 		if (_XYZW_SS2)
@@ -301,8 +576,29 @@ static void mVU_FMACb(microVU& mVU, int recPass, int opCase, int opType, microOp
 		if (clampType & cFt) mVUclamp2(mVU, Ft, xEmptyReg, _X_Y_Z_W);
 		if (clampType & cFs) mVUclamp2(mVU, Fs, xEmptyReg, _X_Y_Z_W);
 
-		if (_XYZW_SS) SSE_SS[2](mVU, Fs, Ft, xEmptyReg, xEmptyReg);
-		else          SSE_PS[2](mVU, Fs, Ft, xEmptyReg, xEmptyReg);
+		if (direct)
+		{
+			if (_XYZW_SS)
+			{
+				xMUL.SS(Ft, Fs, Ft);
+			}
+			else
+			{
+				xMUL.PS(Ft, Fs, Ft);
+			}
+			mVU.regAlloc->clearNeeded(Fs);
+			Fs = Ft;
+			Ft = xEmptyReg;
+			tempFt = xEmptyReg;
+		}
+		else if (_XYZW_SS)
+		{
+			SSE_MULSS(mVU, Fs, Ft);
+		}
+		else
+		{
+			SSE_MULPS(mVU, Fs, Ft);
+		}
 
 		if (_XYZW_SS || _X_Y_Z_W == 0xf)
 		{
@@ -312,13 +608,29 @@ static void mVU_FMACb(microVU& mVU, int recPass, int opCase, int opType, microOp
 			if (_XYZW_SS && _X_Y_Z_W != 8)
 				xPSHUF.D(ACC, ACC, shuffleSS(_X_Y_Z_W));
 		}
+		else if (x86Emitter::use_avx && !clampE)
+		{
+			// Consume the rounded product in place. Keep ACC as the first
+			// operand for subtraction and NaN propagation, then blend once.
+			if (opType == 0)
+			{
+				xADD.PS(Fs, ACC, Fs);
+			}
+			else
+			{
+				xSUB.PS(Fs, ACC, Fs);
+			}
+			mVUmergeRegs(ACC, Fs, _X_Y_Z_W);
+			mVUupdateFlags(mVU, Fs, tempFt);
+		}
 		else
 		{
 			const xmm& tempACC = mVU.regAlloc->allocReg();
 			xMOVAPS(tempACC, ACC);
 			SSE_PS[opType](mVU, tempACC, Fs, tempFt, xEmptyReg);
 			mVUmergeRegs(ACC, tempACC, _X_Y_Z_W);
-			mVUupdateFlags(mVU, ACC, Fs, tempFt);
+			// Flag extraction masks inactive lanes, so it can run alongside the blend.
+			mVUupdateFlags(mVU, tempACC, Fs, tempFt);
 			mVU.regAlloc->clearNeeded(tempACC);
 		}
 
@@ -332,7 +644,7 @@ static void mVU_FMACb(microVU& mVU, int recPass, int opCase, int opType, microOp
 }
 
 // MADD Opcodes
-static void mVU_FMACc(microVU& mVU, int recPass, int opCase, microOpcode opEnum, int clampType)
+static void mVU_FMACc(microVU& mVU, int recPass, int opCase, microOpcode opEnum, int clampType, bool subtract = false)
 {
 	pass1 { setupPass1(mVU, opCase, false, false); }
 	pass2
@@ -340,22 +652,60 @@ static void mVU_FMACc(microVU& mVU, int recPass, int opCase, microOpcode opEnum,
 		xmm Fs, Ft, ACC, tempFt;
 		setupFtReg(mVU, Ft, tempFt, opCase, clampType);
 
-		ACC = mVU.regAlloc->allocReg(32);
-		Fs = mVU.regAlloc->allocReg(_Fs_, _Fd_, _X_Y_Z_W);
+		// MADD reads ACC. Never clamp the cached architectural value in
+		// place. A scalar clone also selects Y/Z/W without a restore shuffle.
+		const bool clamp_acc = clampE || ((clampType & cACC) &&
+											 (CHECK_VU_OVERFLOW(mVU.index) || CHECK_VU_SIGN_OVERFLOW(mVU.index)));
+		const int acc_mask = _XYZW_SS ? _X_Y_Z_W : 0xf;
+		ACC = (_XYZW_SS2 || clamp_acc) ? mVU.regAlloc->allocReg(32, 0, acc_mask) : mVU.regAlloc->allocReg(32);
+		const bool multiplied = TryVectorFmac(mVU, _Fd_, 2, clampType, Ft, tempFt, Fs);
+		if (!multiplied)
+		{
+			Fs = AllocateFmacResult(mVU, tempFt);
+			if (clampType & cFt)
+			{
+				mVUclamp2(mVU, Ft, xEmptyReg, _X_Y_Z_W);
+			}
+			if (clampType & cFs)
+			{
+				mVUclamp2(mVU, Fs, xEmptyReg, _X_Y_Z_W);
+			}
+		}
+		if (clampType & cACC)
+		{
+			mVUclamp2(mVU, ACC, xEmptyReg, _X_Y_Z_W);
+		}
 
-		if (_XYZW_SS2)
-			xPSHUF.D(ACC, ACC, shuffleSS(_X_Y_Z_W));
-
-		if (clampType & cFt)  mVUclamp2(mVU, Ft,  xEmptyReg, _X_Y_Z_W);
-		if (clampType & cFs)  mVUclamp2(mVU, Fs,  xEmptyReg, _X_Y_Z_W);
-		if (clampType & cACC) mVUclamp2(mVU, ACC, xEmptyReg, _X_Y_Z_W);
-
-
-		if (_XYZW_SS) { SSE_SS[2](mVU, Fs, Ft, xEmptyReg, xEmptyReg); SSE_SS[0](mVU, Fs, ACC, tempFt, xEmptyReg); }
-		else          { SSE_PS[2](mVU, Fs, Ft, xEmptyReg, xEmptyReg); SSE_PS[0](mVU, Fs, ACC, tempFt, xEmptyReg); }
-
-		if (_XYZW_SS2)
-			xPSHUF.D(ACC, ACC, shuffleSS(_X_Y_Z_W));
+		if (_XYZW_SS)
+		{
+			if (!multiplied)
+			{
+				SSE_MULSS(mVU, Fs, Ft);
+			}
+			if (subtract)
+			{
+				xSUB.SS(Fs, ACC, Fs);
+			}
+			else
+			{
+				SSE_ADDSS(mVU, Fs, ACC, tempFt);
+			}
+		}
+		else
+		{
+			if (!multiplied)
+			{
+				SSE_MULPS(mVU, Fs, Ft);
+			}
+			if (subtract)
+			{
+				xSUB.PS(Fs, ACC, Fs);
+			}
+			else
+			{
+				SSE_ADDPS(mVU, Fs, ACC, tempFt);
+			}
+		}
 
 		mVUupdateFlags(mVU, Fs, tempFt);
 
@@ -371,6 +721,13 @@ static void mVU_FMACc(microVU& mVU, int recPass, int opCase, microOpcode opEnum,
 // MSUB Opcodes
 static void mVU_FMACd(microVU& mVU, int recPass, int opCase, microOpcode opEnum, int clampType)
 {
+	// With a read-only ACC, the rounded product can become the result.
+	// Keep the original path when subtraction must clamp either input.
+	if (x86Emitter::use_avx && !clampE && !(clampType & cACC))
+	{
+		mVU_FMACc(mVU, recPass, opCase, opEnum, clampType, true);
+		return;
+	}
 	pass1 { setupPass1(mVU, opCase, false, false); }
 	pass2
 	{
@@ -398,6 +755,28 @@ static void mVU_FMACd(microVU& mVU, int recPass, int opCase, microOpcode opEnum,
 	pass4 { mVUregs.needExactMatch |= 8; }
 }
 
+// Feed cached vectors directly to unary operations. Scalar Y/Z/W
+// still need the allocator's shuffle into the low lane.
+template <typename Emit>
+static void EmitUnaryVF(microVU& mVU, bool separate, Emit emit)
+{
+	if (separate && _Fs_ != _Ft_ && _X_Y_Z_W && !_XYZW_SS2 && mVU.regAlloc->hasRegVF(_Fs_))
+	{
+		const xmm& source = mVU.regAlloc->allocReg(_Fs_);
+		const xmm& result = mVU.regAlloc->allocOverwriteVF(_Ft_, _X_Y_Z_W);
+		emit(result, source);
+		mVU.regAlloc->clearNeeded(source);
+		mVU.regAlloc->clearNeeded(result);
+	}
+	else
+	{
+		const bool reuse = _Fs_ == _Ft_ && _X_Y_Z_W == 0xf;
+		const xmm& result = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !reuse);
+		emit(result, result);
+		mVU.regAlloc->clearNeeded(result);
+	}
+}
+
 // ABS Opcode
 mVUop(mVU_ABS)
 {
@@ -406,9 +785,9 @@ mVUop(mVU_ABS)
 	{
 		if (!_Ft_)
 			return;
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !((_Fs_ == _Ft_) && (_X_Y_Z_W == 0xf)));
-		xAND.PS(Fs, ptr128[mVUglob.absclip]);
-		mVU.regAlloc->clearNeeded(Fs);
+		EmitUnaryVF(mVU, x86Emitter::use_avx, [](const xmm& result, const xmm& source) {
+			xAND.PS(result, source, ptr128[mVUglob.absclip]);
+		});
 		mVU.profiler.EmitOp(opABS);
 	}
 	pass3
@@ -424,11 +803,9 @@ mVUop(mVU_OPMULA)
 	pass1 { mVUanalyzeFMAC1(mVU, 0, _Fs_, _Ft_); }
 	pass2
 	{
-		const xmm& Ft = mVU.regAlloc->allocReg(_Ft_, 0, _X_Y_Z_W);
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, 32, _X_Y_Z_W);
+		const xmm& Ft = mVU.regAlloc->allocReg<0xD2>(_Ft_, 0, _X_Y_Z_W);
+		const xmm& Fs = mVU.regAlloc->allocReg<0xC9>(_Fs_, 32, _X_Y_Z_W);
 
-		xPSHUF.D(Fs, Fs, 0xC9); // WXZY
-		xPSHUF.D(Ft, Ft, 0xD2); // WYXZ
 		SSE_MULPS(mVU, Fs, Ft);
 		mVU.regAlloc->clearNeeded(Ft);
 		mVUupdateFlags(mVU, Fs);
@@ -450,12 +827,10 @@ mVUop(mVU_OPMSUB)
 	pass1 { mVUanalyzeFMAC1(mVU, _Fd_, _Fs_, _Ft_); }
 	pass2
 	{
-		const xmm& Ft = mVU.regAlloc->allocReg(_Ft_, 0, 0xf);
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, 0, 0xf);
+		const xmm& Ft = mVU.regAlloc->allocReg<0xD2>(_Ft_, 0, 0xf);
+		const xmm& Fs = mVU.regAlloc->allocReg<0xC9>(_Fs_, 0, 0xf);
 		const xmm& ACC = mVU.regAlloc->allocReg(32, _Fd_, _X_Y_Z_W);
 
-		xPSHUF.D(Fs, Fs, 0xC9); // WXZY
-		xPSHUF.D(Ft, Ft, 0xD2); // WYXZ
 		SSE_MULPS(mVU, Fs,  Ft);
 		SSE_SUBPS(mVU, ACC, Fs);
 		mVU.regAlloc->clearNeeded(Fs);
@@ -481,20 +856,20 @@ static void mVU_FTOIx(mP, const float* addr, microOpcode opEnum)
 	{
 		if (!_Ft_)
 			return;
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !((_Fs_ == _Ft_) && (_X_Y_Z_W == 0xf)));
-		const xmm& t1 = mVU.regAlloc->allocReg();
-
-		// cvttps2dq returns 0x8000000 for any unrepresentable values.
-		// We want it to return 0x8000000 for negative and 0x7fffffff for positive.
-		// So for unrepresentable positive values, xor with 0xffffffff to turn 0x80000000 into 0x7fffffff.
-		if (addr)
-			xMUL.PS(Fs, ptr128[addr]);
-		xPCMP.GTD(t1, Fs, ptr128[mVUglob.I32MAXF]);
-		xCVTTPS2DQ(Fs, Fs);
-		xPXOR(Fs, t1);
-
-		mVU.regAlloc->clearNeeded(Fs);
-		mVU.regAlloc->clearNeeded(t1);
+		EmitUnaryVF(mVU, !addr || x86Emitter::use_avx, [&](const xmm& result, const xmm& source) {
+			const xmm& overflow = mVU.regAlloc->allocReg();
+			if (addr)
+			{
+				xMUL.PS(result, source, ptr128[addr]);
+			}
+			const xmm& scaled = addr ? result : source;
+			// CVTTPS2DQ returns INT_MIN for either overflow. Invert only
+			// positive overflow lanes to saturate them to INT_MAX.
+			xPCMP.GTD(overflow, scaled, ptr128[mVUglob.I32MAXF]);
+			xCVTTPS2DQ(result, scaled);
+			xPXOR(result, overflow);
+			mVU.regAlloc->clearNeeded(overflow);
+		});
 		mVU.profiler.EmitOp(opEnum);
 	}
 	pass3
@@ -511,15 +886,16 @@ static void mVU_ITOFx(mP, const float* addr, microOpcode opEnum)
 	pass2
 	{
 		if (!_Ft_)
+		{
 			return;
-		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !((_Fs_ == _Ft_) && (_X_Y_Z_W == 0xf)));
-
-		xCVTDQ2PS(Fs, Fs);
-		if (addr)
-			xMUL.PS(Fs, ptr128[addr]);
-		//mVUclamp2(Fs, xmmT1, 15); // Clamp (not sure if this is needed)
-
-		mVU.regAlloc->clearNeeded(Fs);
+		}
+		EmitUnaryVF(mVU, true, [addr](const xmm& result, const xmm& source) {
+			xCVTDQ2PS(result, source);
+			if (addr)
+			{
+				xMUL.PS(result, ptr128[addr]);
+			}
+		});
 		mVU.profiler.EmitOp(opEnum);
 	}
 	pass3
@@ -536,36 +912,38 @@ mVUop(mVU_CLIP)
 	pass2
 	{
 		const xmm& Fs = mVU.regAlloc->allocReg(_Fs_, 0, 0xf);
-		const xmm& Ft = mVU.regAlloc->allocReg(_Ft_, 0, 0x1);
-		const xmm& t1 = mVU.regAlloc->allocReg();
-		const xmm& t2 = mVU.regAlloc->allocReg();
+		const xmm& Ft = _Ft_ ? mVU.regAlloc->allocReg<0xff>(_Ft_, 0, 0xf) : mVU.regAlloc->allocReg();
+		const xmm& neg = mVU.regAlloc->allocReg();
 
-		mVUunpack_xyzw(Ft, Ft, 0);
 		mVUallocCFLAGa(mVU, gprT1, cFLAG.lastWrite);
 		xSHL(gprT1, 6);
 
-		xPAND    (t1, Fs, ptr128[mVUglob.exponent]);
-		xPXOR    (t2, t2);
-		xPCMP.EQD(t1, t2); // Denormal check
-		xPANDN   (t1, Fs); // If denormal, set to zero, which can't be greater than any nonnegative denormal in Ft
-		xPAND    (Ft, ptr128[mVUglob.absclip]);
+		// Match vuCLIP by flooring |W| to the largest denormal. Neither
+		// sign of a denormal coordinate can pass the strict comparison.
+		if (_Ft_)
+		{
+			xPAND(Ft, ptr128[mVUglob.absclip]);
+			xPMAX.SD(Ft, ptr128[mVUglob.clipMin]);
+		}
+		else
+		{
+			xMOVAPS(Ft, ptr128[mVUglob.one]);
+		}
 
-		xPXOR    (Fs, t1, ptr128[mVUglob.signbit]); // Negate
-		xPCMP.GTD(t1, Ft); // +w, +z, +y, +x
-		xPCMP.GTD(Fs, Ft); // -w, -z, -y, -x
-
-		xPBLEND.W (Fs, t1, 0x55); // Squish together
-		xPACK.SSWB(Fs, Fs);       // Convert u16 to u8
-		xPMOVMSKB (gprT2, Fs);    // Get bitmask
-		xAND      (gprT2, 0x3f);  // Mask unused stuff
-		xAND      (gprT1, 0xffffff);
-		xOR       (gprT1, gprT2);
+		xPXOR(neg, Fs, ptr128[mVUglob.signbit]);
+		xPCMP.GTD(Fs, Ft);
+		xPCMP.GTD(neg, Ft);
+		xPBLEND.W(neg, Fs, 0x55);
+		xPACK.SSWB(neg, neg);
+		xPMOVMSKB(gprT2, neg);
+		xAND(gprT2, 0x3f); // Mask unused stuff
+		xAND(gprT1, 0xffffff);
+		xOR(gprT1, gprT2);
 
 		mVUallocCFLAGb(mVU, gprT1, cFLAG.write);
 		mVU.regAlloc->clearNeeded(Fs);
 		mVU.regAlloc->clearNeeded(Ft);
-		mVU.regAlloc->clearNeeded(t1);
-		mVU.regAlloc->clearNeeded(t2);
+		mVU.regAlloc->clearNeeded(neg);
 		mVU.profiler.EmitOp(opCLIP);
 	}
 	pass3

@@ -23,35 +23,37 @@ bool SaveStateBase::ipuDmaFreeze()
 	return IsOkay();
 }
 
+static void IPUdmaBusError(DMACh& channel, u32 index)
+{
+	dmacRegs.stat.BEIS = true;
+	dmacRegs.stat.set_flags(1u << index);
+	channel.chcr.STR = false;
+}
+
 static PCSX2_FORCE_INLINE int IPU1chain()
 {
-
-	int totalqwc = 0;
-
-	int qwc = ipu1ch.qwc;
-	u32* pMem;
-
-	pMem = (u32*)dmaGetAddr(ipu1ch.madr, false);
-
-	if (pMem == NULL)
+	const u32 initial = ipu1ch.qwc;
+	while (ipu1ch.qwc && g_BP.IFC < 8)
 	{
-		Console.Error("ipu1dma NULL!");
-		return totalqwc;
+		u32 count = std::min(ipu1ch.qwc, 8u - g_BP.IFC);
+		const u8* const source = dmaGetSpan(ipu1ch.madr, false, count);
+		if (!source)
+		{
+			IPUdmaBusError(ipu1ch, DMAC_TO_IPU);
+			IPU1Status.InProgress = false;
+			return 0;
+		}
+		const int copied = ipu_fifo.in.write(reinterpret_cast<const u32*>(source), static_cast<int>(count));
+		ipu1ch.madr += copied * 16;
+		ipu1ch.qwc -= copied;
 	}
 
-	//Write our data to the fifo
-	qwc = ipu_fifo.in.write(pMem, qwc);
-	ipu1ch.madr += qwc << 4;
-	ipu1ch.qwc -= qwc;
-	totalqwc += qwc;
-
-	//Update TADR etc
 	hwDmacSrcTadrInc(ipu1ch);
-
 	if (!ipu1ch.qwc)
+	{
 		IPU1Status.InProgress = false;
-
-	return totalqwc;
+	}
+	return static_cast<int>(initial - ipu1ch.qwc);
 }
 
 void IPU1dma()
@@ -116,7 +118,13 @@ void IPU1dma()
 	}
 
 	if (IPU1Status.InProgress)
+	{
 		totalqwc += IPU1chain();
+	}
+	if (!ipu1ch.chcr.STR)
+	{
+		return;
+	}
 
 	// Nothing has been processed except maybe a tag, or the DMA is ending
 	if (totalqwc == 0 || (IPU1Status.DMAFinished && !IPU1Status.InProgress))
@@ -153,9 +161,6 @@ void IPU0dma()
 		return;
 	}
 
-	int readsize;
-	tDMA_TAG* pMem;
-
 	if ((!(ipu0ch.chcr.STR) || (cpuRegs.interrupt & (1 << DMAC_FROM_IPU))) || (ipu0ch.qwc == 0))
 	{
 		DevCon.Warning("How??");
@@ -175,13 +180,22 @@ void IPU0dma()
 
 	pxAssert(ipu0ch.chcr.MOD == NORMAL_MODE);
 
-	pMem = dmaGetAddr(ipu0ch.madr, true);
-
-	readsize = std::min(ipu0ch.qwc, (u32)ipuRegs.ctrl.OFC);
-	ipu_fifo.out.read(pMem, readsize);
-
-	ipu0ch.madr += readsize << 4;
-	ipu0ch.qwc -= readsize;
+	const u32 readsize = std::min(ipu0ch.qwc, static_cast<u32>(ipuRegs.ctrl.OFC));
+	u32 remaining = readsize;
+	while (remaining != 0)
+	{
+		u32 count = remaining;
+		u8* const destination = dmaGetSpan(ipu0ch.madr, true, count);
+		if (!destination)
+		{
+			IPUdmaBusError(ipu0ch, DMAC_FROM_IPU);
+			return;
+		}
+		ipu_fifo.out.read(destination, count);
+		ipu0ch.madr += count * 16u;
+		ipu0ch.qwc -= count;
+		remaining -= count;
+	}
 
 	if (dmacRegs.ctrl.STS == STS_fromIPU) // STS == fromIPU
 	{

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <bit>
+
 //------------------------------------------------------------------
 // Micro VU - Pass 2 Functions
 //------------------------------------------------------------------
@@ -18,20 +20,15 @@ PCSX2_FORCE_INLINE static const x32& getFlagReg(uint fInst)
 	return *gprFlags[fInst];
 }
 
-PCSX2_FORCE_INLINE void setBitSFLAG(const x32& reg, const x32& regT, int bitTest, int bitSet)
+// Set bit 3 of each nonzero Z/S nibble. The sum cannot carry into
+// the next lane. Preserve all exception bits in the upper half.
+static PCSX2_FORCE_INLINE void GatherStatusLanes(const x32& dst, const x32& src)
 {
-	xTEST(regT, bitTest);
-	xForwardJZ8 skip;
-	xOR(reg, bitSet);
-	skip.SetTarget();
-}
-
-PCSX2_FORCE_INLINE void setBitFSEQ(const x32& reg, int bitX)
-{
-	xTEST(reg, bitX);
-	xForwardJump8 skip(Jcc_Zero);
-	xOR(reg, bitX);
-	skip.SetTarget();
+	pxAssert(dst != src);
+	xMOV(dst, src);
+	xAND(dst, 0x7777);
+	xADD(dst, 0x7777);
+	xOR(dst, src);
 }
 
 PCSX2_FORCE_INLINE void mVUallocSFLAGa(const x32& reg, int fInstance)
@@ -45,17 +42,49 @@ PCSX2_FORCE_INLINE void mVUallocSFLAGb(const x32& reg, int fInstance)
 }
 
 // Normalize Status Flag
-PCSX2_RELEASE_INLINE void mVUallocSFLAGc(const x32& reg, const x32& regT, int fInstance)
+PCSX2_RELEASE_INLINE void mVUallocSFLAGc(const x32& reg, const x32& regT, int fInstance, u32 mask = 0xffffffffu)
 {
-	xXOR(reg, reg);
-	mVUallocSFLAGa(regT, fInstance);
-	setBitSFLAG(reg, regT, 0x0f00, 0x0001); // Z  Bit
-	setBitSFLAG(reg, regT, 0xf000, 0x0002); // S  Bit
-	setBitSFLAG(reg, regT, 0x000f, 0x0040); // ZS Bit
-	setBitSFLAG(reg, regT, 0x00f0, 0x0080); // SS Bit
-	xAND(regT, 0xffff0000); // DS/DI/OS/US/D/I/O/U Bits
-	xSHR(regT, 14);
-	xOR(reg, regT);
+	mask &= 0xfffu;
+	if (!mask)
+	{
+		xXOR(reg, reg);
+		return;
+	}
+	if (!(mask & 0xc3u))
+	{
+		// No lane flags requested. Exception bits already share one shift.
+		mVUallocSFLAGa(reg, fInstance);
+		xSHR(reg, 14);
+		xAND(reg, mask & 0xf3cu);
+		return;
+	}
+	if ((mask & (mask - 1u)) == 0)
+	{
+		// Current Z/S occupy nibbles 2/3, sticky Z/S occupy nibbles 0/1.
+		const u32 lane = ((mask & 3u) ? 8u : 0u) + ((mask & 0x82u) ? 4u : 0u);
+		xXOR(reg, reg);
+		xTEST(getFlagReg(fInstance), 0xfu << lane);
+		xSETNZ(xRegister8(reg));
+		if (mask != 1)
+			xSHL(reg, std::countr_zero(mask));
+		return;
+	}
+
+	GatherStatusLanes(reg, getFlagReg(fInstance));
+	xAND(reg, 0x8888);
+	// Move lane indicators 3,7,11,15 to 20,21,14,15. All sixteen
+	// partial products land at distinct positions, so no carries can
+	// reach the four selected bits. Shift once after merging exceptions.
+	constexpr int gather = (1 << 17) | (1 << 14) | (1 << 3) | 1;
+	xMUL(reg, reg, gather);
+	xAND(reg, (mask & 0xc3u) << 14);
+	if (mask & 0xf3cu)
+	{
+		mVUallocSFLAGa(regT, fInstance);
+		xAND(regT, (mask & 0xf3cu) << 14);
+		xOR(reg, regT);
+	}
+	xSHR(reg, 14);
 }
 
 // Denormalizes Status Flag; destroys tmp1/tmp2

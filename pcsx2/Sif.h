@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstring>
+
 static const int FIFO_SIF_W = 128;
 
 // Despite its name, this is actually the IOP's DMAtag, which itself also contains
@@ -35,18 +37,26 @@ struct sifFifo
 		return FIFO_SIF_W - size;
 	}
 
-	void write(u32 *from, int words)
+	void write(const void* from, int words)
 	{
 		if (words > 0)
 		{
 			if ((FIFO_SIF_W - size) < words)
+			{
 				DevCon.Warning("Not enough space in SIF0 FIFO!\n");
+			}
 
-			const int wP0 = std::min((FIFO_SIF_W - writePos), words);
-			const int wP1 = words - wP0;
-
-			memcpy(&data[writePos], from, wP0 << 2);
-			memcpy(&data[0], &from[wP0], wP1 << 2);
+			const int available = FIFO_SIF_W - writePos;
+			if (words <= available) [[likely]]
+			{
+				std::memcpy(&data[writePos], from, static_cast<size_t>(words) * sizeof(u32));
+			}
+			else
+			{
+				const size_t first = static_cast<size_t>(available) * sizeof(u32);
+				std::memcpy(&data[writePos], from, first);
+				std::memcpy(data, static_cast<const u8*>(from) + first, static_cast<size_t>(words - available) * sizeof(u32));
+			}
 
 			writePos = (writePos + words) & (FIFO_SIF_W - 1);
 			size += words;
@@ -90,7 +100,7 @@ struct sifFifo
 
 	void writeJunk(int words)
 	{
-		if (words > 0)
+		if (words > 0 && words <= 4)
 		{
 			// Get the start position of the previously completed whole QW.
 			// Position is in word (32bit) units.
@@ -98,33 +108,30 @@ struct sifFifo
 			const int prevQWPos = (writePos - (4 + transferredWords)) & (FIFO_SIF_W - 1);
 
 			// Read the old data in to our junk array in case of wrapping.
-			const int rP0 = std::min((FIFO_SIF_W - prevQWPos), 4);
-			const int rP1 = 4 - rP0;
-			memcpy(&junk[0], &data[prevQWPos], rP0 << 2);
-			memcpy(&junk[rP0], &data[0], rP1 << 2);
+			for (int i = 0; i < 4; i++)
+			{
+				junk[i] = data[(prevQWPos + i) & (FIFO_SIF_W - 1)];
+			}
 
-			// Fill the missing words to fill the QW.
-			const int wP0 = std::min((FIFO_SIF_W - writePos), words);
-			const int wP1 = words - wP0;
-			memcpy(&data[writePos], &junk[4- wP0], wP0 << 2);
-			memcpy(&data[0], &junk[wP0], wP1 << 2);
-
-			writePos = (writePos + words) & (FIFO_SIF_W - 1);
-			size += words;
-
-			SIF_LOG("  SIF + %d = %d Junk (pos=%d)", words, size, writePos);
+			// The partial quadword determines the source lane even if the destination wraps.
+			write(junk + transferredWords, words);
 		}
 	}
 
-	void read(u32 *to, int words)
+	void read(u32* to, int words)
 	{
 		if (words > 0)
 		{
-			const int wP0 = std::min((FIFO_SIF_W - readPos), words);
-			const int wP1 = words - wP0;
-
-			memcpy(to, &data[readPos], wP0 << 2);
-			memcpy(&to[wP0], &data[0], wP1 << 2);
+			const int available = FIFO_SIF_W - readPos;
+			if (words <= available) [[likely]]
+			{
+				std::memcpy(to, &data[readPos], static_cast<size_t>(words) * sizeof(u32));
+			}
+			else
+			{
+				std::memcpy(to, &data[readPos], static_cast<size_t>(available) * sizeof(u32));
+				std::memcpy(to + available, data, static_cast<size_t>(words - available) * sizeof(u32));
+			}
 
 			readPos = (readPos + words) & (FIFO_SIF_W - 1);
 			size -= words;

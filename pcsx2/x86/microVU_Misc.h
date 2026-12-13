@@ -21,7 +21,7 @@ struct mVU_Globals
 	u32   signbit [4] = __four(0x80000000);
 	u32   minvals [4] = __four(0xff7fffff);
 	u32   maxvals [4] = __four(0x7f7fffff);
-	u32   exponent[4] = __four(0x7f800000);
+	u32   clipMin [4] = __four(0x007fffff);
 	u32   one     [4] = __four(0x3f800000);
 	u32   Pi4     [4] = __four(0x3f490fdb);
 	u32   T1      [4] = __four(0x3f7ffff5);
@@ -174,7 +174,6 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 
 // Misc Macros...
 #define mVUcurProg   mVU.prog.cur[0]
-#define mVUblocks    mVU.prog.cur->block
 #define mVUir        mVU.prog.IRinfo
 #define mVUbranch    mVU.prog.IRinfo.branch
 #define mVUcycles    mVU.prog.IRinfo.cycles
@@ -194,7 +193,7 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 #define sFLAG        mVUinfo.sFlag
 #define mFLAG        mVUinfo.mFlag
 #define cFLAG        mVUinfo.cFlag
-#define mVUrange     (mVUcurProg.ranges[0])[0]
+#define mVUrange     mVUcurProg.ranges.front()
 #define isEvilBlock  (mVUpBlock->pState.blockType == 2)
 #define isBadOrEvil  (mVUlow.badBranch || mVUlow.evilBranch)
 #define isConditional (mVUlow.branch > 2 && mVUlow.branch < 9)
@@ -210,11 +209,6 @@ typedef Fntype_mVUrecInst* Fnptr_mVUrecInst;
 #define varPrint(x)  DevCon.WriteLn(#x " = %d", (int)x)
 #define islowerOP    ((iPC & 1) == 0)
 
-#define blockCreate(addr) \
-	{ \
-		if (!mVUblocks[addr]) \
-			mVUblocks[addr] = new microBlockManager(); \
-	}
 
 // Fetches the PC and instruction opcode relative to the current PC.  Used to rewind and
 // fast-forward the IR state while calculating VU pipeline conditions (branches, writebacks, etc)
@@ -329,6 +323,9 @@ static constexpr bool doWholeProgCompare = false;
 #define CHECK_VU_FLAGHACK (EmuConfig.Speedhacks.vuFlagHack)
 // This hack only updates the Status Flag on blocks that will read it.
 // Most blocks do not read status flags, so this is a big speedup.
+
+// VU masks use bit 3 for X. SIMD blend masks use bit 0.
+inline constexpr u8 mVULaneMask[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
 
 extern void mVUmergeRegs(const xmm& dest, const xmm& src, int xyzw, bool modXYZW = false);
 extern void mVUsaveReg(const xmm& reg, xAddressVoid ptr, int xyzw, bool modXYZW);

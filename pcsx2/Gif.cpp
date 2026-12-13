@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "GS.h"
 #include "Gif_Unit.h"
+#include "MFifoMemory.h"
 #include "Vif_Dma.h"
 
 // A three-way toggle used to determine if the GIF is stalling (transferring) or done (finished).
@@ -128,13 +129,9 @@ int GIF_Fifo::read_fifo()
 	{
 		if (sizeRead > 0)
 		{
-			const int copyAmount = fifoSize - sizeRead;
-			const int readpos = sizeRead * 4;
-
-			for (int i = 0; i < copyAmount; i++)
-				CopyQWC(&data[i * 4], &data[readpos + (i * 4)]);
-
-			fifoSize = copyAmount;
+			// A partial drain can leave overlapping ranges in this 16-QW FIFO.
+			fifoSize -= static_cast<u32>(sizeRead);
+			std::memmove(data, data + sizeRead * 4, fifoSize * 16u);
 
 			GIF_LOG("GIF FIFO rearranged to now only contain %d QW", fifoSize);
 		}
@@ -321,7 +318,7 @@ static GifDmaProgress WriteGifDma(u32* pMem, u32 qwc)
 		// so we can get away with transferring "most" of it when it's a big packet.
 		// Use Wallace and Gromit Project Zoo or The Suffering for testing
 		if (qwc > 64)
-			qwc = qwc * 0.5f;
+			qwc >>= 1;
 		else
 			qwc = std::min(qwc, 8u);
 	}
@@ -353,9 +350,8 @@ static GifDmaProgress WriteGifDma(u32* pMem, u32 qwc)
 
 static PCSX2_FORCE_INLINE void GIFchain()
 {
-	tDMA_TAG* pMem;
-
-	pMem = dmaGetAddr(gifch.madr, false);
+	u32 count = gifch.qwc;
+	u32* const pMem = reinterpret_cast<u32*>(dmaGetSpan(gifch.madr, false, count));
 	if (pMem == NULL)
 	{
 		// Must increment madr and clear qwc, else it loops
@@ -365,7 +361,7 @@ static PCSX2_FORCE_INLINE void GIFchain()
 		return;
 	}
 
-	gif.gscycles += WriteGifDma((u32*)pMem, gifch.qwc).cycles;
+	gif.gscycles += WriteGifDma(pMem, count).cycles;
 
 	if (!gifUnit.Path3Masked() || (gif_fifo.fifoSize < 16))
 		GifDMAInt(gif.gscycles);
@@ -522,34 +518,33 @@ static u32 QWCinGIFMFIFO(u32 DrainADDR)
 	return ret;
 }
 
-static PCSX2_FORCE_INLINE bool mfifoGIFrbTransfer()
+static PCSX2_FORCE_INLINE bool mfifoGIFrbTransfer(u32 available)
 {
-	const u32 qwc = std::min(QWCinGIFMFIFO(gifch.madr), gifch.qwc);
-
-	if (qwc == 0) // Either gifch.qwc is 0 (shouldn't get here) or the FIFO is empty.
-		return true;
-
-	u8* src = (u8*)PSM(gifch.madr);
-	if (src == NULL)
-		return false;
-
+	const u32 qwc = std::min(available, gifch.qwc);
 	const u32 MFIFOUntilEnd = ((dmacRegs.rbor.ADDR + dmacRegs.rbsr.RMSK + 16) - gifch.madr) >> 4;
 	const bool needWrap = MFIFOUntilEnd < qwc;
 	const u32 firstTransQWC = needWrap ? MFIFOUntilEnd : qwc;
-	const GifDmaProgress first = WriteGifDma((u32*)src, firstTransQWC);
+	u32* src = static_cast<u32*>(MapMFifoMemory(gifch.madr, firstTransQWC));
+	if (!src)
+	{
+		throwBusError("GIF MFIFO read");
+		return false;
+	}
+	const GifDmaProgress first = WriteGifDma(src, firstTransQWC);
 
 	gifch.madr = dmacRegs.rbor.ADDR + (gifch.madr & dmacRegs.rbsr.RMSK);
 	gifch.tadr = dmacRegs.rbor.ADDR + (gifch.tadr & dmacRegs.rbsr.RMSK);
 
 	if (needWrap && first.accepted_qwc == MFIFOUntilEnd)
 	{
-		src = (u8*)PSM(dmacRegs.rbor.ADDR);
-		if (src == NULL)
+		const u32 secondTransQWC = qwc - MFIFOUntilEnd;
+		src = static_cast<u32*>(MapMFifoMemory(dmacRegs.rbor.ADDR, secondTransQWC));
+		if (!src)
+		{
+			throwBusError("GIF MFIFO wrapped read");
 			return false;
-
-		// Need to do second transfer to wrap around
-		const uint secondTransQWC = qwc - MFIFOUntilEnd;
-		gif.mfifocycles += WriteGifDma((u32*)src, secondTransQWC).cycles;
+		}
+		gif.mfifocycles += WriteGifDma(src, secondTransQWC).cycles;
 	}
 	gif.mfifocycles += first.cycles;
 
@@ -567,7 +562,8 @@ static PCSX2_FORCE_INLINE void mfifoGIFchain()
 
 	if ((gifch.madr & ~dmacRegs.rbsr.RMSK) == dmacRegs.rbor.ADDR)
 	{
-		if (QWCinGIFMFIFO(gifch.madr) == 0)
+		const u32 available = QWCinGIFMFIFO(gifch.madr);
+		if (available == 0)
 		{
 			SPR_LOG("GIF FIFO EMPTY before transfer");
 			gif.gifstate = GIF_STATE_EMPTY;
@@ -575,7 +571,7 @@ static PCSX2_FORCE_INLINE void mfifoGIFchain()
 			return;
 		}
 
-		if (!mfifoGIFrbTransfer())
+		if (!mfifoGIFrbTransfer(available))
 		{
 			gif.mfifocycles += 4;
 			gifch.qwc = 0;
@@ -591,7 +587,8 @@ static PCSX2_FORCE_INLINE void mfifoGIFchain()
 	else
 	{
 		SPR_LOG("Non-MFIFO Location transfer doing %x Total QWC", gifch.qwc);
-		tDMA_TAG* pMem = dmaGetAddr(gifch.madr, false);
+		u32 count = gifch.qwc;
+		u32* const pMem = reinterpret_cast<u32*>(dmaGetSpan(gifch.madr, false, count));
 		if (pMem == NULL)
 		{
 			gif.mfifocycles += 4;
@@ -600,7 +597,7 @@ static PCSX2_FORCE_INLINE void mfifoGIFchain()
 			return;
 		}
 
-		gif.mfifocycles += WriteGifDma((u32*)pMem, gifch.qwc).cycles;
+		gif.mfifocycles += WriteGifDma(pMem, count).cycles;
 	}
 
 	return;

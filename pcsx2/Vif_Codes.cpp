@@ -9,6 +9,8 @@
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 
+#include <cstring>
+
 template <int idx>
 int vifCode_Null(int pass, const u32* data);
 
@@ -147,9 +149,7 @@ int vifCode_Base(int pass, const u32* data)
 	}
 	if (pass == 0)
 	{
-		vif1Regs.base = vif1Regs.code & 0x3ffu;
-		vif1.cmd = 0;
-		vif1.pass = 0;
+		ApplyVifSetup<idx>(vif1Regs, vif1, 0x03);
 	}
 	if (pass == 2)
 	{
@@ -239,7 +239,7 @@ int vifCode_Flush(int pass, const u32* data)
 		return vifCode_Null<idx>(pass, data);
 	}
 	//vifStruct& vifX = GetVifX;
-	if (pass == 0 || pass == 1)
+	if (static_cast<u32>(pass) <= 1u)
 	{
 		const bool p1or2 = (gifRegs.stat.APATH != 0 && gifRegs.stat.APATH != 3);
 		vif1Regs.stat.VGW = false;
@@ -349,9 +349,7 @@ int vifCode_ITop(int pass, const u32* data)
 {
 	if (pass == 0)
 	{
-		vifXRegs.itops = vifXRegs.code & 0x3ffu;
-		GetVifX.cmd = 0;
-		GetVifX.pass = 0;
+		ApplyVifSetup<idx>(vifXRegs, GetVifX, 0x04);
 	}
 	if (pass == 2)
 	{
@@ -366,93 +364,13 @@ int vifCode_Mark(int pass, const u32* data)
 	vifStruct& vifX = GetVifX;
 	if (pass == 0)
 	{
-		vifXRegs.mark = static_cast<u16>(vifXRegs.code);
-		vifXRegs.stat.MRK = true;
-		vifX.cmd = 0;
-		vifX.pass = 0;
+		ApplyVifSetup<idx>(vifXRegs, vifX, 0x07);
 	}
 	if (pass == 2)
 	{
 		VifCodeLog("Mark");
 	}
 	return 1;
-}
-
-static PCSX2_FORCE_INLINE void vifCode_MPGThreaded(u32 addr, const u32* data, u32 size)
-{
-	constexpr u32 vuMemSize = 0x4000;
-	if ((addr + size * 4) > vuMemSize)
-	{
-		vu1Thread.WriteMicroMem(addr, data, vuMemSize - addr);
-		size -= (vuMemSize - addr) / 4;
-		data += (vuMemSize - addr) / 4;
-		vu1Thread.WriteMicroMem(0, data, size * 4);
-		vif1.tag.addr = size * 4;
-	}
-	else
-	{
-		vu1Thread.WriteMicroMem(addr, data, size * 4);
-		vif1.tag.addr += size * 4;
-	}
-}
-
-template <int idx>
-static PCSX2_FORCE_INLINE void vifCode_MPGImpl(u32 addr, const u32* data, u32 size)
-{
-	const VURegs& VUx = idx ? VU1 : VU0;
-	vifStruct& vifX = GetVifX;
-	const u16 vuMemSize = idx ? 0x4000 : 0x1000;
-	pxAssert(VUx.Micro);
-
-	vifExecQueue(idx);
-
-	if (idx)
-	{
-		if (THREAD_VU1)
-		{
-			vifCode_MPGThreaded(addr, data, size);
-			return;
-		}
-	}
-
-	// Don't forget the Unsigned designator for these checks
-	if ((addr + size * 4) > vuMemSize)
-	{
-		//DevCon.Warning("Handling split MPG");
-		if (!idx)
-		{
-			CpuVU0->Clear(addr, vuMemSize - addr);
-		}
-		else
-		{
-			CpuVU1->Clear(addr, vuMemSize - addr);
-		}
-
-		memcpy(VUx.Micro + addr, data, vuMemSize - addr);
-		size -= (vuMemSize - addr) / 4;
-		data += (vuMemSize - addr) / 4;
-		memcpy(VUx.Micro, data, static_cast<size_t>(size) * 4);
-
-		vifX.tag.addr = size * 4;
-	}
-	else
-	{
-		//The compare is pretty much a waste of time, likelyhood is that the program isnt there, thats why its copying it.
-		//Faster without.
-		//if (memcmp(VUx.Micro + addr, data, size*4)) {
-		// Clear VU memory before writing!
-		if (!idx)
-		{
-			CpuVU0->Clear(addr, size * 4);
-		}
-		else
-		{
-			CpuVU1->Clear(addr, size * 4);
-		}
-		memcpy(VUx.Micro + addr, data, static_cast<size_t>(size) * 4); //from tests, memcpy is 1fps faster on Grandia 3 than memcpy
-
-		vifX.tag.addr += size * 4;
-	}
 }
 
 template <int idx>
@@ -479,29 +397,29 @@ int vifCode_MPG(int pass, const u32* data)
 	}
 	if (pass == 1)
 	{
-		if (vifX.vifpacketsize < vifX.tag.size)
-		{ // Partial Transfer
-			if ((vifX.tag.addr + vifX.vifpacketsize * 4) > (idx ? 0x4000 : 0x1000))
-			{
-				//DevCon.Warning("Vif%d MPG Split Overflow", idx);
-			}
-			vifCode_MPGImpl<idx>(vifX.tag.addr, data, vifX.vifpacketsize);
-			vifX.tag.size -= vifX.vifpacketsize; //We can do this first as its passed as a pointer
-			return vifX.vifpacketsize;
+		// A single MPG uploads up to 256 eight-byte instructions.
+		const u32 words = std::min<u32>({vifX.tag.size, vifX.vifpacketsize, 512u});
+		const u32 bytes = words * 4;
+		constexpr u32 mask = idx ? 0x3fffu : 0xfffu;
+		const u32 address = vifX.tag.addr & mask;
+		vifExecQueue(idx);
+		if (idx && THREAD_VU1)
+		{
+			// Publish one packet even if the microprogram wraps.
+			vu1Thread.WriteMicroMem(address, data, bytes);
 		}
 		else
-		{ // Full Transfer
-			if ((vifX.tag.addr + vifX.tag.size * 4) > (idx ? 0x4000 : 0x1000))
-			{
-				//DevCon.Warning("Vif%d MPG Split Overflow full %x", idx, vifX.tag.addr + vifX.tag.size*4);
-			}
-			vifCode_MPGImpl<idx>(vifX.tag.addr, data, vifX.tag.size);
-			const int ret = vifX.tag.size;
-			vifX.tag.size = 0;
+		{
+			(idx ? CpuVU1 : CpuVU0)->WriteMicroProgram(address, data, bytes);
+		}
+		vifX.tag.addr = (address + bytes) & mask;
+		vifX.tag.size -= words;
+		if (vifX.tag.size == 0)
+		{
 			vifX.cmd = 0;
 			vifX.pass = 0;
-			return ret;
 		}
+		return static_cast<int>(words);
 	}
 	if (pass == 2)
 	{
@@ -714,11 +632,7 @@ int vifCode_Offset(int pass, const u32* data)
 	}
 	if (pass == 0)
 	{
-		vif1Regs.stat.DBF = false;
-		vif1Regs.ofst = vif1Regs.code & 0x3ffu;
-		vif1Regs.tops = vif1Regs.base;
-		vif1.cmd = 0;
-		vif1.pass = 0;
+		ApplyVifSetup<idx>(vif1Regs, vif1, 0x02);
 	}
 	if (pass == 2)
 	{
@@ -728,96 +642,112 @@ int vifCode_Offset(int pass, const u32* data)
 }
 
 template <int idx>
-static PCSX2_FORCE_INLINE int vifCode_STColRowImpl(const u32* data, u32* pmem2)
+static PCSX2_FORCE_INLINE u32 ReadVifMask(const u32* data, bool row, int pass)
 {
 	vifStruct& vifX = GetVifX;
-
-	const int ret = std::min(4 - vifX.tag.addr, vifX.vifpacketsize);
-	pxAssume(vifX.tag.addr < 4);
-	pxAssume(ret > 0);
-
-	switch (ret)
+	u128& mask = row ? vifX.MaskRow : vifX.MaskCol;
+	u32 consumed;
+	if (pass == 0)
 	{
-		case 4:
-			pmem2[3] = data[3];
-			[[fallthrough]];
-		case 3:
-			pmem2[2] = data[2];
-			[[fallthrough]];
-		case 2:
-			pmem2[1] = data[1];
-			[[fallthrough]];
-		case 1:
-			pmem2[0] = data[0];
-			break;
-			jNO_DEFAULT
+		vifX.tag.addr = 0;
+		vifX.tag.size = 4;
+		if (vifX.vifpacketsize < 5)
+		{
+			vifX.pass = 1;
+			return 1;
+		}
+		// A complete command needs only one dispatch and a fixed-size load.
+		std::memcpy(&mask, data + 1, sizeof(mask));
+		vifX.tag.addr = 4;
+		vifX.tag.size = 0;
+		consumed = 5;
+	}
+	else
+	{
+		const bool valid = vifX.tag.addr < 4 && vifX.tag.size == 4 - vifX.tag.addr;
+		if (!valid)
+		{
+			vifX.cmd = 0;
+			vifX.pass = 0;
+			vifX.tag.size = 0;
+			return 0;
+		}
+		consumed = std::min(vifX.tag.size, vifX.vifpacketsize);
+		std::memcpy(mask._u32 + vifX.tag.addr, data, consumed * sizeof(u32));
+		vifX.tag.addr += consumed;
+		vifX.tag.size -= consumed;
+	}
+	return consumed;
+}
+
+template <int idx>
+static PCSX2_FORCE_INLINE int vifCode_STColRowImpl(int pass, const u32* data, bool row)
+{
+	vifStruct& vifX = GetVifX;
+	if (pass == 2)
+	{
+		if (row)
+		{
+			VifCodeLog("STRow");
+		}
+		else
+		{
+			VifCodeLog("STCol");
+		}
+		return row ? 1 : 0;
 	}
 
-	vifX.tag.addr += ret;
-	vifX.tag.size -= ret;
-	if (!vifX.tag.size)
+	const u32 consumed = ReadVifMask<idx>(data, row, pass);
+	if (!consumed)
 	{
-		vifX.pass = 0;
-		vifX.cmd = 0;
+		return 0;
+	}
+	if (vifX.tag.size)
+	{
+		return consumed;
 	}
 
-
-
-	return ret;
+	vifX.pass = 0;
+	vifX.cmd = 0;
+	// A complete opposite mask can follow without an observable command
+	// boundary. Keep split payloads, interrupt bits and tracing on the normal path.
+	const bool pair = !IsDevBuild && pass == 0 && !vifX.irq && !vifX.queued_program &&
+	                  vifX.vifpacketsize >= 10 && (data[5] >> 24) == (row ? 0x31u : 0x30u);
+	if (pair)
+	{
+		vifXRegs.code = data[5];
+		u128& other = row ? vifX.MaskCol : vifX.MaskRow;
+		std::memcpy(&other, data + 6, sizeof(other));
+		if (idx && THREAD_VU1)
+		{
+			vu1Thread.WriteMasks(vifX);
+		}
+		return 10;
+	}
+	if (idx && THREAD_VU1)
+	{
+		if (row)
+		{
+			vu1Thread.WriteRow(vifX);
+		}
+		else
+		{
+			vu1Thread.WriteCol(vifX);
+		}
+	}
+	return consumed;
 }
 
 template <int idx>
 int vifCode_STCol(int pass, const u32* data)
 {
-	vifStruct& vifX = GetVifX;
-	if (pass == 0)
-	{
-		vifX.tag.addr = 0;
-		vifX.tag.size = 4;
-		vifX.pass = 1;
-		return 1;
-	}
-	if (pass == 1)
-	{
-		const u32 ret = vifCode_STColRowImpl<idx>(data, &vifX.MaskCol._u32[vifX.tag.addr]);
-		if (idx && vifX.tag.size == 0)
-		{
-			vu1Thread.WriteCol(vifX);
-		}
-		return ret;
-	}
-	if (pass == 2)
-	{
-		VifCodeLog("STCol");
-	}
-	return 0;
+	return vifCode_STColRowImpl<idx>(pass, data, false);
 }
 
 template <int idx>
 int vifCode_STRow(int pass, const u32* data)
 {
-	vifStruct& vifX = GetVifX;
-	if (pass == 0)
-	{
-		vifX.tag.addr = 0;
-		vifX.tag.size = 4;
-		vifX.pass = 1;
-		return 1;
-	}
-	if (pass == 1)
-	{
-		const u32 ret = vifCode_STColRowImpl<idx>(data, &vifX.MaskRow._u32[vifX.tag.addr]);
-		if (idx && vifX.tag.size == 0)
-		{
-			vu1Thread.WriteRow(vifX);
-		}
-		return ret;
-	}
-	if (pass == 2)
-	{
-		VifCodeLog("STRow");
-	}
-	return 1;
+	return vifCode_STColRowImpl<idx>(pass, data, true);
 }
 
 template <int idx>
@@ -826,10 +756,7 @@ int vifCode_STCycl(int pass, const u32* data)
 	vifStruct& vifX = GetVifX;
 	if (pass == 0)
 	{
-		vifXRegs.cycle.cl = static_cast<u8>(vifXRegs.code);
-		vifXRegs.cycle.wl = static_cast<u8>(vifXRegs.code >> 8u);
-		vifX.cmd = 0;
-		vifX.pass = 0;
+		ApplyVifSetup<idx>(vifXRegs, vifX, 0x01);
 	}
 	if (pass == 2)
 	{
@@ -844,16 +771,19 @@ int vifCode_STMask(int pass, const u32* data)
 	vifStruct& vifX = GetVifX;
 	if (pass == 0)
 	{
+		// The second word is payload even if the command requests an interrupt.
+		if (vifX.vifpacketsize >= 2)
+		{
+			ApplyVifMask(vifXRegs, vifX, data[1]);
+			return 2;
+		}
 		vifX.tag.size = 1;
 		vifX.pass = 1;
 		return 1;
 	}
 	if (pass == 1)
 	{
-		vifXRegs.mask = data[0];
-		vifX.tag.size = 0;
-		vifX.cmd = 0;
-		vifX.pass = 0;
+		ApplyVifMask(vifXRegs, vifX, data[0]);
 	}
 	if (pass == 2)
 	{
@@ -867,9 +797,7 @@ int vifCode_STMod(int pass, const u32* data)
 {
 	if (pass == 0)
 	{
-		vifXRegs.mode = vifXRegs.code & 0x3u;
-		GetVifX.cmd = 0;
-		GetVifX.pass = 0;
+		ApplyVifSetup<idx>(vifXRegs, GetVifX, 0x05);
 	}
 	if (pass == 2)
 	{
@@ -894,25 +822,9 @@ static uint calc_addr(bool flg)
 template <int idx>
 int vifCode_Unpack(int pass, const u32* data)
 {
-	if (pass == 0)
+	if (static_cast<u32>(pass) <= 1u)
 	{
-		vifUnpackSetup<idx>(data);
-		const vifStruct& vif = GetVifX;
-		if (vif.vifpacketsize <= 1)
-		{
-			return 1;
-		}
-		if (vif.vifstalled.enabled)
-		{
-			return 1;
-		}
-
-		// The first word is the command. Alignment was computed with that word still present.
-		return 1 + nVifUnpack<idx>(reinterpret_cast<const u8*>(data + 1), vif.vifpacketsize - 1u);
-	}
-	if (pass == 1)
-	{
-		return nVifUnpack<idx>(reinterpret_cast<const u8*>(data), GetVifX.vifpacketsize);
+		return vifUnpackCommand<idx>(pass, data);
 	}
 	if (pass == 2)
 	{
@@ -951,9 +863,9 @@ alignas(16) FnType_VifCmdHandler* const vifCmdHandler[2][128] =
 			vifCode_Null<0>, vifCode_Null<0>, vifCode_MPG<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, /*0x48*/
 			vifCode_Direct<0>, vifCode_DirectHL<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, /*0x50*/
 			vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, vifCode_Null<0>, /*0x58*/
-			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, /*0x60*/
-			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, /*0x68*/
-			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, /*0x70*/
+			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, /*0x60*/
+			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, /*0x68*/
+			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, /*0x70*/
 			vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Null<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0>, vifCode_Unpack<0> /*0x78*/
 		},
 		{
@@ -969,8 +881,8 @@ alignas(16) FnType_VifCmdHandler* const vifCmdHandler[2][128] =
 			vifCode_Null<1>, vifCode_Null<1>, vifCode_MPG<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, /*0x48*/
 			vifCode_Direct<1>, vifCode_DirectHL<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, /*0x50*/
 			vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, vifCode_Null<1>, /*0x58*/
-			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, /*0x60*/
-			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, /*0x68*/
-			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, /*0x70*/
+			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, /*0x60*/
+			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, /*0x68*/
+			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, /*0x70*/
 			vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Null<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1>, vifCode_Unpack<1> /*0x78*/
 		}};

@@ -62,6 +62,7 @@ public:
 
 	virtual void Step() = 0;
 	virtual void Clear(u32 Addr, u32 Size) = 0;
+	void WriteMicroProgram(u32 address, const void* data, u32 bytes);
 
 	// Executes a Block based on EE delta time (see VUmicro.cpp)
 	void ExecuteBlock(bool startUp = 0);
@@ -75,6 +76,10 @@ public:
 	// there is another gif path 2/3 transfer already taking place.
 	// Use this method to resume execution of VU1.
 	virtual void ResumeXGkick() {}
+
+protected:
+	// Each chunk is contiguous and contained within one micro memory bank.
+	virtual void WriteMicroChunk(u32 address, const u8* source, u32 bytes);
 };
 
 // --------------------------------------------------------------------------------------
@@ -137,6 +142,9 @@ public:
 	void SetStartPC(u32 startPC) override;
 	void Execute(u32 cycles) override;
 	void Clear(u32 addr, u32 size) override;
+
+private:
+	void WriteMicroChunk(u32 address, const u8* source, u32 bytes) override;
 };
 
 class recMicroVU1 final : public BaseVUmicroCPU
@@ -156,6 +164,9 @@ public:
 	void Execute(u32 cycles) override;
 	void Clear(u32 addr, u32 size) override;
 	void ResumeXGkick() override;
+
+private:
+	void WriteMicroChunk(u32 address, const u8* source, u32 bytes) override;
 };
 
 extern InterpVU0 CpuIntVU0;

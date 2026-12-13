@@ -35,7 +35,7 @@ PCSX2_FORCE_INLINE void mVUcheckIsSame(mV)
 // Sets up microProgram PC ranges based on whats been recompiled
 void mVUsetupRange(microVU& mVU, s32 pc, bool isStartPC)
 {
-	std::deque<microRange>*& ranges = mVUcurProg.ranges;
+	auto& ranges = mVUcurProg.ranges;
 	if (pc > (s64)mVU.microMemSize)
 	{
 		Console.Error("microVU%d: PC outside of VU memory PC=0x%04x", mVU.index, pc);
@@ -47,16 +47,16 @@ void mVUsetupRange(microVU& mVU, s32 pc, bool isStartPC)
 
 	if (isStartPC) // Check if startPC is already within a block we've recompiled
 	{
-		std::deque<microRange>::const_iterator it(ranges->begin());
-		for (; it != ranges->end(); ++it)
+		for (auto it = ranges.begin(); it != ranges.end(); ++it)
 		{
 			if ((cur_pc >= it[0].start) && (cur_pc <= it[0].end))
 			{
 				if (it[0].start != it[0].end)
 				{
-					microRange mRange = {it[0].start, it[0].end};
-					ranges->erase(it);
-					ranges->push_front(mRange);
+					if (it != ranges.begin())
+					{
+						std::rotate(ranges.begin(), it, it + 1);
+					}
 					return; // new start PC is inside the range of another range
 				}
 			}
@@ -74,7 +74,7 @@ void mVUsetupRange(microVU& mVU, s32 pc, bool isStartPC)
 	if (isStartPC)
 	{
 		microRange mRange = {cur_pc, -1};
-		ranges->push_front(mRange);
+		ranges.insert(ranges.begin(), mRange);
 		return;
 	}
 
@@ -83,13 +83,13 @@ void mVUsetupRange(microVU& mVU, s32 pc, bool isStartPC)
 		mVUrange.end = cur_pc;
 		s32 rStart = mVUrange.start;
 		s32 rEnd = mVUrange.end;
-		for (auto it = ranges->begin() + 1; it != ranges->end();)
+		for (auto it = ranges.begin() + 1; it != ranges.end();)
 		{
 			if (((it->start >= rStart) && (it->start <= rEnd)) || ((it->end >= rStart) && (it->end <= rEnd))) // Starts after this prog but starts before the end of current prog
 			{
 				mVUrange.start = rStart = std::min(it->start, rStart); // Choose the earlier start
 				mVUrange.end = rEnd = std::max(it->end, rEnd);
-				it = ranges->erase(it);
+				it = ranges.erase(it);
 			}
 			else
 				it++;
@@ -98,9 +98,12 @@ void mVUsetupRange(microVU& mVU, s32 pc, bool isStartPC)
 	else
 	{
 		mVUrange.end = mVU.microMemSize;
+		// Cache the tail before insertion switches mVUrange to the wrapped head.
+		if (!doWholeProgCompare)
+			mVUcacheProg(mVU, *mVU.prog.cur);
 		DevCon.WriteLn(Color_Green, "microVU%d: Prog Range Wrap [%04x] [%04x] PC %x", mVU.index, mVUrange.start, mVUrange.end, cur_pc);
 		microRange mRange = {0, cur_pc};
-		ranges->push_front(mRange);
+		ranges.insert(ranges.begin(), mRange);
 	}
 
 	if (!doWholeProgCompare)
@@ -536,7 +539,7 @@ PCSX2_FORCE_INLINE void mVUinitFirstPass(microVU& mVU, uptr pState, u8* thisPtr)
 		memcpy((u8*)&mVU.prog.lpState, (u8*)pState, sizeof(microRegInfo));
 	}
 	mVUblock.x86ptrStart = thisPtr;
-	mVUpBlock = mVUblocks[mVUstartPC / 2]->add(mVU, &mVUblock); // Add this block to block manager
+	mVUpBlock = mVUcurProg.GetBlockManager(mVUstartPC / 2)->add(mVU, &mVUblock); // Add this block to block manager
 	mVUregs.needExactMatch = (mVUpBlock->pState.blockType) ? 7 : 0; // ToDo: Fix 1-Op block flag linking (MGS2:Demo/Sly Cooper)
 	mVUregs.blockType = 0;
 	mVUregs.viBackUp = 0;
@@ -1021,44 +1024,32 @@ PCSX2_FORCE_INLINE void* mVUblockFetch(microVU& mVU, u32 startPC, uptr pState)
 	pxAssert(startPC <= mVU.microMemSize - 8);
 	startPC &= mVU.microMemSize - 8;
 
-	blockCreate(startPC / 8);
-	return mVUentryGet(mVU, mVUblocks[startPC / 8], startPC, pState);
+	return mVUentryGet(mVU, mVUcurProg.GetBlockManager(startPC / 8), startPC, pState);
 }
 
 // mVUcompileJIT() - Called By JR/JALR during execution
 _mVUt void* mVUcompileJIT(u32 startPC, uptr ptr)
 {
-	if (doJumpAsSameProgram) // Treat jump as part of same microProgram
+	microVU& mVU = mVUx;
+	startPC &= mVU.microMemSize - 8;
+	if constexpr (!doJumpAsSameProgram)
+		mVU.regs().start_pc = startPC;
+
+	if constexpr (doJumpCaching)
 	{
-		if (doJumpCaching) // When doJumpCaching, ptr is a microBlock pointer
+		microBlock* block = reinterpret_cast<microBlock*>(ptr);
+		ptr = reinterpret_cast<uptr>(&block->pStateEnd);
+		if constexpr (!doJumpAsSameProgram)
 		{
-			microVU& mVU = mVUx;
-			microBlock* pBlock = (microBlock*)ptr;
-			microJumpCache& jc = pBlock->jumpCache[startPC / 8];
-			if (jc.prog && jc.prog == mVU.prog.quick[startPC / 8].prog)
-				return jc.x86ptrStart;
-			void* v = mVUblockFetch(mVUx, startPC, (uptr)&pBlock->pStateEnd);
-			jc.prog = mVU.prog.quick[startPC / 8].prog;
-			jc.x86ptrStart = v;
-			return v;
+			// Generated code already checked this slot. Collisions just replace the old target.
+			void* entry = mVUsearchProg<vuIndex>(startPC, ptr);
+			block->jumpCache[(startPC / 8) % microJumpCache::EntryCount] = {mVU.prog.cur, entry};
+			return entry;
 		}
-		return mVUblockFetch(mVUx, startPC, ptr);
 	}
-	mVUx.regs().start_pc = startPC;
-	if (doJumpCaching) // When doJumpCaching, ptr is a microBlock pointer
-	{
-		microVU& mVU = mVUx;
-		microBlock* pBlock = (microBlock*)ptr;
-		microJumpCache& jc = pBlock->jumpCache[startPC / 8];
-		if (jc.prog && jc.prog == mVU.prog.quick[startPC / 8].prog)
-			return jc.x86ptrStart;
-		void* v = mVUsearchProg<vuIndex>(startPC, (uptr)&pBlock->pStateEnd);
-		jc.prog = mVU.prog.quick[startPC / 8].prog;
-		jc.x86ptrStart = v;
-		return v;
-	}
-	else // When !doJumpCaching, pBlock param is really a microRegInfo pointer
-	{
-		return mVUsearchProg<vuIndex>(startPC, ptr); // Find and set correct program
-	}
+
+	if constexpr (doJumpAsSameProgram)
+		return mVUblockFetch(mVU, startPC, ptr);
+	else
+		return mVUsearchProg<vuIndex>(startPC, ptr);
 }

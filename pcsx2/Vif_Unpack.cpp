@@ -7,7 +7,7 @@
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
 
-#include <type_traits>
+#include <cstring>
 
 enum UnpackOffset : u8
 {
@@ -26,29 +26,15 @@ static PCSX2_FORCE_INLINE u32 setVifRow(vifStruct& vif, u32 reg, u32 data)
 template <uint idx, bool doMask>
 static PCSX2_FORCE_INLINE int unpackMask(u32 offnum)
 {
-	int n = 0;
-	const vifStruct& vif = MTVU_VifX;
-
-	if (doMask)
+	if constexpr (!doMask)
 	{
-		const VIFregisters& regs = MTVU_VifXRegs;
-		switch (vif.cl)
-		{
-			case 0:
-				n = (regs.mask >> (offnum * 2)) & 0x3u;
-				break;
-			case 1:
-				n = (regs.mask >> (8 + (offnum * 2))) & 0x3u;
-				break;
-			case 2:
-				n = (regs.mask >> (16 + (offnum * 2))) & 0x3u;
-				break;
-			default:
-				n = (regs.mask >> (24 + (offnum * 2))) & 0x3u;
-				break;
-		}
+		return 0;
 	}
-	return n;
+
+	const vifStruct& vif = MTVU_VifX;
+	const VIFregisters& regs = MTVU_VifXRegs;
+	const u32 row = std::min(static_cast<u32>(vif.cl), 3u);
+	return (regs.mask >> (row * 8 + offnum * 2)) & 3u;
 }
 
 // cycle derives from vif.cl
@@ -98,9 +84,12 @@ static PCSX2_RELEASE_INLINE void writeXYZW(u32 offnum, u32& dest, u32 data)
 #define tParam idx, mode, doMask
 
 template <uint idx, uint mode, bool doMask, class T>
-static void UNPACK_S(u32* dest, const T* src)
+static void UNPACK_S(void* output, const void* input)
 {
-	const u32 data = static_cast<u32>(static_cast<std::conditional_t<std::is_same_v<T, s8>, int, T>>(*src));
+	u32* const dest = static_cast<u32*>(output);
+	T src[1];
+	std::memcpy(src, input, sizeof(src));
+	const u32 data = static_cast<u32>(src[0]);
 
 	//S-# will always be a complete packet, no matter what. So we can skip the offset bits
 	writeXYZW<tParam>(OFFSET_X, *(dest + 0), data);
@@ -112,31 +101,40 @@ static void UNPACK_S(u32* dest, const T* src)
 // The PS2 console actually writes v1v0v1v0 for all V2 unpacks -- the second v1v0 pair
 // being officially "indeterminate" but some games very much depend on it.
 template <uint idx, uint mode, bool doMask, class T>
-static void UNPACK_V2(u32* dest, const T* src)
+static void UNPACK_V2(void* output, const void* input)
 {
-	writeXYZW<tParam>(OFFSET_X, *(dest + 0), *(src + 0));
-	writeXYZW<tParam>(OFFSET_Y, *(dest + 1), *(src + 1));
-	writeXYZW<tParam>(OFFSET_Z, *(dest + 2), *(src + 0));
-	writeXYZW<tParam>(OFFSET_W, *(dest + 3), *(src + 1));
+	u32* const dest = static_cast<u32*>(output);
+	T src[2];
+	std::memcpy(src, input, sizeof(src));
+	writeXYZW<tParam>(OFFSET_X, *(dest + 0), src[0]);
+	writeXYZW<tParam>(OFFSET_Y, *(dest + 1), src[1]);
+	writeXYZW<tParam>(OFFSET_Z, *(dest + 2), src[0]);
+	writeXYZW<tParam>(OFFSET_W, *(dest + 3), src[1]);
 }
 
 // V3 and V4 unpacks both use the V4 unpack logic, even though most of the OFFSET_W fields
 // during V3 unpacking end up being overwritten by the next unpack.  This is confirmed real
 // hardware behavior that games such as Ape Escape 3 depend on.
 template <uint idx, uint mode, bool doMask, class T>
-static void UNPACK_V4(u32* dest, const T* src)
+static void UNPACK_V4(void* output, const void* input)
 {
-	writeXYZW<tParam>(OFFSET_X, *(dest + 0), *(src + 0));
-	writeXYZW<tParam>(OFFSET_Y, *(dest + 1), *(src + 1));
-	writeXYZW<tParam>(OFFSET_Z, *(dest + 2), *(src + 2));
-	writeXYZW<tParam>(OFFSET_W, *(dest + 3), *(src + 3));
+	u32* const dest = static_cast<u32*>(output);
+	T src[4];
+	std::memcpy(src, input, sizeof(src));
+	writeXYZW<tParam>(OFFSET_X, *(dest + 0), src[0]);
+	writeXYZW<tParam>(OFFSET_Y, *(dest + 1), src[1]);
+	writeXYZW<tParam>(OFFSET_Z, *(dest + 2), src[2]);
+	writeXYZW<tParam>(OFFSET_W, *(dest + 3), src[3]);
 }
 
 // V4_5 unpacks do not support the MODE register, and act as mode==0 always.
 template <uint idx, bool doMask>
-static void UNPACK_V4_5(u32* dest, const u32* src)
+static void UNPACK_V4_5(void* output, const void* src)
 {
-	const u32 data = *src;
+	u32* const dest = static_cast<u32*>(output);
+	u16 packed;
+	std::memcpy(&packed, src, sizeof(packed));
+	const u32 data = packed;
 
 	writeXYZW<idx, 0, doMask>(OFFSET_X, *(dest + 0), ((data & 0x001fu) << 3u));
 	writeXYZW<idx, 0, doMask>(OFFSET_Y, *(dest + 1), ((data & 0x03e0u) >> 2u));
@@ -144,7 +142,7 @@ static void UNPACK_V4_5(u32* dest, const u32* src)
 	writeXYZW<idx, 0, doMask>(OFFSET_W, *(dest + 3), ((data & 0x8000u) >> 8u));
 }
 
-static void UNPACK_INVALID(u32*, const u32*)
+static void UNPACK_INVALID(void*, const void*)
 {
 	Console.Warning("Vpu/Vif: Invalid Unpack");
 }
@@ -154,48 +152,33 @@ static void UNPACK_INVALID(u32*, const u32*)
 // --------------------------------------------------------------------------------------
 //  Main table for function unpacking.
 // --------------------------------------------------------------------------------------
-// The extra data bsize/dsize/etc are all duplicated between the doMask enabled and
-// disabled versions.  This is probably simpler and more efficient than bothering
-// to generate separate tables.
-//
-// The double-cast function pointer nonsense is to appease GCC, which gives some rather
-// cryptic error about being unable to deduce the type parameters (I think it's a bug
-// relating to __fastcall, which I recall having some other places as well).  It's fixed
-// by explicitly casting the function to itself prior to casting it to what we need it
-// to be cast as. --air
-//
-
-#define _upk (UNPACKFUNCTYPE)
-#define _unpk(usn, bits) (UNPACKFUNCTYPE_##usn##bits)
-#define _unpk_invalid (UNPACKFUNCTYPE) UNPACK_INVALID
-
 #define UnpackFuncSet(vt, idx, mode, usn, doMask) \
-	(UNPACKFUNCTYPE) _unpk(u, 32) UNPACK_##vt<idx, mode, doMask, u32>, \
-		(UNPACKFUNCTYPE)_unpk(usn, 16) UNPACK_##vt<idx, mode, doMask, usn##16>, \
-		(UNPACKFUNCTYPE)_unpk(usn, 8) UNPACK_##vt<idx, mode, doMask, usn##8>
+	UNPACK_##vt<idx, mode, doMask, u32>, \
+		UNPACK_##vt<idx, mode, doMask, usn##16>, \
+		UNPACK_##vt<idx, mode, doMask, usn##8>
 
 #define UnpackV4_5set(idx, doMask) \
-	(UNPACKFUNCTYPE) _unpk(u, 32) UNPACK_V4_5<idx, doMask>
+	UNPACK_V4_5<idx, doMask>
 
 #define UnpackModeSet(idx, mode) \
-	UnpackFuncSet(S, idx, mode, s, 0), _unpk_invalid, \
-		UnpackFuncSet(V2, idx, mode, s, 0), _unpk_invalid, \
-		UnpackFuncSet(V4, idx, mode, s, 0), _unpk_invalid, \
+	UnpackFuncSet(S, idx, mode, s, 0), UNPACK_INVALID, \
+		UnpackFuncSet(V2, idx, mode, s, 0), UNPACK_INVALID, \
+		UnpackFuncSet(V4, idx, mode, s, 0), UNPACK_INVALID, \
 		UnpackFuncSet(V4, idx, mode, s, 0), UnpackV4_5set(idx, 0), \
 \
-		UnpackFuncSet(S, idx, mode, s, 1), _unpk_invalid, \
-		UnpackFuncSet(V2, idx, mode, s, 1), _unpk_invalid, \
-		UnpackFuncSet(V4, idx, mode, s, 1), _unpk_invalid, \
+		UnpackFuncSet(S, idx, mode, s, 1), UNPACK_INVALID, \
+		UnpackFuncSet(V2, idx, mode, s, 1), UNPACK_INVALID, \
+		UnpackFuncSet(V4, idx, mode, s, 1), UNPACK_INVALID, \
 		UnpackFuncSet(V4, idx, mode, s, 1), UnpackV4_5set(idx, 1), \
 \
-		UnpackFuncSet(S, idx, mode, u, 0), _unpk_invalid, \
-		UnpackFuncSet(V2, idx, mode, u, 0), _unpk_invalid, \
-		UnpackFuncSet(V4, idx, mode, u, 0), _unpk_invalid, \
+		UnpackFuncSet(S, idx, mode, u, 0), UNPACK_INVALID, \
+		UnpackFuncSet(V2, idx, mode, u, 0), UNPACK_INVALID, \
+		UnpackFuncSet(V4, idx, mode, u, 0), UNPACK_INVALID, \
 		UnpackFuncSet(V4, idx, mode, u, 0), UnpackV4_5set(idx, 0), \
 \
-		UnpackFuncSet(S, idx, mode, u, 1), _unpk_invalid, \
-		UnpackFuncSet(V2, idx, mode, u, 1), _unpk_invalid, \
-		UnpackFuncSet(V4, idx, mode, u, 1), _unpk_invalid, \
+		UnpackFuncSet(S, idx, mode, u, 1), UNPACK_INVALID, \
+		UnpackFuncSet(V2, idx, mode, u, 1), UNPACK_INVALID, \
+		UnpackFuncSet(V4, idx, mode, u, 1), UNPACK_INVALID, \
 		UnpackFuncSet(V4, idx, mode, u, 1), UnpackV4_5set(idx, 1)
 
 alignas(16) const UNPACKFUNCTYPE VIFfuncTable[2][4][4 * 4 * 2 * 2] =
@@ -230,31 +213,28 @@ static PCSX2_FORCE_INLINE u32 vifUnpackCount(const VIFregisters& regs)
 	return num ? num : 256;
 }
 
-static PCSX2_FORCE_INLINE void vifSetUnpackSize(vifStruct& vifX, const VIFregisters& regs, int vifNum)
+static PCSX2_FORCE_INLINE u32 vifUnpackWords(const vifStruct& vif, const VIFregisters& regs, u32 count)
 {
-	const u8& gsize = nVifT[static_cast<u32>(vifX.cmd) & 0x0fu];
-	const uint wl = regs.cycle.wl ? regs.cycle.wl : 256;
-	if (wl <= regs.cycle.cl)
+	const u32 bytes = nVifT[static_cast<u32>(vif.cmd) & 15u];
+	const u32 width = regs.cycle.wl ? regs.cycle.wl : 256u;
+	const u32 read = regs.cycle.cl;
+	if (read < width && count > read)
 	{
-		vifX.tag.size = ((vifNum * gsize) + 3) / 4;
+		count = count / width * read + std::min(count % width, read);
 	}
-	else
-	{
-		const int n = static_cast<int>(regs.cycle.cl * (vifNum / wl)) +
-		              vifLimit(static_cast<int>(vifNum % wl), regs.cycle.cl);
-		vifX.tag.size = ((static_cast<u32>(n) * gsize) + 3u) >> 2u;
-	}
+	return (count * bytes + 3u) >> 2;
 }
 
 template <int idx>
-void vifUnpackSetup(const u32* data)
+static void vifUnpackSetup()
 {
 	vifStruct& vifX = GetVifX;
 	vifStartQueuedProgram<idx>(vifX);
+	nVif[idx].bSize = 0;
 	//if (!idx) vif0FLUSH(); // Only VU0?
 
 	vifX.usn = (vifXRegs.code >> 14u) & 0x01u;
-	const int vifNum = vifUnpackCount(vifXRegs);
+	const u32 vifNum = vifUnpackCount(vifXRegs);
 	vifXRegs.num = vifNum;
 
 	// This is for use when XGKick is synced as VIF can overwrite XG Kick data as it's transferring out
@@ -274,7 +254,7 @@ void vifUnpackSetup(const u32* data)
 	//uint vn = (vifX.cmd >> 2) & 0x3;
 	//uint gsize = ((32 >> vl) * (vn+1)) / 8;
 
-	vifSetUnpackSize(vifX, vifXRegs, vifNum);
+	vifX.tag.size = vifUnpackWords(vifX, vifXRegs, vifNum);
 
 	u32 addr = vifXRegs.code;
 	if (idx && ((addr >> 15u) & 1u))
@@ -298,19 +278,10 @@ void vifUnpackSetup(const u32* data)
 	//DevCon.Warning("Aligned %d packetsize at data start %d", vifX.start_aligned, vifX.vifpacketsize - 1);
 }
 
-template void vifUnpackSetup<0>(const u32* data);
-template void vifUnpackSetup<1>(const u32* data);
-
 alignas(16) nVifStruct nVif[2];
 
-// Interpreter-style SSE unpacks.  Array layout matches the interpreter C unpacks.
-//  ([USN][Masking][Unpack Type]) [curCycle]
-alignas(16) nVifCall nVifUpk[(2 * 2 * 16) * 4];
-
-// This is used by the interpreted SSE unpacks only.  Recompiled SSE unpacks
-// and the interpreted C unpacks use the vif.MaskRow/MaskCol members directly.
-//  [MaskNumber][CycleNumber][Vector]
-alignas(16) u32 nVifMask[3][4][4] = {};
+// Cycle selection is data, shared by all generated unpack functions.
+alignas(16) nVifCall nVifUpk[2 * 2 * 16];
 
 // Number of bytes of data in the source stream needed for each vector.
 // [equivalent to ((32 >> VL) * (VN+1)) / 8]
@@ -385,15 +356,77 @@ static PCSX2_FORCE_INLINE void vifAccountPartialUnpack(const vifStruct& vif, VIF
 	const u32 total = vifUnpackCount(regs);
 	u32 written = vectorBytes ? bufferedBytes / vectorBytes : 0;
 	if (cl && cl < wl)
+	{
 		written += (written / cl) * (wl - cl);
+	}
 	regs.num = total - std::min(written, total);
 }
 
-template <int idx>
-static PCSX2_FORCE_INLINE void vifExecuteUnpack(vifStruct& vif, VIFregisters& regs, const u8* data, int size, bool isFill)
+// Fill cycles may sample one extra vector. Grouped S/V2 reads touch
+// four elements and V3 can read one extra word. Keep all speculative
+// reads within the staged packet and away from the next worker header.
+static PCSX2_FORCE_INLINE u32 VifUnpackTail(u32 format, u32 total, bool fill)
 {
-	if (!idx || !THREAD_VU1)
+	if (fill)
 	{
+		return std::min(16u, 4096u - total);
+	}
+	if (format < 8)
+	{
+		const u32 group_bytes = 16u >> (format & 3u);
+		return (0u - total) & (group_bytes - 1u);
+	}
+	return format <= 10 ? std::min(4u, 4096u - total) : 0u;
+}
+
+template <int idx>
+static PCSX2_FORCE_INLINE void vifExecuteUnpack(vifStruct& vif, VIFregisters& regs, const u8* data, u32 size,
+	u32 remaining_words, bool isFill)
+{
+	nVifStruct& v = nVif[idx];
+	// A protected lane consumes input but cannot change VU RAM or ROW,
+	// including in modes 2 and 3. Check only the rows this packet visits.
+	// The caller still completes NUM, packet size, pass and IRQ accounting.
+	if ((vif.cmd & 0x10u) && (regs.mask & 0xffu) == 0xffu)
+	{
+		const u32 active = VifMaskCoverage(regs);
+		if ((regs.mask & active) == active)
+		{
+			return;
+		}
+	}
+
+	// V4-32 is already in VU layout. Resolve both intact and split packets
+	// before calculating speculative read padding or entering the unpack JIT.
+	const u32 total = size + v.bSize;
+	const bool local = !idx || !THREAD_VU1;
+	const bool copy = newVifDynaRec && total == regs.num * 16u && IsContiguousVifCopy(vif, regs);
+	if (copy)
+	{
+		if (!local)
+		{
+			vu1Thread.VifUnpack(vif, regs, data, size, v.buffer, v.bSize, 0, true);
+			return;
+		}
+		const u32 address = vif.tag.addr & ~15u;
+		if (v.bSize)
+		{
+			CopyVifBytes<idx>(address, v.buffer, v.bSize);
+		}
+		CopyVifBytes<idx>(address + v.bSize, data, size);
+		return;
+	}
+
+	const u32 tail = VifUnpackTail(static_cast<u32>(vif.cmd) & 15u, total, isFill && regs.num > regs.cycle.cl);
+	const u32 available = std::min(remaining_words, tail / 4) * 4;
+	if (local)
+	{
+		if (v.bSize || available < tail)
+		{
+			std::memcpy(v.buffer + v.bSize, data, size + available);
+			std::memset(v.buffer + total + available, 0, tail - available);
+			data = v.buffer;
+		}
 		if (newVifDynaRec)
 		{
 			dVifUnpack<idx>(data, isFill);
@@ -405,13 +438,14 @@ static PCSX2_FORCE_INLINE void vifExecuteUnpack(vifStruct& vif, VIFregisters& re
 	}
 	else
 	{
-		vu1Thread.VifUnpack(vif, regs, data, size);
+		// Assemble split transfers directly in the reserved worker packet.
+		vu1Thread.VifUnpack(vif, regs, data, size + available, v.buffer, v.bSize, tail - available, false);
 	}
 }
 
 
 template <int idx>
-int nVifUnpack(const u8* data, u32 available_words)
+static int nVifUnpack(const u8* data, u32 available_words)
 {
 	nVifStruct& v = nVif[idx];
 	vifStruct& vif = GetVifX;
@@ -420,22 +454,18 @@ int nVifUnpack(const u8* data, u32 available_words)
 	const uint wl = vifRegs.cycle.wl ? vifRegs.cycle.wl : 256;
 	const uint ret = std::min(available_words, vif.tag.size);
 	const bool isFill = (vifRegs.cycle.cl < wl);
-	s32 size = ret << 2u;
+	pxAssert(v.bSize <= sizeof(v.buffer) && vif.tag.size <= (sizeof(v.buffer) - v.bSize) / 4);
+	const u32 size = ret << 2u;
 
 	if (ret == vif.tag.size) // Full Transfer
 	{
 		if (v.bSize) // Last transfer was partial
 		{
-			memcpy(&v.buffer[v.bSize], data, size);
-			v.bSize += size;
-			size = v.bSize;
-			data = v.buffer;
-
 			vif.cl = 0;
 			vifRegs.num = vifUnpackCount(vifRegs);
 		}
 
-		vifExecuteUnpack<idx>(vif, vifRegs, data, size, isFill);
+		vifExecuteUnpack<idx>(vif, vifRegs, data, size, available_words - ret, isFill);
 
 		vif.pass = 0;
 		vif.tag.size = 0;
@@ -459,40 +489,65 @@ int nVifUnpack(const u8* data, u32 available_words)
 	return ret;
 }
 
-template int nVifUnpack<0>(const u8* data, u32 available_words);
-template int nVifUnpack<1>(const u8* data, u32 available_words);
-
-// This is used by the interpreted SSE unpacks only.  Recompiled SSE unpacks
-// and the interpreted C unpacks use the vif.MaskRow/MaskCol members directly.
-static void setMasks(const vifStruct& vif, const VIFregisters& v)
+template <int idx>
+int vifUnpackCommand(int pass, const u32* data)
 {
-	for (int i = 0; i < 16; i++)
+	const vifStruct& vif = GetVifX;
+	if (pass == 0)
 	{
-		const u32 m = (v.mask >> static_cast<u32>(i * 2)) & 3u;
-		switch (m)
+		// Alignment depends on the command word still being counted at setup.
+		vifUnpackSetup<idx>();
+		if (vif.vifpacketsize <= 1)
 		{
-			case 0: // Data
-				nVifMask[0][i / 4][i % 4] = 0xffffffff;
-				nVifMask[1][i / 4][i % 4] = 0;
-				nVifMask[2][i / 4][i % 4] = 0;
-				break;
-			case 1: // MaskRow
-				nVifMask[0][i / 4][i % 4] = 0;
-				nVifMask[1][i / 4][i % 4] = 0;
-				nVifMask[2][i / 4][i % 4] = vif.MaskRow._u32[i % 4];
-				break;
-			case 2: // MaskCol
-				nVifMask[0][i / 4][i % 4] = 0;
-				nVifMask[1][i / 4][i % 4] = 0;
-				nVifMask[2][i / 4][i % 4] = vif.MaskCol._u32[i / 4];
-				break;
-			case 3: // Write Protect
-				nVifMask[0][i / 4][i % 4] = 0;
-				nVifMask[1][i / 4][i % 4] = 0xffffffff;
-				nVifMask[2][i / 4][i % 4] = 0;
-				break;
-			default:
-				break;
+			return 1;
+		}
+		if (vif.vifstalled.enabled)
+		{
+			return 1;
+		}
+		return 1 + nVifUnpack<idx>(reinterpret_cast<const u8*>(data + 1), vif.vifpacketsize - 1u);
+	}
+	// After a save-state load the partial buffer and hardware registers
+	// come from different entries. Validate their combined span before
+	// giving a resumed packet to the JIT. Fresh commands skip this work.
+	const VIFregisters& regs = vifXRegs;
+	const u32 buffered = nVif[idx].bSize;
+	const u32 count = vifUnpackCount(regs);
+	const u32 words = vifUnpackWords(vif, regs, count);
+	if (vif.tag.size > words || buffered != (words - vif.tag.size) * 4u || (!buffered && regs.num != count)) [[unlikely]]
+	{
+		const u32 consumed = std::min(vif.tag.size, vif.vifpacketsize);
+		GetVifX.pass = 0;
+		GetVifX.tag.size = 0;
+		GetVifX.cmd = 0;
+		vifXRegs.num = 0;
+		nVif[idx].bSize = 0;
+		return static_cast<int>(consumed);
+	}
+	return nVifUnpack<idx>(reinterpret_cast<const u8*>(data), vif.vifpacketsize);
+}
+
+template int vifUnpackCommand<0>(int pass, const u32* data);
+template int vifUnpackCommand<1>(int pass, const u32* data);
+
+// VIF0 and threaded VIF1 can fall back to these routines concurrently.
+// Keep the four mask rows on the caller's stack, outside saved state.
+static void SetUnpackMasks(VifUnpackMask (&masks)[4], const vifStruct& vif, u32 selectors, const VIFregisters& regs)
+{
+	// Prepare only rows this packet reaches. WL=0 encodes 256.
+	const u32 width = regs.cycle.wl ? regs.cycle.wl : 256u;
+	const u32 rows = std::min(4u, std::min(width, regs.num));
+	for (u32 row = 0; row < rows; ++row)
+	{
+		VifUnpackMask& mask = masks[row];
+		for (u32 lane = 0; lane < 4; ++lane, selectors >>= 2)
+		{
+			const u32 mode = selectors & 3u;
+			mask.input[lane] = mode == 0 ? 0xffffffffu : 0;
+			mask.protect[lane] = mode == 3 ? 0xffffffffu : 0;
+			mask.replacement[lane] = mode == 1 ? vif.MaskRow._u32[lane] :
+			                         mode == 2 ? vif.MaskCol._u32[row] :
+			                                     0;
 		}
 	}
 }
@@ -545,7 +600,46 @@ static PCSX2_FORCE_INLINE void vifAdvanceUnpack(vifStruct& vif, const VIFregiste
 	}
 }
 
-// size - size of the packet fragment incoming from DMAC.
+// The native unpacker falls back here when a row or skip crosses VU
+// memory. Preserve the final skip even when the last row is complete.
+template <int idx>
+static void CopyVifRows(vifStruct& vif, VIFregisters& regs, const u8* data)
+{
+	const u32 width = regs.cycle.wl;
+	const u32 stride = regs.cycle.cl;
+	pxAssert(width && stride >= width && vif.cl == 0);
+	if (width == 1)
+	{
+		// Each aligned quadword fits even at the last address. Inline the
+		// fixed-size copy instead of calling memcpy for every skipped row.
+		constexpr u32 mask = idx ? 0x3ff0u : 0xff0u;
+		u8* const memory = vuRegs[idx].Mem;
+		u32 address = vif.tag.addr;
+		for (u32 i = 0; i < regs.num; ++i)
+		{
+			std::memcpy(memory + (address & mask), data + i * 16u, 16);
+			address += stride * 16u;
+		}
+		vif.tag.addr = address;
+		regs.num = 0;
+		return;
+	}
+	while (regs.num >= width)
+	{
+		CopyVifBytes<idx>(vif.tag.addr & ~15u, data, width * 16u);
+		vif.tag.addr += stride * 16u;
+		data += width * 16u;
+		regs.num -= width;
+	}
+	vif.cl = static_cast<int>(regs.num);
+	if (regs.num)
+	{
+		CopyVifBytes<idx>(vif.tag.addr & ~15u, data, regs.num * 16u);
+		vif.tag.addr += regs.num * 16u;
+		regs.num = 0;
+	}
+}
+
 template <int idx, bool doMode, bool isFill>
 PCSX2_RELEASE_INLINE void nVifUnpackLoop(const u8* data)
 {
@@ -553,49 +647,57 @@ PCSX2_RELEASE_INLINE void nVifUnpackLoop(const u8* data)
 	vifStruct& vif = MTVU_VifX;
 	VIFregisters& vifRegs = MTVU_VifXRegs;
 
-	// skipSize used for skipping writes only
-	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
-
-	//DevCon.WriteLn("[%d][%d][%d][num=%d][upk=%d][cl=%d][bl=%d][skip=%d]", isFill, doMask, doMode, vifRegs.num, upkNum, vif.cl, blockSize, skipSize);
-
-	if (!doMode && (static_cast<u32>(vif.cmd) & 0x10u))
+	// Setup expands NUM=0 to 256. Reject invalid restored commands
+	// before decrementing an empty count or calling a reserved format.
+	const u32 command = static_cast<u32>(vif.cmd);
+	const u32 format = command & 15u;
+	const u8 vSize = nVifT[format];
+	if (!vSize) [[unlikely]]
 	{
-		setMasks(vif, vifRegs);
+		return;
+	}
+	if (vifRegs.num - 1u >= 256u) [[unlikely]]
+	{
+		return;
 	}
 
-	const int usn = !!vif.usn;
-	const int upkNum = static_cast<int>(static_cast<u32>(vif.cmd) & 0x1fu);
-	const u8& vSize = nVifT[static_cast<u32>(upkNum) & 0x0fu];
-	//uint vl = vif.cmd & 0x03;
-	//uint vn = (vif.cmd >> 2) & 0x3;
-	//uint vSize = ((32 >> vl) * (vn+1)) / 8;		// size of data (in bytes) used for each write cycle
+	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
+	const u32 selectors = ActiveUnpackMask(command, vifRegs);
+	if constexpr (!doMode && !isFill)
+	{
+		const bool plain_rows = format == 12 && !selectors && vifRegs.cycle.wl && vifRegs.cycle.cl >= vifRegs.cycle.wl && !vif.cl;
+		if (plain_rows)
+		{
+			CopyVifRows<idx>(vif, vifRegs, data);
+			return;
+		}
+	}
 
-	const nVifCall* fnbase = &nVifUpk[static_cast<sptr>((usn * 2 * 16) + upkNum) * 4];
-	const UNPACKFUNCTYPE ft = VIFfuncTable[idx][doMode ? vifRegs.mode : 0][((usn * 2 * 16) + upkNum)];
+	const u32 op = (vif.usn ? 32u : 0u) | (selectors ? 16u : 0u) | format;
+	const nVifCall unpack = nVifUpk[op];
+	const UNPACKFUNCTYPE ft = VIFfuncTable[idx][vifRegs.mode & 3u][op];
+	VifUnpackMask masks[4];
+	if (!doMode && selectors)
+	{
+		SetUnpackMasks(masks, vif, selectors, vifRegs);
+	}
 
 	pxAssume(vif.cl == 0);
-	//pxAssume (vifRegs.cycle.wl > 0);
-
 	do
 	{
 		u8* dest = getVUptr(idx, vif.tag.addr);
-
-		if (doMode)
+		if constexpr (doMode)
 		{
-			//if (1) {
 			ft(dest, data);
 		}
 		else
 		{
-			//DevCon.WriteLn("SSE Unpack!");
-			const uint cl3 = std::min(vif.cl, 3);
-			fnbase[cl3](dest, data);
+			unpack(dest, data, selectors ? &masks[std::min(vif.cl, 3)] : nullptr);
 		}
 
 		vif.tag.addr += 16;
 		--vifRegs.num;
 		++vif.cl;
-
 		vifAdvanceUnpack<isFill>(vif, vifRegs, vSize, data, skipSize);
 	} while (vifRegs.num);
 }

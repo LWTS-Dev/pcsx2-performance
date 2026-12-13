@@ -24,15 +24,14 @@ PCSX2_FORCE_INLINE void vif0FLUSH()
 
 bool _VIF0chain()
 {
-	u32* pMem;
-
 	if (vif0ch.qwc == 0)
 	{
 		vif0.inprogress = 0;
 		return true;
 	}
 
-	pMem = (u32*)dmaGetAddr(vif0ch.madr, false);
+	u32 count = vif0ch.qwc;
+	u32* const pMem = reinterpret_cast<u32*>(dmaGetSpan(vif0ch.madr, false, count));
 	if (pMem == nullptr)
 	{
 		vif0.cmd = 0;
@@ -44,10 +43,8 @@ bool _VIF0chain()
 	VIF_LOG("VIF0chain size=%d, madr=%lx, tadr=%lx",
 		vif0ch.qwc, vif0ch.madr, vif0ch.tadr);
 
-	if (vif0.irqoffset.enabled)
-		return VIF0transfer(pMem + vif0.irqoffset.value, vif0ch.qwc * 4 - vif0.irqoffset.value);
-	else
-		return VIF0transfer(pMem, vif0ch.qwc * 4);
+	const u32 offset = vif0.irqoffset.enabled ? vif0.irqoffset.value : 0;
+	return VIF0transfer(pMem + offset, static_cast<int>(count * 4 - offset));
 }
 
 PCSX2_FORCE_INLINE void vif0SetupTransfer()

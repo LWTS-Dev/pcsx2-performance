@@ -14,15 +14,25 @@ PCSX2_FORCE_INLINE int getLastFlagInst(microRegInfo& pState, int* xFlag, int fla
 	return (((pState.flagInfo >> (2 * flagType + 2)) & 3) - 1) & 3;
 }
 
-void mVU0clearlpStateJIT()
+static void SavePipelineScalars(microVU& mVU, int qInst, int pInst)
 {
-	if (!microVU0.prog.cleared)
-		std::memset(&microVU0.prog.lpState, 0, sizeof(microVU1.prog.lpState));
-}
-void mVU1clearlpStateJIT()
-{
-	if (!microVU1.prog.cleared)
-		std::memset(&microVU1.prog.lpState, 0, sizeof(microVU1.prog.lpState));
+	// Keep the active lanes first for paths that continue after writeback.
+	if (qInst)
+	{
+		xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
+	}
+	xMOVSS(ptr32[&mVU.regs().VI[REG_Q].UL], xmmPQ);
+	xEXTRACTPS(ptr32[&mVU.regs().pending_q], xmmPQ, 1);
+
+	if (isVU1)
+	{
+		if (pInst)
+		{
+			xPSHUF.D(xmmPQ, xmmPQ, 0xb4);
+		}
+		xEXTRACTPS(ptr32[&mVU.regs().VI[REG_P].UL], xmmPQ, 2);
+		xEXTRACTPS(ptr32[&mVU.regs().pending_p], xmmPQ, 3);
+	}
 }
 
 void mVUDTendProgram(mV, microFlagCycles* mFC, int isEbit)
@@ -61,30 +71,10 @@ void mVUDTendProgram(mV, microFlagCycles* mFC, int isEbit)
 			mVUlow.kickcycles = 99;
 			mVU_XGKICK_SYNC(mVU, true);
 		}
-		if (!isVU1)
-			xFastCall((void*)mVU0clearlpStateJIT);
-		else
-			xFastCall((void*)mVU1clearlpStateJIT);
+		xCALL(mVU.clearPLState);
 	}
 
-	// Save P/Q Regs
-	if (qInst)
-		xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-	xMOVSS(ptr32[&mVU.regs().VI[REG_Q].UL], xmmPQ);
-	xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-	xMOVSS(ptr32[&mVU.regs().pending_q], xmmPQ);
-	xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-
-	if (isVU1)
-	{
-		if (pInst)
-			xPSHUF.D(xmmPQ, xmmPQ, 0xb4); // Swap Pending/Active P
-		xPSHUF.D(xmmPQ, xmmPQ, 0xC6); // 3 0 1 2
-		xMOVSS(ptr32[&mVU.regs().VI[REG_P].UL], xmmPQ);
-		xPSHUF.D(xmmPQ, xmmPQ, 0x87); // 0 2 1 3
-		xMOVSS(ptr32[&mVU.regs().pending_p], xmmPQ);
-		xPSHUF.D(xmmPQ, xmmPQ, 0x27); // 3 2 1 0
-	}
+	SavePipelineScalars(mVU, qInst, pInst);
 
 	// Save MAC, Status and CLIP Flag Instances
 	mVUallocSFLAGc(gprT1, gprT2, fStatus);
@@ -184,30 +174,10 @@ void mVUendProgram(mV, microFlagCycles* mFC, int isEbit)
 			mVUlow.kickcycles = 99;
 			mVU_XGKICK_SYNC(mVU, true);
 		}
-		if (!isVU1)
-			xFastCall((void*)mVU0clearlpStateJIT);
-		else
-			xFastCall((void*)mVU1clearlpStateJIT);
+		xCALL(mVU.clearPLState);
 	}
 
-	// Save P/Q Regs
-	if (qInst)
-		xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-	xMOVSS(ptr32[&mVU.regs().VI[REG_Q].UL], xmmPQ);
-	xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-	xMOVSS(ptr32[&mVU.regs().pending_q], xmmPQ);
-	xPSHUF.D(xmmPQ, xmmPQ, 0xe1);
-
-	if (isVU1)
-	{
-		if (pInst)
-			xPSHUF.D(xmmPQ, xmmPQ, 0xb4); // Swap Pending/Active P
-		xPSHUF.D(xmmPQ, xmmPQ, 0xC6); // 3 0 1 2
-		xMOVSS(ptr32[&mVU.regs().VI[REG_P].UL], xmmPQ);
-		xPSHUF.D(xmmPQ, xmmPQ, 0x87); // 0 2 1 3
-		xMOVSS(ptr32[&mVU.regs().pending_p], xmmPQ);
-		xPSHUF.D(xmmPQ, xmmPQ, 0x27); // 3 2 1 0
-	}
+	SavePipelineScalars(mVU, qInst, pInst);
 
 	// Save MAC, Status and CLIP Flag Instances
 	mVUallocSFLAGc(gprT1, gprT2, fStatus);
@@ -285,8 +255,7 @@ void mVUsetupBranch(mV, microFlagCycles& mFC)
 void normBranchCompile(microVU& mVU, u32 branchPC)
 {
 	microBlock* pBlock;
-	blockCreate(branchPC / 8);
-	pBlock = mVUblocks[branchPC / 8]->search(mVU, (microRegInfo*)&mVUregs);
+	pBlock = mVUcurProg.GetBlockManager(branchPC / 8)->search(mVU, (microRegInfo*)&mVUregs);
 	if (pBlock)
 		xJMP(pBlock->x86ptrStart);
 	else
@@ -297,12 +266,6 @@ void normJumpCompile(mV, microFlagCycles& mFC, bool isEvilJump)
 {
 	memcpy(&mVUpBlock->pStateEnd, &mVUregs, sizeof(microRegInfo));
 	mVUsetupBranch(mVU, mFC);
-	mVUbackupRegs(mVU);
-
-	if (!mVUpBlock->jumpCache) // Create the jump cache for this block
-	{
-		mVUpBlock->jumpCache = new microJumpCache[mProgSize / 2];
-	}
 
 	if (isEvilJump)
 	{
@@ -312,10 +275,6 @@ void normJumpCompile(mV, microFlagCycles& mFC, bool isEvilJump)
 	}
 	else
 		xMOV(arg1regd, ptr32[&mVU.branch]);
-	if (doJumpCaching)
-		xLoadFarAddr(arg2reg, mVUpBlock);
-	else
-		xLoadFarAddr(arg2reg, &mVUpBlock->pStateEnd);
 
 	if (mVUup.eBit && isEvilJump) // E-bit EvilJump
 	{
@@ -326,7 +285,40 @@ void normJumpCompile(mV, microFlagCycles& mFC, bool isEvilJump)
 		if (mVU.index && THREAD_VU1)
 			xFastCall((void*)mVUEBit);
 		xJMP(mVU.exitFunct);
+		return;
 	}
+
+	if constexpr (doJumpCaching && !doJumpAsSameProgram)
+	{
+		// A program belongs to exactly one entry PC. Its quick slot is cleared on microcode writes.
+		static_assert(sizeof(microProgramQuick) == 8 && sizeof(microJumpCache) == 16);
+		static_assert((microJumpCache::EntryCount & (microJumpCache::EntryCount - 1)) == 0);
+		if (!mVUpBlock->jumpCache)
+			mVUpBlock->jumpCache = new microJumpCache[microJumpCache::EntryCount];
+
+		xAND(arg1regd, mVU.microMemSize - 8);
+		xLoadFarAddr(rax, &mVU.prog.quick[0].prog);
+		xMOV(rax, ptrNative[rax + arg1reg]);
+		xTEST(rax, rax);
+		xForwardJZ8 uncached;
+		xMOV(r8d, arg1regd);
+		xAND(r8d, (microJumpCache::EntryCount - 1) * 8);
+		xLoadFarAddr(arg2reg, mVUpBlock->jumpCache);
+		xCMP(rax, ptrNative[r8 * 2 + arg2reg]);
+		xForwardJNZ8 miss;
+		xMOV(ptr32[&mVU.regs().start_pc], arg1regd);
+		xMOV(ptrNative[&mVU.prog.cur], rax);
+		xMOV(ptr32[&mVU.prog.isSame], -1);
+		xJMP(ptrNative[r8 * 2 + arg2reg + offsetof(microJumpCache, x86ptrStart)]);
+		miss.SetTarget();
+		uncached.SetTarget();
+	}
+
+	mVUbackupRegs(mVU);
+	if (doJumpCaching)
+		xLoadFarAddr(arg2reg, mVUpBlock);
+	else
+		xLoadFarAddr(arg2reg, &mVUpBlock->pStateEnd);
 
 	if (!mVU.index)
 		xFastCall((void*)(void (*)())mVUcompileJIT<0>, arg1reg, arg2reg); //(u32 startPC, uptr pState)
@@ -535,8 +527,7 @@ void condBranch(mV, microFlagCycles& mFC, int JMPcc)
 		incPC(3);
 		microBlock* bBlock;
 		incPC2(1); // Check if Branch Non-Taken Side has already been recompiled
-		blockCreate(iPC / 2);
-		bBlock = mVUblocks[iPC / 2]->search(mVU, (microRegInfo*)&mVUregs);
+		bBlock = mVUcurProg.GetBlockManager(iPC / 2)->search(mVU, (microRegInfo*)&mVUregs);
 		incPC2(-1);
 		if (bBlock) // Branch non-taken has already been compiled
 		{

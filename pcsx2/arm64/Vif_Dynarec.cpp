@@ -457,21 +457,7 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 	armAsm->Ret();
 }
 
-static u16 dVifComputeLength(uint cl, uint wl, u8 num, bool isFill)
-{
-	uint length = (num > 0) ? (num * 16) : 4096; // 0 = 256
-
-	if (!isFill)
-	{
-		uint skipSize = (cl - wl) * 16;
-		uint blocks = (num + (wl - 1)) / wl; //Need to round up num's to calculate skip size correctly.
-		length += (blocks - 1) * skipSize;
-	}
-
-	return std::min(length, 0xFFFFu);
-}
-
-_vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
+_vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block)
 {
 	nVifStruct& v = nVif[idx];
 
@@ -487,7 +473,6 @@ _vifT PCSX2_FORCE_INLINE nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
 	armSetAsmPtr(v.recWritePtr, v.recEndPtr - v.recWritePtr, nullptr);
 
 	block.startPtr = (uptr)armStartBlock();
-	block.length = dVifComputeLength(block.cl, block.wl, block.num, isFill);
 	v.vifBlocks.add(block);
 
 	VifUnpackNEON_Dynarec(v, block).CompileRoutine();
@@ -504,52 +489,31 @@ _vifT PCSX2_FORCE_INLINE void dVifUnpack(const u8* data, bool isFill)
 	vifStruct& vif = MTVU_VifX;
 	VIFregisters& vifRegs = MTVU_VifXRegs;
 
-	const u8 upkType = (vif.cmd & 0x1f) | (vif.usn << 5);
-	const int doMask = isFill ? 1 : (vif.cmd & 0x10);
+	// Direct V4-32 transfers were handled before staging or queueing.
+	pxAssert(!IsContiguousVifCopy(vif, vifRegs));
 
+	constexpr u32 vuMemLimit = idx ? 0x4000u : 0x1000u;
+	const u32 offset = vif.tag.addr & (vuMemLimit - 16u);
 	nVifBlock block;
-
-	// Performance note: initial code was using u8/u16 field of the struct
-	// directly. However reading back the data (as u32) in HashBucket.find
-	// leads to various memory stalls. So it is way faster to manually build the data
-	// in u32 (aka x86 register).
-	//
-	// Warning the order of data in hash_key/key0/key1 depends on the nVifBlock struct
-	u32 hash_key = (u32)(upkType & 0xFF) << 8 | (vifRegs.num & 0xFF);
-
-	u32 key1 = ((u32)vifRegs.cycle.wl << 24) | ((u32)vifRegs.cycle.cl << 16) | ((u32)(vif.start_aligned & 0xFF) << 8) | ((u32)vifRegs.mode & 0xFF);
-	if ((upkType & 0xf) != 9)
-		key1 &= 0xFFFF01FF;
-
-	// Zero out the mask parameter if it's unused -- games leave random junk
-	// values here which cause false recblock cache misses.
-	u32 key0 = doMask ? vifRegs.mask : 0;
-
-	block.hash_key = hash_key;
-	block.key0 = key0;
-	block.key1 = key1;
-
-	//DevCon.WriteLn("nVif%d: Recompiled Block!", idx);
-	//DevCon.WriteLn(L"[num=% 3d][upkType=0x%02x][scl=%d][cl=%d][wl=%d][mode=%d][m=%d][mask=%s]",
-	//	block.num, block.upkType, block.scl, block.cl, block.wl, block.mode,
-	//	doMask >> 4, doMask ? wxsFormat( L"0x%08x", block.mask ).c_str() : L"ignored"
-	//);
-
-	// Seach in cache before trying to compile the block
+	SetVifUnpackKey(block, vif, vifRegs);
 	nVifBlock* b = v.vifBlocks.find(block);
 	if (!b) [[unlikely]]
 	{
-		b = dVifCompile<idx>(block, isFill);
+		// A wrapping transfer cannot run the generated code. Avoid emitting
+		// an unused block or evicting the cache just to call the interpreter.
+		block.length = VifUnpackWriteSpan(block);
+		if (block.length > vuMemLimit - offset)
+		{
+			nVifUnpack(idx, data, vifRegs.mode, isFill);
+			return;
+		}
+		b = dVifCompile<idx>(block);
 	}
 
 	{ // Execute the block
 		const VURegs& VU = vuRegs[idx];
-		const uint vuMemLimit = idx ? 0x4000 : 0x1000;
-
-		u8* startmem = VU.Mem + (vif.tag.addr & (vuMemLimit - 0x10));
-		u8* endmem = VU.Mem + vuMemLimit;
-
-		if ((startmem + b->length) <= endmem) [[likely]]
+		u8* const startmem = VU.Mem + offset;
+		if (b->length <= vuMemLimit - offset) [[likely]]
 		{
 #if 1
 			// No wrapping, you can run the fast dynarec

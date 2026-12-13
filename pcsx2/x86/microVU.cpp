@@ -7,6 +7,8 @@
 #include "common/Perf.h"
 #include "common/StringUtil.h"
 
+#include <bit>
+
 //------------------------------------------------------------------
 // Micro VU - Main Functions
 //------------------------------------------------------------------
@@ -28,6 +30,8 @@ void mVUinit(microVU& mVU, uint vuIndex)
 	mVU.regAlloc.reset(new microRegAlloc(mVU.index));
 }
 
+static void mVUclose(microVU& mVU);
+
 // Resets Rec Data
 void mVUreset(microVU& mVU, bool resetReserve)
 {
@@ -47,6 +51,7 @@ void mVUreset(microVU& mVU, bool resetReserve)
 	mVUdispatcherAB(mVU);
 	mVUdispatcherCD(mVU);
 	mVUGenerateWaitMTVU(mVU);
+	mVUGenerateClearPipelineState(mVU);
 	mVUGenerateCopyPipelineState(mVU);
 	mVUGenerateCompareState(mVU);
 
@@ -60,56 +65,65 @@ void mVUreset(microVU& mVU, bool resetReserve)
 	mVU.prog.cur = NULL;
 	mVU.prog.total = 0;
 	mVU.prog.curFrame = 0;
+	mVU.prog.activeQuickCount = 0;
 
 	// Setup Dynarec Cache Limits for Each Program
 	mVU.prog.x86start = xGetAlignedCallTarget();
 	mVU.prog.x86ptr = mVU.prog.x86start;
 
-	for (u32 i = 0; i < (mVU.progSize / 2); i++)
-	{
-		if (!mVU.prog.prog[i])
-		{
-			mVU.prog.prog[i] = new std::deque<microProgram*>();
-			continue;
-		}
-		for (auto it = mVU.prog.prog[i]->begin(); it != mVU.prog.prog[i]->end(); ++it)
-		{
-			mVUdeleteProg(mVU, it[0]);
-		}
-		mVU.prog.prog[i]->clear();
-		mVU.prog.quick[i].block = NULL;
-		mVU.prog.quick[i].prog = NULL;
-	}
+	mVUclose(mVU);
 }
 
-// Free Allocated Resources
-void mVUclose(microVU& mVU)
+// Release each variant once, including programs whose first block failed to compile.
+static void mVUclose(microVU& mVU)
 {
-	// Delete Programs and Block Managers
-	for (u32 i = 0; i < (mVU.progSize / 2); i++)
+	for (u32 i = 0; i < mVU.progSize / 2; i++)
 	{
-		if (!mVU.prog.prog[i])
-			continue;
-		for (auto it = mVU.prog.prog[i]->begin(); it != mVU.prog.prog[i]->end(); ++it)
+		mVU.prog.quick[i] = {};
+		microProgram*& head = mVU.prog.variants[i];
+		while (head)
 		{
-			mVUdeleteProg(mVU, it[0]);
+			microProgram* program = head;
+			head = program->next;
+			mVUdeleteProg(program);
 		}
-		safe_delete(mVU.prog.prog[i]);
 	}
+	mVU.prog.activeQuickCount = 0;
+	mVU.prog.activeQuickPages = 0;
+	mVU.prog.cur = nullptr;
 }
 
-// Clears Block Data in specified range
-PCSX2_FORCE_INLINE void mVUclear(mV, u32 addr, u32 size)
+// The largest micro memory is 16 KiB. Unknown or wrapping spans
+// conservatively invalidate every slot, including whole-program variants.
+static u64 MicroPageMask(u32 start, u32 size, u32 capacity)
+{
+	constexpr u64 all = ~u64{0};
+	if (size == 0 || start >= capacity || size > capacity - start)
+	{
+		return all;
+	}
+
+	const u32 first = start >> 8;
+	const u32 last = (start + size - 1) >> 8;
+	return (all << first) & (all >> (63 - last));
+}
+
+static PCSX2_FORCE_INLINE void ResetMicroPipeline(mV)
 {
 	if (!mVU.prog.cleared)
 	{
-		mVU.prog.cleared = 1; // Next execution searches/creates a new microprogram
+		mVU.prog.cleared = 1;
 		std::memset(&mVU.prog.lpState, 0, sizeof(mVU.prog.lpState)); // Clear pipeline state
-		for (u32 i = 0; i < (mVU.progSize / 2); i++)
-		{
-			mVU.prog.quick[i].block = NULL; // Clear current quick-reference block
-			mVU.prog.quick[i].prog = NULL; // Clear current quick-reference prog
-		}
+	}
+}
+
+PCSX2_FORCE_INLINE void mVUclear(mV, u32 addr, u32 size)
+{
+	ResetMicroPipeline(mVU);
+	// A second write before execution can touch a different cached program.
+	if (mVU.prog.activeQuickCount != 0)
+	{
+		mVU.prog.InvalidateQuickSlots(MicroPageMask(addr, size, mVU.microMemSize));
 	}
 }
 
@@ -118,32 +132,36 @@ PCSX2_FORCE_INLINE void mVUclear(mV, u32 addr, u32 size)
 //------------------------------------------------------------------
 
 // Deletes a program
-PCSX2_RELEASE_INLINE void mVUdeleteProg(microVU& mVU, microProgram*& prog)
+PCSX2_RELEASE_INLINE void mVUdeleteProg(microProgram*& prog)
 {
-	for (u32 i = 0; i < (mVU.progSize / 2); i++)
+	while (prog->managers)
 	{
-		safe_delete(prog->block[i]);
+		microBlockManager* manager = prog->managers;
+		prog->managers = manager->NextManager();
+		delete manager;
 	}
-	safe_delete(prog->ranges);
-	safe_aligned_free(prog);
+	for (microProgram::BlockPage* page : prog->pages)
+		delete page;
+	delete prog;
+	prog = nullptr;
 }
 
 // Creates a new Micro Program
-PCSX2_RELEASE_INLINE microProgram* mVUcreateProg(microVU& mVU, int startPC)
+PCSX2_RELEASE_INLINE microProgram* mVUcreateProg(microVU& mVU, int startPC, int variant_count)
 {
-	microProgram* prog = (microProgram*)_aligned_malloc(sizeof(microProgram), 64);
-	memset(prog, 0, sizeof(microProgram));
+	microProgram* prog = new microProgram;
 	prog->idx = mVU.prog.total++;
-	prog->ranges = new std::deque<microRange>();
 	prog->startPC = startPC;
 	if (doWholeProgCompare)
+	{
 		mVUcacheProg(mVU, *prog); // Cache Micro Program
+	}
 	double cacheSize = (double)((uptr)mVU.prog.x86end - (uptr)mVU.prog.x86start);
 	double cacheUsed = ((double)((uptr)mVU.prog.x86ptr - (uptr)mVU.prog.x86start)) / (double)Size1MiB;
 	double cachePerc = ((double)((uptr)mVU.prog.x86ptr - (uptr)mVU.prog.x86start)) / cacheSize * 100;
 	ConsoleColors c = mVU.index ? Color_Orange : Color_Magenta;
 	DevCon.WriteLn(c, "microVU%d: Cached Prog = [%03d] [PC=%04x] [List=%02d] (Cache=%3.3f%%) [%3.1fmb]",
-		mVU.index, prog->idx, startPC * 8, mVU.prog.prog[startPC]->size() + 1, cachePerc, cacheUsed);
+		mVU.index, prog->idx, startPC * 8, variant_count, cachePerc, cacheUsed);
 	return prog;
 }
 
@@ -153,6 +171,9 @@ PCSX2_RELEASE_INLINE void mVUcacheProg(microVU& mVU, microProgram& prog)
 	if (!doWholeProgCompare)
 	{
 		auto cmpOffset = [&](void* x) { return (u8*)x + mVUrange.start; };
+		const u64 added = MicroPageMask(mVUrange.start, mVUrange.end - mVUrange.start, mVU.microMemSize);
+		prog.cachedPages |= added;
+		mVU.prog.activeQuickPages |= added;
 		memcpy(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (mVUrange.end - mVUrange.start));
 	}
 	else
@@ -174,8 +195,7 @@ u64 mVUrangesHash(microVU& mVU, microProgram& prog)
 		u32 v32[2];
 	} hash = {0};
 
-	std::deque<microRange>::const_iterator it(prog.ranges->begin());
-	for (; it != prog.ranges->end(); ++it)
+	for (auto it = prog.ranges.cbegin(); it != prog.ranges.cend(); ++it)
 	{
 		if ((it[0].start < 0) || (it[0].end < 0))
 		{
@@ -196,12 +216,9 @@ void mVUprintUniqueRatio(microVU& mVU)
 	std::vector<u64> v;
 	for (u32 pc = 0; pc < mProgSize / 2; pc++)
 	{
-		microProgramList* list = mVU.prog.prog[pc];
-		if (!list)
-			continue;
-		for (auto it = list->begin(); it != list->end(); ++it)
+		for (microProgram* program = mVU.prog.variants[pc]; program; program = program->next)
 		{
-			v.push_back(mVUrangesHash(mVU, *it[0]));
+			v.push_back(mVUrangesHash(mVU, *program));
 		}
 	}
 	u32 total = v.size();
@@ -222,16 +239,19 @@ PCSX2_FORCE_INLINE bool mVUcmpProg(microVU& mVU, microProgram& prog)
 	}
 	else
 	{
-		for (const auto& range : *prog.ranges)
+		for (const auto& range : prog.ranges)
 		{
-#if defined(PCSX2_DEVBUILD) || defined(_DEBUG)
-			if ((range.start < 0) || (range.end < 0))
-				DevCon.Error("microVU%d: Negative Range![%d][%d]", mVU.index, range.start, range.end);
-#endif
-			auto cmpOffset = [&](void* x) { return (u8*)x + range.start; };
-
-			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)))
+			// A compilation interrupted before the range closes has end=-1.
+			const bool complete = range.start >= 0 && range.end >= range.start && static_cast<u32>(range.end) <= mVU.microMemSize;
+			if (!complete) [[unlikely]]
+			{
 				return false;
+			}
+			const u8* const cached = reinterpret_cast<const u8*>(prog.data) + range.start;
+			if (std::memcmp(cached, mVU.regs().Micro + range.start, static_cast<size_t>(range.end - range.start)))
+			{
+				return false;
+			}
 		}
 	}
 	mVU.prog.cleared = 0;
@@ -244,58 +264,49 @@ PCSX2_FORCE_INLINE bool mVUcmpProg(microVU& mVU, microProgram& prog)
 _mVUt PCSX2_FORCE_INLINE void* mVUsearchProg(u32 startPC, uptr pState)
 {
 	microVU& mVU = mVUx;
-	microProgramQuick& quick = mVU.prog.quick[mVU.regs().start_pc / 8];
-	microProgramList* list = mVU.prog.prog[mVU.regs().start_pc / 8];
-
-	if (!quick.prog) // If null, we need to search for new program
+	// Resumed execution can retain a raw TPC. Index the same physical
+	// micro memory as mVUexecute, including after a state restore.
+	constexpr u32 entry_mask = vuIndex ? 0x3ff8u : 0xff8u;
+	const u32 slot = (mVU.regs().start_pc & entry_mask) / 8;
+	if (microProgram* cached = mVU.prog.quick[slot].prog)
 	{
-		for (auto it = list->begin(); it != list->end(); ++it)
-		{
-			bool b = mVUcmpProg(mVU, *it[0]);
-
-			if (b)
-			{
-				quick.block = it[0]->block[startPC / 8];
-				quick.prog = it[0];
-				list->erase(it);
-				list->push_front(quick.prog);
-
-				// Sanity check, in case for some reason the program compilation aborted half way through (JALR for example)
-				if (quick.block == nullptr)
-				{
-					void* entryPoint = mVUblockFetch(mVU, startPC, pState);
-					return entryPoint;
-				}
-				return mVUentryGet(mVU, quick.block, startPC, pState);
-			}
-		}
-
-		// If cleared and program not found, make a new program instance
 		mVU.prog.cleared = 0;
-		mVU.prog.isSame = 1;
-		mVU.prog.cur = mVUcreateProg(mVU, mVU.regs().start_pc / 8);
-		void* entryPoint = mVUblockFetch(mVU, startPC, pState);
-		quick.block = mVU.prog.cur->block[startPC / 8];
-		quick.prog = mVU.prog.cur;
-		list->push_front(mVU.prog.cur);
-		//mVUprintUniqueRatio(mVU);
-		return entryPoint;
+		mVU.prog.isSame = -1;
+		mVU.prog.cur = cached;
+		return mVUblockFetch(mVU, startPC, pState);
 	}
 
-	// If list.quick, then we've already found and recompiled the program ;)
-	mVU.prog.isSame = -1;
-	mVU.prog.cur = quick.prog;
-	// Because the VU's can now run in sections and not whole programs at once
-	// we need to set the current block so it gets the right program back
-	quick.block = mVU.prog.cur->block[startPC / 8];
-
-	// Sanity check, in case for some reason the program compilation aborted half way through
-	if (quick.block == nullptr)
+	// Keep the most recently used variant first. Relink the matching
+	// program without allocating or shifting the intervening entries.
+	microProgram*& head = mVU.prog.variants[slot];
+	int variant_count = 0;
+	for (microProgram** link = &head; *link; link = &(*link)->next)
 	{
-		void* entryPoint = mVUblockFetch(mVU, startPC, pState);
-		return entryPoint;
+		microProgram* program = *link;
+		++variant_count;
+		if (!mVUcmpProg(mVU, *program))
+		{
+			continue;
+		}
+		if (program != head)
+		{
+			*link = program->next;
+			program->next = head;
+			head = program;
+		}
+		mVU.prog.CacheProgram(slot, program);
+		return mVUblockFetch(mVU, startPC, pState);
 	}
-	return mVUentryGet(mVU, quick.block, startPC, pState);
+
+	mVU.prog.cleared = 0;
+	mVU.prog.isSame = 1;
+	microProgram* program = mVUcreateProg(mVU, static_cast<int>(slot), variant_count + 1);
+	mVU.prog.cur = program;
+	void* entry = mVUblockFetch(mVU, startPC, pState);
+	program->next = head;
+	head = program;
+	mVU.prog.CacheProgram(slot, program);
+	return entry;
 }
 
 //------------------------------------------------------------------
@@ -399,6 +410,70 @@ void recMicroVU1::Execute(u32 cycles)
 		microVU1.regs().flags &= ~0x4;
 		hwIntcIrq(7);
 	}
+}
+
+// A single MPG packet can cover several cached entry points. Check
+// only the bytes of live pages that the upload actually replaces.
+static u64 ChangedMicroPages(const u8* target, const u8* source, u32 address, u32 bytes, u64 live)
+{
+	u64 changed = 0;
+	for (u64 bits = live; bits; bits &= bits - 1)
+	{
+		const u32 page = static_cast<u32>(std::countr_zero(bits)) << 8;
+		const u32 begin = std::max(address, page);
+		const u32 end = std::min(address + bytes, page + 256u);
+		const u32 offset = begin - address;
+		if (std::memcmp(target + offset, source + offset, end - begin) != 0)
+		{
+			changed |= bits & (u64{0} - bits);
+		}
+	}
+	return changed;
+}
+
+static PCSX2_FORCE_INLINE void UploadMicroChunk(mV, u32 address, const u8* source, u32 bytes)
+{
+	// MPG restarts pipeline tracking even when it repeats the current program.
+	ResetMicroPipeline(mVU);
+	u8* const target = mVU.regs().Micro + address;
+	if (mVU.prog.activeQuickCount)
+	{
+		const u64 pages = MicroPageMask(address, bytes, mVU.microMemSize);
+		const u64 live = pages & mVU.prog.activeQuickPages;
+		if (live)
+		{
+			// With one cached program covering the whole write, a single
+			// mismatch is sufficient to evict it.
+			const bool whole = live == pages && (mVU.prog.activeQuickCount == 1 || std::has_single_bit(pages));
+			u64 changed;
+			if (whole)
+			{
+				changed = std::memcmp(target, source, bytes) == 0 ? 0 : live;
+			}
+			else
+			{
+				changed = ChangedMicroPages(target, source, address, bytes, live);
+			}
+			const bool identical = !changed && live == pages;
+			if (identical)
+			{
+				return;
+			}
+			mVU.prog.InvalidateQuickSlots(changed);
+		}
+	}
+	std::memcpy(target, source, bytes);
+}
+
+
+void recMicroVU0::WriteMicroChunk(u32 address, const u8* source, u32 bytes)
+{
+	UploadMicroChunk(microVU0, address, source, bytes);
+}
+
+void recMicroVU1::WriteMicroChunk(u32 address, const u8* source, u32 bytes)
+{
+	UploadMicroChunk(microVU1, address, source, bytes);
 }
 
 void recMicroVU0::Clear(u32 addr, u32 size)

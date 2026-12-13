@@ -248,8 +248,29 @@ PCSX2_FORCE_INLINE void mVUsetFlags(mV, microFlagCycles& mFC)
 #define getFlagReg2(x) ((bStatus[0] == x) ? getFlagReg(x) : gprT1)
 #define getFlagReg3(x) ((gFlag == x) ? gprT1 : getFlagReg(x))
 #define getFlagReg4(x) ((gFlag == x) ? gprT1 : gprT2)
-#define shuffleMac ((bMac[3] << 6) | (bMac[2] << 4) | (bMac[1] << 2) | bMac[0])
-#define shuffleClip ((bClip[3] << 6) | (bClip[2] << 4) | (bClip[1] << 2) | bClip[0])
+
+static void mVUArrangeFlags(u32 (&flags)[4], int* ready, int cycles, const xmm& temp)
+{
+	int lane[4];
+	const int runs = sortFlag(ready, lane, cycles);
+	if (runs == 1)
+	{
+		// Match the preceding scalar flag store. A full vector load here
+		// would have to wait for unrelated lanes before broadcasting one.
+		xMOVDZX(temp, ptr32[&flags[lane[0]]]);
+		xPSHUF.D(temp, temp, 0);
+	}
+	else
+	{
+		const u8 order = static_cast<u8>((lane[3] << 6) | (lane[2] << 4) | (lane[1] << 2) | lane[0]);
+		if (order == 0xe4)
+		{
+			return;
+		}
+		xPSHUF.D(temp, ptr128[flags], order);
+	}
+	xMOVAPS(ptr128[flags], temp);
+}
 
 // Recompiles Code for Proper Flags on Block Linkings
 PCSX2_FORCE_INLINE void mVUsetupFlags(mV, microFlagCycles& mFC)
@@ -317,22 +338,14 @@ PCSX2_FORCE_INLINE void mVUsetupFlags(mV, microFlagCycles& mFC)
 	{
 		if (pf)
 			DevCon.WriteLn("mVU%d - Mac Flag", mVU.index);
-		int bMac[4];
-		sortFlag(mFC.xMac, bMac, mFC.cycles);
-		xMOVAPS(xmmT1, ptr128[mVU.macFlag]);
-		xSHUF.PS(xmmT1, xmmT1, shuffleMac);
-		xMOVAPS(ptr128[mVU.macFlag], xmmT1);
+		mVUArrangeFlags(mVU.macFlag, mFC.xMac, mFC.cycles, xmmT1);
 	}
 
 	if (doCFlagInsts && __Clip)
 	{
 		if (pf)
 			DevCon.WriteLn("mVU%d - Clip Flag", mVU.index);
-		int bClip[4];
-		sortFlag(mFC.xClip, bClip, mFC.cycles);
-		xMOVAPS(xmmT2, ptr128[mVU.clipFlag]);
-		xSHUF.PS(xmmT2, xmmT2, shuffleClip);
-		xMOVAPS(ptr128[mVU.clipFlag], xmmT2);
+		mVUArrangeFlags(mVU.clipFlag, mFC.xClip, mFC.cycles, xmmT2);
 	}
 }
 

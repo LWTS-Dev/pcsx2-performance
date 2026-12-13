@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "MTVU.h"
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 
@@ -9,8 +10,111 @@
 // VifCode Transfer Interpreter (Vif0/Vif1)
 //------------------------------------------------------------------
 
+// Leave the last NOP before MSKPATH3 to the handler for its timing stall.
+static PCSX2_FORCE_INLINE u32 CountVifPadding(const u32* data, u32 size)
+{
+	u32 count = 1;
+	// NUM and IMM are ignored on NOP. Stop at an IRQ even when masked.
+	while (count < size && (data[count] >> 24) == 0)
+	{
+		++count;
+	}
+	if (count < size && (data[count] & 0x7f000001u) == 0x06000001u)
+	{
+		--count;
+	}
+	return count;
+}
+
+// Setup writes and padding can share one dispatch. Preserve interrupts,
+// queued program execution, MSKPATH3 stalls and split payload boundaries.
+template <int idx>
+static PCSX2_FORCE_INLINE u32 ContinueVifSetup(vifStruct& vif, const u32* data, u32 used)
+{
+	if (vif.irq)
+	{
+		return used;
+	}
+
+	while (used < vif.vifpacketsize)
+	{
+		const u32 code = data[used];
+		if (!(code >> 24) && !vif.queued_program)
+		{
+			const u32 padding = CountVifPadding(data + used, vif.vifpacketsize - used);
+			if (!padding)
+			{
+				break;
+			}
+			used += padding;
+			vifXRegs.code = data[used - 1];
+			continue;
+		}
+		const u32 cmd = code >> 24;
+		if (cmd == 0x20 && vif.vifpacketsize - used >= 2)
+		{
+			vifXRegs.code = code;
+			ApplyVifMask(vifXRegs, vif, data[used + 1]);
+			used += 2;
+			continue;
+		}
+
+		// STCYCL, OFFSET, BASE, ITOP, STMOD and MARK. VIF0 lacks OFFSET/BASE.
+		constexpr u32 commands = idx ? 0xbeu : 0xb2u;
+		if (cmd > 7 || !(commands & (1u << cmd)))
+		{
+			break;
+		}
+		vifXRegs.code = code;
+		ApplyVifSetup<idx>(vifXRegs, vif, cmd);
+		++used;
+	}
+	return used;
+}
+
+// Return the words consumed inline, or zero to dispatch this command.
+template <int idx>
+static PCSX2_FORCE_INLINE u32 BeginVifCommand(vifStruct& vifX, const u32* data)
+{
+	const u32 code = data[0];
+	vifXRegs.code = code;
+	vifX.cmd = code >> 24;
+	if constexpr (!IsDevBuild)
+	{
+		const bool padding = vifX.cmd == 0 && !vifX.queued_program && !vifX.pass && !vifX.irq;
+		if (padding)
+		{
+			const u32 used = CountVifPadding(data, vifX.vifpacketsize);
+			if (!used)
+			{
+				return 0;
+			}
+			vifXRegs.code = data[used - 1];
+			return ContinueVifSetup<idx>(vifX, data, used);
+		}
+
+		const u32 command = vifX.cmd & 0x7fu;
+		if (command <= 7 && !vifX.pass && ApplyVifSetup<idx>(vifXRegs, vifX, command))
+		{
+			return ContinueVifSetup<idx>(vifX, data, 1);
+		}
+		if (command == 0x20 && !vifX.pass && vifX.vifpacketsize >= 2)
+		{
+			ApplyVifMask(vifXRegs, vifX, data[1]);
+			return ContinueVifSetup<idx>(vifX, data, 2);
+		}
+	}
+	VIF_LOG("New VifCMD %x tagsize %x irq %d", vifX.cmd, vifX.tag.size, vifX.irq);
+	if (IsDevBuild && TraceLogging.EE.VIFcode.IsActive())
+	{
+		vifCmdHandler[idx][vifX.cmd & 0x7f](2, data);
+	}
+	return 0;
+}
+
 // Interprets packet
-_vifT void vifTransferLoop(u32* data)
+template <int idx>
+void vifTransferLoop(u32* data)
 {
 	vifStruct& vifX = GetVifX;
 
@@ -20,41 +124,50 @@ _vifT void vifTransferLoop(u32* data)
 
 	vifXRegs.stat.VPS |= VPS_TRANSFERRING;
 	vifXRegs.stat.ER1 = false;
-	//VIF_LOG("Starting VIF%d loop, pSize = %x, stalled = %x", idx, pSize, vifX.vifstalled.enabled );
 	while (pSize > 0 && !vifX.vifstalled.enabled)
 	{
 
 		if (!vifX.cmd)
-		{ // Get new VifCode
-
-			if (!vifXRegs.err.MII)
+		{
+			const bool interrupts = !vifXRegs.err.MII;
+			const bool pending = interrupts && vifX.irq && !CHECK_VIF1STALLHACK;
+			if (pending)
 			{
-				if (vifX.irq && !CHECK_VIF1STALLHACK)
-					break;
-
+				break;
+			}
+			if (interrupts)
+			{
 				vifX.irq |= data[0] >> 31;
 			}
 
-			vifXRegs.code = data[0];
-			vifX.cmd = data[0] >> 24;
-
-
-			VIF_LOG("New VifCMD %x tagsize %x irq %d", vifX.cmd, vifX.tag.size, vifX.irq);
-			if (IsDevBuild && TraceLogging.EE.VIFcode.IsActive())
+			const u32 consumed = BeginVifCommand<idx>(vifX, data);
+			if (consumed)
 			{
-				// Pass 2 means "log it"
-				vifCmdHandler[idx][vifX.cmd & 0x7f](2, data);
+				data += consumed;
+				pSize -= consumed;
+				continue;
 			}
 		}
 
-		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
+		// Use the table's mapping so reserved unpack formats still reach the null handler.
+		const Fnptr_VifCmdHandler handler = vifCmdHandler[idx][vifX.cmd & 0x7f];
+		if (handler == vifCmdHandler[idx][0x60] && static_cast<u32>(vifX.pass) <= 1u)
+		{
+			ret = vifUnpackCommand<idx>(vifX.pass, data);
+		}
+		else
+		{
+			ret = handler(vifX.pass, data);
+		}
 		data += ret;
 		pSize -= ret;
 		if (vifX.vifstalled.enabled)
 		{
-			int current_STR = idx ? vif1ch.chcr.STR : vif0ch.chcr.STR;
+			const int current_STR = idx ? vif1ch.chcr.STR : vif0ch.chcr.STR;
 			if (!current_STR)
+			{
 				DevCon.Warning("Warning! VIF%d stalled during FIFO transfer!", idx);
+			}
 		}
 	}
 }
@@ -67,7 +180,16 @@ _vifT static PCSX2_FORCE_INLINE bool vifTransfer(u32* data, int size, bool TTE, 
 	int transferred = vifX.irqoffset.enabled ? vifX.irqoffset.value : 0;
 
 	vifX.vifpacketsize = size;
+	const bool batch = idx == 1 && THREAD_VU1;
+	if (batch)
+	{
+		vu1Thread.BeginVifTransfer();
+	}
 	vifTransferLoop<idx>(data);
+	if (batch)
+	{
+		vu1Thread.EndVifTransfer();
+	}
 
 	transferred += size - vifX.vifpacketsize;
 

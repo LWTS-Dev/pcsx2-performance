@@ -50,25 +50,20 @@ void mVUloadReg(const xmm& reg, xAddressVoid ptr, int xyzw)
 	}
 }
 
-void mVUloadIreg(const xmm& reg, int xyzw, VURegs* vuRegs)
-{
-	xMOVSSZX(reg, ptr32[&vuRegs->VI[REG_I].UL]);
-	if (!_XYZWss(xyzw))
-		xSHUF.PS(reg, reg, 0);
-}
-
-// Modifies the Source Reg!
+// A packed source may still be live in the VF cache after the store.
 void mVUsaveReg(const xmm& reg, xAddressVoid ptr, int xyzw, bool modXYZW)
 {
 	switch (xyzw)
 	{
+		case 0:
+			break;
 		case 5: // YW
 			xEXTRACTPS(ptr32[ptr + 4], reg, 1);
 			xEXTRACTPS(ptr32[ptr + 12], reg, 3);
 			break;
 		case 6: // YZ
-			xPSHUF.D(reg, reg, 0xc9);
-			xMOVL.PS(ptr64[ptr + 4], reg);
+			xEXTRACTPS(ptr32[ptr + 4], reg, 1);
+			xEXTRACTPS(ptr32[ptr + 8], reg, 2);
 			break;
 		case 7: // YZW
 			xMOVH.PS(ptr64[ptr + 8], reg);
@@ -95,20 +90,20 @@ void mVUsaveReg(const xmm& reg, xAddressVoid ptr, int xyzw, bool modXYZW)
 			xEXTRACTPS(ptr32[ptr + 8], reg, 2);
 			break;
 		case 4: // Y
-			if (!modXYZW)
-				mVUunpack_xyzw(reg, reg, 1);
-			xMOVSS(ptr32[ptr + 4], reg);
-			break;
 		case 2: // Z
-			if (!modXYZW)
-				mVUunpack_xyzw(reg, reg, 2);
-			xMOVSS(ptr32[ptr + 8], reg);
-			break;
 		case 1: // W
-			if (!modXYZW)
-				mVUunpack_xyzw(reg, reg, 3);
-			xMOVSS(ptr32[ptr + 12], reg);
+		{
+			const int lane = xyzw == 4 ? 1 : (xyzw == 2 ? 2 : 3);
+			if (modXYZW)
+			{
+				xMOVSS(ptr32[ptr + lane * 4], reg);
+			}
+			else
+			{
+				xEXTRACTPS(ptr32[ptr + lane * 4], reg, lane);
+			}
 			break;
+		}
 		case 8: // X
 			xMOVSS(ptr32[ptr], reg);
 			break;
@@ -154,8 +149,7 @@ void mVUmergeRegs(const xmm& dest, const xmm& src, int xyzw, bool modXYZW)
 					return;
 				}
 			}
-			xyzw = ((xyzw & 1) << 3) | ((xyzw & 2) << 1) | ((xyzw & 4) >> 1) | ((xyzw & 8) >> 3);
-			xBLEND.PS(dest, src, xyzw);
+			xBLEND.PS(dest, src, mVULaneMask[xyzw]);
 		}
 	}
 }
@@ -354,10 +348,14 @@ PCSX2_FORCE_INLINE void mVUaddrFix(mV, const xAddressReg& gprReg, const xAddress
 			xFastCall((void*)mVU.waitMTVU);
 		}
 		xAND(xRegister32(gprReg.Id), 0x3f); // ToDo: theres a potential problem if VU0 overrides VU1's VF0/VI0 regs!
-		sptr offset = (u128*)VU1.VF - (u128*)VU0.Mem;
-		if (offset == (s32)offset)
+		// These arrays are separate allocations. Subtract integer addresses,
+		// then convert their aligned byte distance to quadwords.
+		const sptr bytes = reinterpret_cast<sptr>(VU1.VF) - reinterpret_cast<sptr>(VU0.Mem);
+		pxAssert((bytes & 15) == 0);
+		const sptr offset = bytes / 16;
+		if (offset == static_cast<s32>(offset))
 		{
-			xADD(gprReg, (s32)offset);
+			xADD(gprReg, static_cast<s32>(offset));
 		}
 		else
 		{
@@ -369,27 +367,34 @@ PCSX2_FORCE_INLINE void mVUaddrFix(mV, const xAddressReg& gprReg, const xAddress
 	}
 }
 
-PCSX2_FORCE_INLINE std::optional<xAddressVoid> mVUoptimizeConstantAddr(mV, u32 srcreg, s32 offset, s32 offsetSS_)
+// VI00 always supplies zero. Resolve both local memory and VU0's VU1
+// register window at compile time, retaining the runtime MTVU barrier.
+PCSX2_FORCE_INLINE u8* mVUconstantAddress(mV, s32 offset)
 {
-	// if we had const prop for VIs, we could do that here..
-	if (srcreg != 0)
-		return std::nullopt;
-
-	const s32 addr = 0 + offset;
+	const u32 address = static_cast<u32>(offset);
 	if (isVU1)
 	{
-		return ptr[mVU.regs().Mem + ((addr & 0x3FFu) << 4) + offsetSS_];
+		return mVU.regs().Mem + ((address & 0x3ffu) << 4);
 	}
-	else
+	if (!(address & 0x400u))
 	{
-		if (addr & 0x400)
-			return std::nullopt;
-
-		return ptr[mVU.regs().Mem + ((addr & 0xFFu) << 4) + offsetSS_];
+		return mVU.regs().Mem + ((address & 0xffu) << 4);
 	}
+
+	if (THREAD_VU1)
+	{
+		xFastCall(reinterpret_cast<void*>(mVU.waitMTVU));
+	}
+	const u32 slot = address & 0x3fu;
+	if (slot < 32)
+	{
+		return reinterpret_cast<u8*>(&VU1.VF[slot]);
+	}
+	return reinterpret_cast<u8*>(&VU1.VI[slot - 32]);
 }
 
 //------------------------------------------------------------------
+
 // Micro VU - Custom SSE Instructions
 //------------------------------------------------------------------
 

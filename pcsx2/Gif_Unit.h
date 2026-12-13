@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #pragma once
+#include <bit>
 #include <deque>
 #include "Gif.h"
 #include "Vif.h"
@@ -15,8 +16,8 @@
 struct GS_Packet;
 extern void Gif_MTGS_Wait(bool isMTVU);
 extern void Gif_FinishIRQ();
-extern bool Gif_HandlerAD(u8* pMem);
-extern void Gif_HandlerAD_MTVU(u8* pMem);
+extern bool Gif_HandlerAD(u8* pMem, u8 reg);
+extern void Gif_HandlerAD_MTVU(u8* pMem, u8 reg);
 extern bool Gif_HandlerAD_Debug(u8* pMem);
 extern void Gif_AddBlankGSPacket(u32 size, GIF_PATH path);
 extern void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path);
@@ -37,7 +38,39 @@ struct Gif_Tag
 		u32 FLG : 2;
 		u32 NREG : 4;
 		u32 REGS[2];
+		PCSX2_RELEASE_INLINE u32 RegisterCount() const
+		{
+			return ((static_cast<u32>(NREG) - 1u) & 0xfu) + 1u;
+		}
+
+		PCSX2_RELEASE_INLINE u32 PayloadBytes(u32 width) const
+		{
+			if (FLG >= GIF_FLG_IMAGE)
+			{
+				return NLOOP * 16u;
+			}
+			const u32 words = width * NLOOP;
+			return (FLG == GIF_FLG_PACKED ? words : (words + 1u) >> 1u) * 16u;
+		}
+
+		// A scan only needs to know whether any active nibble is A+D.
+		// Fold the four bits of each difference into its low bit.
+		PCSX2_RELEASE_INLINE bool ContainsAD(u32 width) const
+		{
+			if (FLG != GIF_FLG_PACKED || !NLOOP)
+			{
+				return false;
+			}
+			constexpr u64 lanes = 0x1111111111111111ULL;
+			u64 regs;
+			std::memcpy(&regs, REGS, sizeof(regs));
+			const u64 diff = regs ^ (lanes * GIF_REG_A_D);
+			const u64 pairs = diff | (diff >> 2);
+			const u64 equal = ~(pairs | (pairs >> 1)) & lanes;
+			return (equal << (64u - width * 4u)) != 0;
+		}
 	} tag;
+	static_assert(sizeof(HW_Gif_Tag) == 16);
 
 	u32 nLoop; // NLOOP left to process
 	u32 nRegs; // NREG (1~16)
@@ -70,56 +103,53 @@ struct Gif_Tag
 		}
 	}
 
-	PCSX2_RELEASE_INLINE void setTag(u8* pMem, bool analyze = false)
+	PCSX2_RELEASE_INLINE u32 setTag(u8* pMem, bool analyze = false)
 	{
-		tag = *(HW_Gif_Tag*)pMem;
+		std::memcpy(&tag, pMem, sizeof(tag));
 		nLoop = tag.NLOOP;
 		hasAD = false;
 		nRegIdx = 0;
 		isValid = 1;
-		len = 0; // avoid uninitialized compiler warning
-		switch (tag.FLG)
+		nRegs = tag.FLG >= GIF_FLG_IMAGE ? 0u : tag.RegisterCount();
+		len = tag.PayloadBytes(nRegs);
+		cycles = len << (tag.FLG == GIF_FLG_PACKED ? 1u : 2u);
+		if (tag.FLG == GIF_FLG_IMAGE2)
 		{
-			case GIF_FLG_PACKED:
-				nRegs = ((static_cast<u32>(tag.NREG) - 1u) & 0xfu) + 1u;
-				len = (nRegs * tag.NLOOP) * 16;
-				cycles = len << 1u; // Packed Mode takes 2 ee-cycles
-				if (analyze)
-				{
-					analyzeTag();
-				}
-				break;
-			case GIF_FLG_REGLIST:
-				nRegs = ((static_cast<u32>(tag.NREG) - 1u) & 0xfu) + 1u;
-				len = ((nRegs * tag.NLOOP + 1u) >> 1u) * 16;
-				cycles = len << 2u; // Reg-list Mode takes 4 ee-cycles
-				break;
-			case GIF_FLG_IMAGE:
-			case GIF_FLG_IMAGE2:
-				nRegs = 0;
-				len = tag.NLOOP * 16;
-				cycles = len << 2u; // Image Mode takes 4 ee-cycles
-				tag.FLG = GIF_FLG_IMAGE;
-				break;
-				jNO_DEFAULT;
+			tag.FLG = GIF_FLG_IMAGE;
 		}
+		if (analyze && tag.FLG == GIF_FLG_PACKED)
+		{
+			return analyzeTag();
+		}
+		return 0;
 	}
 
-	PCSX2_RELEASE_INLINE void analyzeTag()
+	// Return the x86 slot mask to the immediate consumer. Resumed tags
+	// rebuild it from the saved registers without changing the state layout.
+	PCSX2_RELEASE_INLINE u32 analyzeTag()
 	{
+		if (nRegs == 1)
+		{
+			std::memset(regs, 0, sizeof(regs));
+			regs[0] = static_cast<u8>(tag.REGS[0] & 0x0fu);
+			hasAD = regs[0] == GIF_REG_A_D;
+			return hasAD ? 1u : 0u;
+		}
 #ifdef ARCH_X86
-		// zero out bits for registers which shouldn't be tested
 		__m128i vregs = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tag.REGS));
-		vregs = _mm_and_si128(vregs, _mm_srli_epi64(_mm_set1_epi32(-1), static_cast<int>(64u - nRegs * 4u)));
 
 		// get upper nibbles, interleave with lower nibbles, clear upper bits from low nibbles
 		vregs = _mm_and_si128(_mm_unpacklo_epi8(vregs, _mm_srli_epi32(vregs, 4)), _mm_set1_epi8(0x0F));
 
-		// compare with GIF_REG_A_D, set hasAD if any lanes passed
-		hasAD = (_mm_movemask_epi8(_mm_cmpeq_epi8(vregs, _mm_set1_epi8(GIF_REG_A_D))) != 0);
+		// Mask inactive slots after extraction so the variable shift can run
+		// independently of the SIMD unpack and compare.
+		const u32 matches = static_cast<u32>(_mm_movemask_epi8(_mm_cmpeq_epi8(vregs, _mm_set1_epi8(GIF_REG_A_D))));
+		const u32 mask = matches & ((1u << nRegs) - 1u);
+		hasAD = mask != 0;
 
 		// write out unpacked registers
 		_mm_storeu_si128(reinterpret_cast<__m128i*>(regs), vregs);
+		return mask;
 #elif defined(ARCH_ARM64)
 		// zero out bits for registers which shouldn't be tested
 		u64 REGS64;
@@ -136,6 +166,7 @@ struct Gif_Tag
 
 		// write out unpacked registers
 		vst1q_u8(regs, vregs);
+		return 0;
 #else
 		// Reference C implementation.
 		hasAD = false;
@@ -156,6 +187,7 @@ struct Gif_Tag
 			hasAD |= (regs[i] == GIF_REG_A_D);
 			t >>= 4;
 		}
+		return 0;
 #endif
 	}
 };
@@ -198,10 +230,17 @@ struct Gif_Path_MTVU
 {
 	u32 fakePackets; // Fake packets pending to be sent to MTGS
 	GS_Packet fakePacket;
+	// One producer per path (VU1 or EE), one MTGS consumer. Keep both cursors
+	// outside the serialized prefix and on opposite sides of the packet queue.
+	u32 submitted = 0;
+	u32 observed = 0;
 	// Set a size based on MTGS but keep a factor 2 to avoid too waste to much
 	// memory overhead. Note the struct is instantied 3 times (for each gif
 	// path)
 	ringbuffer_base<GS_Packet, MTGS::RingBufferSize / 2> gsPackQueue;
+	std::atomic<u32> retired{0};
+	u8 padding[HostCacheLineSize - sizeof(retired)]{};
+
 	Gif_Path_MTVU() { Reset(); }
 	void Reset()
 	{
@@ -214,7 +253,7 @@ struct Gif_Path_MTVU
 
 struct Gif_Path
 {
-	std::atomic<int> readAmount; // Amount of data MTGS still needs to read
+	u32 savedReadAmount; // Legacy serialized field, reset on load.
 	u8* buffer; // Path packet buffer
 	u32 buffSize; // Full size of buffer
 	u32 buffLimit; // Cut off limit to wrap around
@@ -257,13 +296,37 @@ struct Gif_Path
 		mtvu.Reset();
 		curSize = 0;
 		curOffset = 0;
-		readAmount = 0;
+		ResetReadAmount();
 		gifTag.Reset();
 		gsPack.Reset();
 	}
 
 	bool isMTVU() const { return !idx && THREAD_VU1; }
-	s32 getReadAmount() { return readAmount.load(std::memory_order_acquire) + gsPack.readAmount; }
+	void ResetReadAmount()
+	{
+		savedReadAmount = 0;
+		mtvu.submitted = 0;
+		mtvu.observed = 0;
+		mtvu.retired.store(0, std::memory_order_relaxed);
+	}
+
+	void SubmitBytes(u32 bytes) { mtvu.submitted += bytes; }
+
+	void RetireBytes(u32 bytes)
+	{
+		if (bytes != 0)
+		{
+			const u32 previous = mtvu.retired.load(std::memory_order_relaxed);
+			mtvu.retired.store(previous + bytes, std::memory_order_release);
+		}
+	}
+
+	s32 getReadAmount()
+	{
+		// Outstanding data is bounded by the path buffer, even when the cursors wrap.
+		mtvu.observed = mtvu.retired.load(std::memory_order_acquire);
+		return static_cast<s32>(mtvu.submitted - mtvu.observed) + gsPack.readAmount;
+	}
 	bool hasDataRemaining() const { return curOffset < curSize; }
 	bool isDone() const { return isMTVU() ? !mtvu.fakePackets : (!hasDataRemaining() && (state == GIF_PATH_IDLE || state == GIF_PATH_WAIT)); }
 
@@ -332,9 +395,24 @@ struct Gif_Path
 			GUNIT_LOG("CopyGSPacketData: Realigning packet!");
 			RealignPacket();
 		}
+		// A stale retirement cursor only underestimates available space. Refresh
+		// when the producer could catch the reader after wrapping.
+		const s32 offset = static_cast<s32>(curOffset - gsPack.size);
+		const u32 pending = mtvu.submitted - mtvu.observed + gsPack.readAmount;
+		if (offset < 0 || pending > static_cast<u32>(offset))
+		{
+			WaitForPacketSpace(size);
+		}
+		pxAssertMsg(curSize + size <= buffSize, "Gif Path Buffer Overflow!");
+		memcpy(&buffer[curSize], pMem, size);
+		curSize += size;
+	}
+
+	void WaitForPacketSpace(u32 size)
+	{
+		const s32 offset = static_cast<s32>(curOffset - gsPack.size);
 		for (;;)
 		{
-			const s32 offset = static_cast<s32>(curOffset - gsPack.size);
 			const s32 readPos = offset - getReadAmount();
 			if (readPos >= 0)
 			{
@@ -346,9 +424,215 @@ struct Gif_Path
 			}
 			mtgsReadWait(); // Let MTGS run to free up buffer space
 		}
-		pxAssertMsg(curSize + size <= buffSize, "Gif Path Buffer Overflow!");
-		memcpy(&buffer[curSize], pMem, size);
-		curSize += size;
+	}
+
+	template <bool mtvu_path>
+	PCSX2_RELEASE_INLINE bool ProcessPackedRegister(u8* data)
+	{
+		const u8 reg = data[8] & 0x7fu;
+		if constexpr (mtvu_path)
+		{
+			if (reg >= GIF_A_D_REG_SIGNAL && reg <= GIF_A_D_REG_LABEL)
+			{
+				Gif_HandlerAD_MTVU(data, reg);
+			}
+			return false;
+		}
+		else
+		{
+			// HWREG and reserved slots between the transfer and signal
+			// banks have no EE side effects. The GS still gets every word.
+			const bool transfer = reg >= GIF_A_D_REG_BITBLTBUF && reg <= GIF_A_D_REG_TRXDIR;
+			const bool event = reg >= GIF_A_D_REG_SIGNAL && reg <= GIF_A_D_REG_LABEL;
+			return (transfer || event) && !isMTVU() && Gif_HandlerAD(data, reg);
+		}
+	}
+
+	void AdvanceStalledRegister(u32 first, u32 slot)
+	{
+		incTag(curOffset, (slot + 1u) * 16u, gsPack.size);
+		gifTag.nRegIdx = first + slot;
+		gifTag.packedStep();
+	}
+
+	template <bool mtvu_path, bool partial = false>
+	PCSX2_RELEASE_INLINE bool ProcessPackedRow(u32 ad_mask, u32 first, u32 width)
+	{
+		for (u32 bits = ad_mask >> first; bits; bits &= bits - 1u)
+		{
+			const u32 slot = static_cast<u32>(std::countr_zero(bits));
+			if (ProcessPackedRegister<mtvu_path>(&buffer[curOffset + slot * 16u]))
+			{
+				AdvanceStalledRegister(first, slot);
+				return true;
+			}
+		}
+		incTag(curOffset, (width - first) * 16u, gsPack.size);
+		if constexpr (!partial)
+		{
+			--gifTag.nLoop;
+			if (first)
+			{
+				gifTag.nRegIdx = 0;
+			}
+		}
+		else
+		{
+			gifTag.nRegIdx = width;
+		}
+		return false;
+	}
+
+	// The remaining words end before the next row boundary. Only visit
+	// A+D slots present in this transfer, leaving nLoop unchanged.
+	template <bool mtvu_path>
+	PCSX2_RELEASE_INLINE bool ProcessPackedTail(u32 ad_mask)
+	{
+		const u32 count = (curSize - curOffset) / 16u;
+		if (!count || !gifTag.nLoop)
+		{
+			return false;
+		}
+		const u32 end = gifTag.nRegIdx + count;
+		pxAssert(end < gifTag.nRegs);
+		return ProcessPackedRow<mtvu_path, true>(ad_mask & ((1u << end) - 1u), gifTag.nRegIdx, end);
+	}
+
+	template <bool mtvu_path>
+	PCSX2_RELEASE_INLINE bool ProcessCompleteRows(u32 ad_mask)
+	{
+		// Commit complete rows together. A stalled SIGNAL consumes its own
+		// register, leaving the rest of that row for the next transfer.
+		const u32 stride = gifTag.nRegs * 16u;
+		u32 cursor = curOffset;
+		u32 remaining = gifTag.nLoop;
+		const auto commit = [this, &cursor, &remaining]() {
+			incTag(curOffset, cursor - curOffset, gsPack.size);
+			gifTag.nLoop = remaining;
+		};
+		if (remaining > 1 && std::has_single_bit(ad_mask))
+		{
+			const u32 slot = static_cast<u32>(std::countr_zero(ad_mask));
+			while (remaining && curSize - cursor >= stride)
+			{
+				if (ProcessPackedRegister<mtvu_path>(&buffer[cursor + slot * 16u]))
+				{
+					commit();
+					AdvanceStalledRegister(0, slot);
+					return true;
+				}
+				cursor += stride;
+				--remaining;
+			}
+		}
+		else
+		{
+			while (remaining && curSize - cursor >= stride)
+			{
+				for (u32 bits = ad_mask; bits; bits &= bits - 1u)
+				{
+					const u32 slot = static_cast<u32>(std::countr_zero(bits));
+					if (ProcessPackedRegister<mtvu_path>(&buffer[cursor + slot * 16u]))
+					{
+						commit();
+						AdvanceStalledRegister(0, slot);
+						return true;
+					}
+				}
+				cursor += stride;
+				--remaining;
+			}
+		}
+		commit();
+		return ProcessPackedTail<mtvu_path>(ad_mask);
+	}
+
+	// Each word in a one-register A+D tag carries its own destination.
+	// An OR below the first handled bank proves all four are drawing-only.
+	// Otherwise visit them in order so a second SIGNAL can stop mid-group.
+	template <bool mtvu_path>
+	PCSX2_RELEASE_INLINE bool ProcessADList(u32 count)
+	{
+		constexpr u32 first = mtvu_path ? static_cast<u32>(GIF_A_D_REG_SIGNAL) : static_cast<u32>(GIF_A_D_REG_BITBLTBUF);
+		u8* const data = &buffer[curOffset];
+		u32 i = 0;
+		while (count - i >= 4)
+		{
+			const u8* const regs = data + i * 16u + 8u;
+			const u32 banks = (regs[0] | regs[16] | regs[32] | regs[48]) & 0x70u;
+			if (banks >= first)
+			{
+				break;
+			}
+			i += 4;
+		}
+		for (; i < count; ++i)
+		{
+			if (ProcessPackedRegister<mtvu_path>(data + i * 16u))
+			{
+				incTag(curOffset, (i + 1u) * 16u, gsPack.size);
+				gifTag.nLoop -= i + 1u;
+				return true;
+			}
+		}
+		incTag(curOffset, count * 16u, gsPack.size);
+		gifTag.nLoop -= count;
+		return false;
+	}
+
+	// Finish a split row before scanning complete rows.
+	template <bool mtvu_path>
+	PCSX2_RELEASE_INLINE bool ProcessPackedRows(u32 ad_mask)
+	{
+		const u32 width = gifTag.nRegs;
+		if (curOffset >= curSize)
+		{
+			return false;
+		}
+		if (gifTag.nRegIdx >= width)
+		{
+			return false;
+		}
+		if (width - 1u >= 16u)
+		{
+			return false;
+		}
+
+		const u32 available = (curSize - curOffset) / 16u;
+		if (width == 1)
+		{
+			return ProcessADList<mtvu_path>(std::min(gifTag.nLoop, available));
+		}
+
+		// Find A+D slots once per register list, without expanding save states.
+		if (!ad_mask)
+		{
+#ifdef ARCH_X86
+			const __m128i regs = _mm_loadu_si128(reinterpret_cast<const __m128i*>(gifTag.regs));
+			ad_mask = static_cast<u32>(_mm_movemask_epi8(_mm_cmpeq_epi8(regs, _mm_set1_epi8(GIF_REG_A_D)))) &
+			          ((1u << width) - 1u);
+#else
+			for (u32 i = 0; i < width; ++i)
+			{
+				if (gifTag.regs[i] == GIF_REG_A_D)
+				{
+					ad_mask |= 1u << i;
+				}
+			}
+#endif
+		}
+		if (gifTag.nRegIdx && gifTag.nLoop)
+		{
+			if (available < width - gifTag.nRegIdx)
+			{
+				return ProcessPackedTail<mtvu_path>(ad_mask);
+			}
+			if (ProcessPackedRow<mtvu_path>(ad_mask, gifTag.nRegIdx, width))
+			{
+				return true;
+			}
+		}
+		return ProcessCompleteRows<mtvu_path>(ad_mask);
 	}
 
 	// If completed a GS packet (with EOP) then set done to true
@@ -364,6 +648,7 @@ struct Gif_Path
 		pxAssert(!isMTVU());
 		for (;;)
 		{
+			u32 ad_mask = 0;
 			if (!gifTag.isValid)
 			{ // Need new Gif Tag
 				// We don't have enough data for a Gif Tag
@@ -380,7 +665,7 @@ struct Gif_Path
 					RealignPacket();
 				}
 
-				gifTag.setTag(&buffer[curOffset], 1);
+				ad_mask = gifTag.setTag(&buffer[curOffset], true);
 
 				state = (GIF_PATH_STATE)(gifTag.tag.FLG + 1);
 				GUNIT_WARN("PATH %d New tag State %d FLG %d EOP %d NLOOP %d", gifRegs.stat.APATH, gifRegs.stat.APATH, state, gifTag.tag.FLG, gifTag.tag.EOP, gifTag.tag.NLOOP);
@@ -398,7 +683,7 @@ struct Gif_Path
 
 			if (gifTag.hasAD)
 			{ // Only can be true if GIF_FLG_PACKED
-				bool dblSIGNAL = false;
+				bool dblSIGNAL = ProcessPackedRows<false>(ad_mask);
 				while (gifTag.nLoop && !dblSIGNAL)
 				{
 					if (curOffset + 16 > curSize)
@@ -408,10 +693,7 @@ struct Gif_Path
 					}
 					if (gifTag.curReg() == GIF_REG_A_D)
 					{
-						if (!isMTVU())
-						{
-							dblSIGNAL = Gif_HandlerAD(&buffer[curOffset]);
-						}
+						dblSIGNAL = ProcessPackedRegister<false>(&buffer[curOffset]);
 					}
 					incTag(curOffset, 16, gsPack.size); // 1 QWC
 					gifTag.packedStep();
@@ -465,20 +747,24 @@ struct Gif_Path
 	}
 
 	// MTVU: Gets called on VU XGkicks on MTVU thread
-	void ExecuteGSPacketMTVU()
+	void ExecuteGSPacketMTVU(u32 drawing_bytes = 0)
 	{
 		// Move packet to start of buffer
 		if (curOffset > buffLimit)
 		{
 			RealignPacket();
 		}
-		for (;;)
-		{ // needed to be processed by pcsx2...
+		// A complete XGKICK may already have scanned a prefix of tags
+		// without any A+D handlers. Account for those bytes only once.
+		pxAssert(drawing_bytes <= curSize - curOffset);
+		incTag(curOffset, drawing_bytes, gsPack.size);
+		while (curOffset < curSize)
+		{
 			if (curOffset + 16 > curSize)
 			{
 				break;
 			}
-			gifTag.setTag(&buffer[curOffset], 1);
+			const u32 ad_mask = gifTag.setTag(&buffer[curOffset], true);
 
 			if (!gifTag.hasAD && curOffset + 16 + gifTag.len > curSize)
 			{
@@ -488,6 +774,7 @@ struct Gif_Path
 
 			if (gifTag.hasAD)
 			{ // Only can be true if GIF_FLG_PACKED
+				ProcessPackedRows<true>(ad_mask);
 				while (gifTag.nLoop)
 				{
 					if (curOffset + 16 > curSize)
@@ -496,8 +783,7 @@ struct Gif_Path
 					}
 					if (gifTag.curReg() == GIF_REG_A_D)
 					{
-						// pxAssertMsg(Gif_HandlerAD_Debug(&buffer[curOffset]), "Unhandled GIF packet");
-						Gif_HandlerAD_MTVU(&buffer[curOffset]);
+						ProcessPackedRegister<true>(&buffer[curOffset]);
 					}
 					incTag(curOffset, 16, gsPack.size); // 1 QWC
 					gifTag.packedStep();
@@ -523,9 +809,7 @@ struct Gif_Path
 	// MTVU: Gets called after VU1 execution on MTVU thread
 	void FinishGSPacketMTVU()
 	{
-		// Performance note: fetch_add atomic operation might create some stall for atomic
-		// operation in gsPack.push
-		readAmount.fetch_add(static_cast<int>(gsPack.size + gsPack.readAmount), std::memory_order_acq_rel);
+		SubmitBytes(gsPack.size + gsPack.readAmount);
 		while (!mtvu.gsPackQueue.push(gsPack))
 		{
 			;
@@ -633,38 +917,75 @@ struct Gif_Unit
 		}
 	}
 
-	struct PacketScanRange
+	struct XgkickPacket
 	{
-		u32 offset;
-		u32 limit = ~0u;
+		u32 bytes;
+		u16 drawing_bytes;
+		bool end;
 	};
 
-	// Returns GS Packet Size in bytes
-	u32 GetGSPacketSize(GIF_PATH pathIdx, u8* pMem, PacketScanRange range, bool flush = false)
+	// A single-register A+D list often sets texture and drawing state.
+	// MTVU only handles SIGNAL, FINISH and LABEL. The GS still receives
+	// all of the payload, including every transfer and drawing register.
+	static bool NeedsMTVUHandler(const Gif_Tag::HW_Gif_Tag& tag, u32 width, const u8* memory, u32 start)
 	{
-		const u32 memMask = pathIdx ? ~0u : 0x3fffu;
-		u32 curSize = 0;
+		if (!tag.ContainsAD(width))
+		{
+			return false;
+		}
+		if (width != 1)
+		{
+			return true;
+		}
+
+		for (u32 row = 0; row < tag.NLOOP; ++row)
+		{
+			const u8 reg = memory[(start + 24u + row * 16u) & 0x3fffu] & 0x7fu;
+			if (reg >= GIF_A_D_REG_SIGNAL && reg <= GIF_A_D_REG_LABEL)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Timed kicks advance one tag at a time. A flush scans through EOP.
+	static XgkickPacket ScanXgkick(u8* memory, u32 offset, bool flush, bool analyze = false)
+	{
+		u32 bytes = 0;
+		u32 drawing_bytes = 0;
 		for (;;)
 		{
-			const Gif_Tag gifTag(&pMem[range.offset & memMask]);
-			incTag(range.offset, 16 + gifTag.len, curSize); // Tag + Data length
-			if (pathIdx == GIF_PATH_1 && curSize >= 0x4000)
+			Gif_Tag::HW_Gif_Tag tag;
+			const u32 start = (offset + bytes) & 0x3fffu;
+			if (start > 0x3ff0u) [[unlikely]]
+			{
+				// A restored unaligned kick can straddle the VU memory boundary.
+				const u32 first = 0x4000u - start;
+				std::memcpy(&tag, memory + start, first);
+				std::memcpy(reinterpret_cast<u8*>(&tag) + first, memory, sizeof(tag) - first);
+			}
+			else
+			{
+				std::memcpy(&tag, memory + start, sizeof(tag));
+			}
+			const u32 width = tag.RegisterCount();
+			const u32 length = 16u + tag.PayloadBytes(width);
+			if (bytes + length >= 0x4000)
 			{
 				DevCon.Warning("Gif Unit - GS packet size exceeded VU memory size!");
-				return 0; // Bios does this... (Fixed if you delay vu1's xgkick by 103 vu cycles)
+				return {};
 			}
-			if (curSize >= range.limit)
+			if (analyze && drawing_bytes == bytes && !NeedsMTVUHandler(tag, width, memory, start))
 			{
-				return range.limit;
+				drawing_bytes += length;
 			}
-			if (((flush && gifTag.tag.EOP) || !flush) && (CHECK_XGKICKHACK || !REC_VU1))
+			bytes += length;
+			if (flush && !tag.EOP)
 			{
-				return curSize | (static_cast<u32>(gifTag.tag.EOP) << 31u);
+				continue;
 			}
-			if (gifTag.tag.EOP)
-			{
-				return curSize;
-			}
+			return {bytes, static_cast<u16>(drawing_bytes), tag.EOP != 0};
 		}
 	}
 
@@ -847,7 +1168,7 @@ struct Gif_Unit
 					break; // Not finished with GS packet
 				}
 				//DevCon.WriteLn("Adding GS Packet for path %d", stat.APATH);
-				if (gifPath[curPath].state == GIF_PATH_WAIT || gifPath[curPath].state == GIF_PATH_IDLE)
+				if (path.state == GIF_PATH_WAIT || path.state == GIF_PATH_IDLE)
 				{
 					AddCompletedGSPacket(gsPack, (GIF_PATH)(stat.APATH - 1));
 				}
@@ -910,7 +1231,10 @@ struct Gif_Unit
 			FlushToMTGS();
 		}
 
-		if (!checkPaths(stat.APATH != 1, stat.APATH != 2, stat.APATH != 3, true))
+		// A pending FINISH must latch even while masked. A previously latched
+		// event can also become deliverable when the guest unmasks it.
+		if ((gsFINISH.gsFINISHPending || (!gsFINISH.gsFINISHFired && CSRreg.FINISH && !GSIMR.FINISHMSK)) &&
+			!checkPaths(stat.APATH != 1, stat.APATH != 2, stat.APATH != 3, true))
 		{
 			Gif_FinishIRQ();
 		}

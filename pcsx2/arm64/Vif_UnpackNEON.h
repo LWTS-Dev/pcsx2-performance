@@ -78,18 +78,16 @@ class VifUnpackNEON_Simple : public VifUnpackNEON_Base
 	typedef VifUnpackNEON_Base _parent;
 
 public:
-	int curCycle;
-
-public:
-	VifUnpackNEON_Simple(bool usn_, bool domask_, int curCycle_);
+	VifUnpackNEON_Simple(bool usn_, bool domask_);
 	virtual ~VifUnpackNEON_Simple() = default;
+	void xUnpack(int upknum) const override;
 
-	virtual bool IsWriteProtectedOp() const { return false; }
-	virtual bool IsInputMasked() const { return false; }
-	virtual bool IsUnmaskedOp() const { return !doMask; }
+	bool IsWriteProtectedOp() const override { return false; }
+	bool IsInputMasked() const override { return false; }
+	bool IsUnmaskedOp() const override { return !doMask; }
 
 protected:
-	virtual void doMaskWrite(const vixl::aarch64::VRegister& regX) const;
+	void doMaskWrite(const vixl::aarch64::VRegister& regX) const override;
 };
 
 // --------------------------------------------------------------------------------------

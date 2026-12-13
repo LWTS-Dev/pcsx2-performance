@@ -51,25 +51,21 @@ void setupMacroOp(int mode, const char* opName)
 		microVU0.prog.IRinfo.info[0].sFlag.write       = 0;
 		microVU0.prog.IRinfo.info[0].sFlag.lastWrite   = 0;
 	}
-	if (mode & 0x10 && (!CHECK_VU_FLAGHACK || g_pCurInstInfo->info & EEINST_COP2_MAC_FLAG)) // Update Mac Flags
+	// The non-hack path still computes every sticky and current status bit.
+	const u16 info = g_pCurInstInfo->info;
+	const bool write_mac = CHECK_VU_FLAGHACK ? (info & EEINST_COP2_MAC_FLAG) != 0 : (info & EEINST_COP2_FMAC_CONTINUES) == 0;
+	if ((mode & 0x10) && write_mac)
 	{
 		microVU0.prog.IRinfo.info[0].mFlag.doFlag      = true;
 		microVU0.prog.IRinfo.info[0].mFlag.write       = 0xff;
 	}
-	if (mode & 0x10 && (!CHECK_VU_FLAGHACK || g_pCurInstInfo->info & (EEINST_COP2_STATUS_FLAG | EEINST_COP2_DENORMALIZE_STATUS_FLAG)))
+	if ((mode & 0x10) && (!CHECK_VU_FLAGHACK || (info & EEINST_COP2_STATUS_FLAG)))
 	{
 		_freeX86reg(gprF0);
-
-		if (!CHECK_VU_FLAGHACK || (g_pCurInstInfo->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG))
+		// Only adjacent FMACs can keep the packed flags in gprF0.
+		if ((mode & 0x02) || !(info & EEINST_COP2_FMAC_RESUME))
 		{
-			// flags are normalized, so denormalize before running the first instruction
-			mVUallocSFLAGd(&vu0Regs.VI[REG_STATUS_FLAG].UL, gprF0, eax, ecx);
-		}
-		else
-		{
-			// load denormalized status flag
-			// ideally we'd keep this in a register, but 32-bit...
-			xMOV(gprF0, ptr32[&vuRegs->VI[REG_STATUS_FLAG].UL]);
+			xMOV(gprF0, ptr32[&vu0Regs.VI[REG_STATUS_FLAG].UL]);
 		}
 	}
 }
@@ -81,26 +77,16 @@ void endMacroOp(int mode)
 		xMOVSS(ptr32[&vu0Regs.VI[REG_Q].UL], xmmPQ);
 	}
 
-	microVU0.regAlloc->flushPartialForCOP2();
+	microVU0.regAlloc->finishCOP2();
 
-	if (mode & 0x10)
+	const u16 info = g_pCurInstInfo->info;
+	if ((mode & 0x10) && (!CHECK_VU_FLAGHACK || (info & EEINST_COP2_STATUS_FLAG)) &&
+		((mode & 0x02) || !(info & EEINST_COP2_FMAC_CONTINUES)))
 	{
-		if (!CHECK_VU_FLAGHACK || g_pCurInstInfo->info & EEINST_COP2_NORMALIZE_STATUS_FLAG)
-		{
-			// Normalize
-			mVUallocSFLAGc(eax, gprF0, 0);
-			xMOV(ptr32[&vu0Regs.VI[REG_STATUS_FLAG].UL], eax);
-		}
-		else if (g_pCurInstInfo->info & (EEINST_COP2_STATUS_FLAG | EEINST_COP2_DENORMALIZE_STATUS_FLAG))
-		{
-			// backup denormalized flags for the next instruction
-			// this is fine, because we'll normalize them again before this reg is accessed
-			xMOV(ptr32[&vuRegs->VI[REG_STATUS_FLAG].UL], gprF0);
-		}
+		xMOV(ptr32[&vu0Regs.VI[REG_STATUS_FLAG].UL], gprF0);
 	}
 
 	microVU0.cop2 = 0;
-	microVU0.regAlloc->reset(false);
 }
 
 void mVUFreeCOP2XMMreg(int hostreg)
@@ -113,10 +99,10 @@ void mVUFreeCOP2GPR(int hostreg)
 	microVU0.regAlloc->clearGPRCOP2(hostreg);
 }
 
-bool mVUIsReservedCOP2(int hostreg)
+u32 mVUReservedCOP2Mask()
 {
 	// gprF1 through 3 is not correctly used in COP2 mode.
-	return (hostreg == gprT1.GetId() || hostreg == gprT2.GetId() || hostreg == gprF0.GetId());
+	return (1u << gprT1.GetId()) | (1u << gprT2.GetId()) | (1u << gprF0.GetId());
 }
 
 #define REC_COP2_mVU0(f, opName, mode) \
@@ -401,21 +387,32 @@ static void TEST_FBRST_RESET(int flagreg, void(*resetFunct)(), int vuIndex)
 	skip.SetTarget();
 }
 
+// The analysis pass can move a later finish to the first transfer.
+// Even a discarded result must perform that synchronization.
+static void SyncCOP2Transfer(bool wait_for_m)
+{
+	if (cpuRegs.code & 1u)
+	{
+		COP2_Interlock(wait_for_m);
+	}
+	else if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
+	{
+		mVUSyncVU0();
+	}
+	else if (g_pCurInstInfo->info & EEINST_COP2_FINISH_VU0)
+	{
+		mVUFinishVU0();
+	}
+}
+
 static void recCFC2()
 {
 	printCOP2("CFC2");
 
-	COP2_Interlock(false);
-
+	SyncCOP2Transfer(false);
 	if (!MIPS_Rt)
-		return;
-
-	if (!(cpuRegs.code & 1))
 	{
-		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
-			mVUSyncVU0();
-		else if (g_pCurInstInfo->info & EEINST_COP2_FINISH_VU0)
-			mVUFinishVU0();
+		return;
 	}
 
 	const int regt = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_WRITE);
@@ -461,17 +458,10 @@ static void recCTC2()
 {
 	printCOP2("CTC2");
 
-	COP2_Interlock(1);
-
+	SyncCOP2Transfer(true);
 	if (!MIPS_Rd)
-		return;
-
-	if (!(cpuRegs.code & 1))
 	{
-		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
-			mVUSyncVU0();
-		else if (g_pCurInstInfo->info & EEINST_COP2_FINISH_VU0)
-			mVUFinishVU0();
+		return;
 	}
 
 	switch (MIPS_Rd)
@@ -644,17 +634,10 @@ static void recQMFC2()
 
 	printCOP2("QMFC2");
 
-	COP2_Interlock(false);
-
+	SyncCOP2Transfer(false);
 	if (!MIPS_Rt)
-		return;
-	
-	if (!(cpuRegs.code & 1))
 	{
-		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
-			mVUSyncVU0();
-		else if (g_pCurInstInfo->info & EEINST_COP2_FINISH_VU0)
-			mVUFinishVU0();
+		return;
 	}
 
 	const bool vf_used = EEINST_VFUSEDTEST(MIPS_Rd);
@@ -686,17 +669,10 @@ static void recQMFC2()
 static void recQMTC2()
 {
 	printCOP2("QMTC2");
-	COP2_Interlock(true);
-
+	SyncCOP2Transfer(true);
 	if (!MIPS_Rd)
-		return;
-	
-	if (!(cpuRegs.code & 1))
 	{
-		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
-			mVUSyncVU0();
-		else if (g_pCurInstInfo->info & EEINST_COP2_FINISH_VU0)
-			mVUFinishVU0();
+		return;
 	}
 
 	if (MIPS_Rt)
@@ -827,9 +803,7 @@ void recLQC2()
 	}
 	else
 	{
-		_eeMoveGPRtoR(arg1regd, MIPS_Rs);
-		if (MIPS_Imm != 0)
-			xADD(arg1regd, MIPS_Imm);
+		_eeMoveGPRtoR(arg1regd, MIPS_Rs, true, MIPS_Imm);
 		xAND(arg1regd, ~0xF);
 
 		xmmreg = vtlb_DynGenReadQuad(128, arg1regd.GetId(), alloc_cb);
@@ -863,9 +837,7 @@ void recSQC2()
 	}
 	else
 	{
-		_eeMoveGPRtoR(arg1regd, MIPS_Rs);
-		if (MIPS_Imm != 0)
-			xADD(arg1regd, MIPS_Imm);
+		_eeMoveGPRtoR(arg1regd, MIPS_Rs, true, MIPS_Imm);
 		xAND(arg1regd, ~0xF);
 
 		vtlb_DynGenWrite(128, true, arg1regd.GetId(), ftreg);

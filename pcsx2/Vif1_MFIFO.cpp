@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Vif.h"
 #include "Gif_Unit.h"
+#include "MFifoMemory.h"
 #include "Vif_Dma.h"
 
 static u32 qwctag(u32 mask)
@@ -33,68 +34,40 @@ static u32 QWCinVIFMFIFO(u32 DrainADDR, u32 qwc)
 
 	return ret;
 }
-static PCSX2_FORCE_INLINE bool mfifoVIF1rbTransfer()
+static bool TransferVifRingSpan(u32 qwc)
 {
-	const u32 msize = dmacRegs.rbor.ADDR + dmacRegs.rbsr.RMSK + 16;
-	const u32 mfifoqwc = std::min(QWCinVIFMFIFO(vif1ch.madr, vif1ch.qwc), vif1ch.qwc);
-	u32* src;
-	bool ret;
-
-	if (mfifoqwc == 0)
+	u32* const src = static_cast<u32*>(MapMFifoMemory(vif1ch.madr, qwc));
+	if (!src)
 	{
-		DevCon.Warning("VIF MFIFO no QWC before transfer (in transfer function, bit late really)");
-		return true; //Cant do anything, lets forget it
+		throwBusError("VIF1 MFIFO read");
+		vif1ch.qwc = 0;
+		vif1.inprogress &= ~1;
+		vif1.done = true;
+		return false;
 	}
 
-	/* Check if the transfer should wrap around the ring buffer */
-	if ((vif1ch.madr + (mfifoqwc << 4)) > (msize))
+	const u32 offset = vif1.irqoffset.enabled ? vif1.irqoffset.value : 0;
+	return VIF1transfer(src + offset, static_cast<int>(qwc * 4u - offset));
+}
+
+static void mfifoVIF1rbTransfer(u32 available)
+{
+	const u32 qwc = std::min(available, vif1ch.qwc);
+	const u32 until_end = (dmacRegs.rbor.ADDR + dmacRegs.rbsr.RMSK + 16u - vif1ch.madr) >> 4;
+	if (qwc <= until_end)
 	{
-		const int s1 = ((msize)-vif1ch.madr) >> 2;
-
-		VIF_LOG("Split MFIFO");
-
-		/* it does, so first copy 's1' bytes from 'addr' to 'data' */
-		vif1ch.madr = qwctag(vif1ch.madr);
-
-		src = (u32*)PSM(vif1ch.madr);
-		if (src == nullptr)
-			return false;
-
-		if (vif1.irqoffset.enabled)
-			ret = VIF1transfer(src + vif1.irqoffset.value, s1 - vif1.irqoffset.value);
-		else
-			ret = VIF1transfer(src, s1);
-
-		if (ret)
-		{
-			if (vif1.irqoffset.value != 0)
-				DevCon.Warning("VIF1 MFIFO Offest != 0! vifoffset=%x", vif1.irqoffset.value);
-			/* and second copy 's2' bytes from 'maddr' to '&data[s1]' */
-			//DevCon.Warning("Loopyloop");
-			vif1ch.tadr = qwctag(vif1ch.tadr);
-			vif1ch.madr = qwctag(vif1ch.madr);
-
-			src = (u32*)PSM(vif1ch.madr);
-			if (src == nullptr)
-				return false;
-			VIF1transfer(src, ((mfifoqwc << 2) - s1));
-		}
+		TransferVifRingSpan(qwc);
+		return;
 	}
-	else
+
+	vif1ch.madr = qwctag(vif1ch.madr);
+	if (!TransferVifRingSpan(until_end))
 	{
-		VIF_LOG("Direct MFIFO");
-
-		/* it doesn't, so just transfer 'qwc*4' words */
-		src = (u32*)PSM(vif1ch.madr);
-		if (src == nullptr)
-			return false;
-
-		if (vif1.irqoffset.enabled)
-			ret = VIF1transfer(src + vif1.irqoffset.value, mfifoqwc * 4 - vif1.irqoffset.value);
-		else
-			ret = VIF1transfer(src, mfifoqwc << 2);
+		return;
 	}
-	return ret;
+	vif1ch.tadr = qwctag(vif1ch.tadr);
+	vif1ch.madr = qwctag(vif1ch.madr);
+	TransferVifRingSpan(qwc - until_end);
 }
 
 static PCSX2_FORCE_INLINE void mfifo_VIF1chain()
@@ -110,7 +83,8 @@ static PCSX2_FORCE_INLINE void mfifo_VIF1chain()
 		vif1ch.madr < (dmacRegs.rbor.ADDR + dmacRegs.rbsr.RMSK + 16u))
 	{
 		//if(vif1ch.madr == (dmacRegs.rbor.ADDR + dmacRegs.rbsr.RMSK + 16)) DevCon.Warning("Edge VIF1");
-		if (QWCinVIFMFIFO(vif1ch.madr, vif1ch.qwc) == 0)
+		const u32 available = QWCinVIFMFIFO(vif1ch.madr, vif1ch.qwc);
+		if (available == 0)
 		{
 			VIF_LOG("VIF MFIFO Empty before transfer");
 			vif1.inprogress |= 0x10;
@@ -118,7 +92,7 @@ static PCSX2_FORCE_INLINE void mfifo_VIF1chain()
 			return;
 		}
 
-		mfifoVIF1rbTransfer();
+		mfifoVIF1rbTransfer(available);
 		vif1ch.madr = qwctag(vif1ch.madr);
 		//When transferring direct from the MFIFO, the TADR needs to be after the data last read
 		//FF7 DoC Expects the transfer to end with an Empty interrupt, so the TADR has to match SPR0_MADR
@@ -128,18 +102,23 @@ static PCSX2_FORCE_INLINE void mfifo_VIF1chain()
 	}
 	else
 	{
-		tDMA_TAG* pMem = dmaGetAddr(vif1ch.madr, !vif1ch.chcr.DIR);
+		u32 count = vif1ch.qwc;
+		u32* const pMem = reinterpret_cast<u32*>(dmaGetSpan(vif1ch.madr, !vif1ch.chcr.DIR, count));
 		VIF_LOG("Non-MFIFO Location");
 
 		//No need to exit on non-mfifo as it is indirect anyway, so it can be transferring this while spr refills the mfifo
 
-		if (pMem == nullptr)
+		if (!pMem)
+		{
+			throwBusError("VIF1 MFIFO indirect read");
+			vif1ch.qwc = 0;
+			vif1.inprogress &= ~1;
+			vif1.done = true;
 			return;
+		}
 
-		if (vif1.irqoffset.enabled)
-			VIF1transfer((u32*)pMem + vif1.irqoffset.value, vif1ch.qwc * 4 - vif1.irqoffset.value);
-		else
-			VIF1transfer((u32*)pMem, vif1ch.qwc << 2);
+		const u32 offset = vif1.irqoffset.enabled ? vif1.irqoffset.value : 0;
+		VIF1transfer(pMem + offset, static_cast<int>(count * 4 - offset));
 	}
 }
 

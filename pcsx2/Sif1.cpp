@@ -129,18 +129,15 @@ static PCSX2_FORCE_INLINE bool WriteEEtoFifo()
 	// There's some data ready to transfer into the fifo..
 
 	SIF_LOG("Sif 1: Write EE to Fifo");
-	const int writeSize = std::min((s32)sif1ch.qwc, sif1.fifo.sif_free() >> 2);
+	u32 writeSize = std::min(sif1ch.qwc, static_cast<u32>(sif1.fifo.sif_free() >> 2));
 
-	tDMA_TAG* ptag;
-
-	ptag = sif1ch.getAddr(sif1ch.madr, DMAC_SIF1, false);
-	if (ptag == NULL)
+	u8* const memory = sif1ch.getSpan(sif1ch.madr, DMAC_SIF1, false, writeSize);
+	if (!memory)
 	{
-		DevCon.Warning("Write EE to Fifo: ptag == NULL");
 		return false;
 	}
 
-	sif1.fifo.write((u32*)ptag, writeSize << 2);
+	sif1.fifo.write(reinterpret_cast<u32*>(memory), static_cast<int>(writeSize << 2));
 	if (DmaProfile::enabled)
 	{
 		DmaProfile::Payload(DMAC_SIF1, writeSize * 16);
