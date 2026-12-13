@@ -29,7 +29,7 @@ _vifT extern void dVifUnpack(const u8* data, bool isFill);
 
 // Each mask byte controls one output cycle. The fourth repeats until
 // WL resets the cycle, and a short UNPACK can finish before that.
-PCSX2_FORCE_INLINE u32 VifMaskCoverage(const VIFregisters& regs)
+PCSX2_FORCE_INLINE_ODR u32 VifMaskCoverage(const VIFregisters& regs)
 {
 	const u32 width = regs.cycle.wl ? regs.cycle.wl : 256u;
 	const u32 count = regs.num ? regs.num : 256u;
@@ -37,7 +37,7 @@ PCSX2_FORCE_INLINE u32 VifMaskCoverage(const VIFregisters& regs)
 	return rows >= 4 ? 0xffffffffu : (1u << (rows * 8u)) - 1u;
 }
 
-PCSX2_FORCE_INLINE u32 ActiveUnpackMask(u32 command, const VIFregisters& regs)
+PCSX2_FORCE_INLINE_ODR u32 ActiveUnpackMask(u32 command, const VIFregisters& regs)
 {
 	if (!(command & 0x10u))
 	{
@@ -53,7 +53,7 @@ PCSX2_FORCE_INLINE u32 ActiveUnpackMask(u32 command, const VIFregisters& regs)
 
 // Share generated code when only fields ignored by the unpack format differ.
 // Keep packed word stores here to avoid partial-store stalls on the lookup.
-PCSX2_FORCE_INLINE void SetVifUnpackKey(nVifBlock& block, const vifStruct& vif, const VIFregisters& regs)
+PCSX2_FORCE_INLINE_ODR void SetVifUnpackKey(nVifBlock& block, const vifStruct& vif, const VIFregisters& regs)
 {
 	const u32 command = static_cast<u32>(vif.cmd);
 	const u32 format = command & 15u;
@@ -121,7 +121,7 @@ inline u16 VifUnpackWriteSpan(const nVifBlock& block)
 }
 
 // Unmasked V4-32 in normal mode already has the VU memory layout.
-PCSX2_FORCE_INLINE bool IsContiguousVifCopy(const vifStruct& vif, const VIFregisters& regs)
+PCSX2_FORCE_INLINE_ODR bool IsContiguousVifCopy(const vifStruct& vif, const VIFregisters& regs)
 {
 	const u32 command = static_cast<u32>(vif.cmd);
 	if ((command & 0x6fu) != 0x6cu)
