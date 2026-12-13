@@ -556,24 +556,30 @@ struct Gif_Path
 		constexpr u32 first = mtvu_path ? static_cast<u32>(GIF_A_D_REG_SIGNAL) : static_cast<u32>(GIF_A_D_REG_BITBLTBUF);
 		u8* const data = &buffer[curOffset];
 		u32 i = 0;
-		while (count - i >= 4)
+		while (i < count)
 		{
-			const u8* const regs = data + i * 16u + 8u;
-			const u32 banks = (regs[0] | regs[16] | regs[32] | regs[48]) & 0x70u;
-			if (banks >= first)
+			if (count - i >= 4)
 			{
-				break;
+				const u8* const regs = data + i * 16u + 8u;
+				const u32 banks = (regs[0] | regs[16] | regs[32] | regs[48]) & 0x70u;
+				if (banks < first)
+				{
+					i += 4;
+					continue;
+				}
 			}
-			i += 4;
-		}
-		for (; i < count; ++i)
-		{
-			if (ProcessPackedRegister<mtvu_path>(data + i * 16u))
+			const u32 end = i + std::min(count - i, 4u);
+			do
 			{
-				incTag(curOffset, (i + 1u) * 16u, gsPack.size);
-				gifTag.nLoop -= i + 1u;
-				return true;
-			}
+				const bool stalled = ProcessPackedRegister<mtvu_path>(data + i * 16u);
+				++i;
+				if (stalled)
+				{
+					incTag(curOffset, i * 16u, gsPack.size);
+					gifTag.nLoop -= i;
+					return true;
+				}
+			} while (i < end);
 		}
 		incTag(curOffset, count * 16u, gsPack.size);
 		gifTag.nLoop -= count;
@@ -621,17 +627,14 @@ struct Gif_Path
 			}
 #endif
 		}
-		if (gifTag.nRegIdx && gifTag.nLoop)
-		{
-			if (available < width - gifTag.nRegIdx)
-			{
-				return ProcessPackedTail<mtvu_path>(ad_mask);
-			}
-			if (ProcessPackedRow<mtvu_path>(ad_mask, gifTag.nRegIdx, width))
-			{
-				return true;
-			}
-		}
+		// A single packed row needs no stride loop or subsequent tail scan.
+		// Limit the slot mask before reading any word in a split transfer.
+		if (available < width - gifTag.nRegIdx)
+			return ProcessPackedTail<mtvu_path>(ad_mask);
+		if (gifTag.nLoop == 1)
+			return ProcessPackedRow<mtvu_path>(ad_mask, gifTag.nRegIdx, width);
+		if (gifTag.nRegIdx && gifTag.nLoop && ProcessPackedRow<mtvu_path>(ad_mask, gifTag.nRegIdx, width))
+			return true;
 		return ProcessCompleteRows<mtvu_path>(ad_mask);
 	}
 
