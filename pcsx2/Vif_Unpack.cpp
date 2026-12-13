@@ -220,7 +220,9 @@ static PCSX2_FORCE_INLINE u32 vifUnpackWords(const vifStruct& vif, const VIFregi
 	const u32 read = regs.cycle.cl;
 	if (read < width && count > read)
 	{
-		count = count / width * read + std::min(count % width, read);
+		// A single fill cycle needs exactly CL inputs. Avoid a variable
+		// divide for short packets, including WL=0 (256).
+		count = count <= width ? read : count / width * read + std::min(count % width, read);
 	}
 	return (count * bytes + 3u) >> 2;
 }
@@ -355,7 +357,7 @@ static PCSX2_FORCE_INLINE void vifAccountPartialUnpack(const vifStruct& vif, VIF
 	const u32 cl = regs.cycle.cl;
 	const u32 total = vifUnpackCount(regs);
 	u32 written = vectorBytes ? bufferedBytes / vectorBytes : 0;
-	if (cl && cl < wl)
+	if (cl && cl < wl && written >= cl)
 	{
 		written += (written / cl) * (wl - cl);
 	}

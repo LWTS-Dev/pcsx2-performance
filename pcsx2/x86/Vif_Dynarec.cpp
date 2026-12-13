@@ -517,7 +517,30 @@ __attribute__((target("avx2")))
 static PCSX2_NOINLINE void ExpandVifPairs(u8* dest, const u8* src, u32 count)
 {
 	constexpr u32 bytes = Components * (Halfword ? 2u : 1u);
-	while (count >= 2)
+	// Emit a full cache line per iteration. Each load stays inside the packet.
+	while (count >= 4)
+	{
+		const __m128i a = LoadVifGroup<Components, Halfword>(src, true);
+		const __m128i b = LoadVifGroup<Components, Halfword>(src + 2 * bytes, true);
+		__m256i lo;
+		__m256i hi;
+		if constexpr (Halfword)
+		{
+			lo = Unsigned ? _mm256_cvtepu16_epi32(a) : _mm256_cvtepi16_epi32(a);
+			hi = Unsigned ? _mm256_cvtepu16_epi32(b) : _mm256_cvtepi16_epi32(b);
+		}
+		else
+		{
+			lo = Unsigned ? _mm256_cvtepu8_epi32(a) : _mm256_cvtepi8_epi32(a);
+			hi = Unsigned ? _mm256_cvtepu8_epi32(b) : _mm256_cvtepi8_epi32(b);
+		}
+		_mm256_storeu_si256(reinterpret_cast<__m256i*>(dest), lo);
+		_mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + 32), hi);
+		src += bytes * 4;
+		dest += 64;
+		count -= 4;
+	}
+	if (count >= 2)
 	{
 		const __m128i v = LoadVifGroup<Components, Halfword>(src, true);
 		__m256i pair;

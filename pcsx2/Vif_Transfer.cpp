@@ -59,6 +59,21 @@ static PCSX2_FORCE_INLINE u32 ContinueVifSetup(vifStruct& vif, const u32* data, 
 			continue;
 		}
 
+		// A complete STROW or STCOL can follow STCYCL/STMASK in the same
+		// DMA span. Leave threaded mask notification and split transfers to
+		// the regular handler. A high IRQ bit never matches this command.
+		if ((cmd == 0x30 || cmd == 0x31) && vif.vifpacketsize - used >= 5 &&
+			!vif.queued_program && (!idx || !THREAD_VU1))
+		{
+			u128& mask = cmd == 0x30 ? vif.MaskRow : vif.MaskCol;
+			std::memcpy(&mask, data + used + 1, sizeof(mask));
+			vifXRegs.code = code;
+			vif.tag.addr = 4;
+			vif.tag.size = 0;
+			used += 5;
+			continue;
+		}
+
 		// STCYCL, OFFSET, BASE, ITOP, STMOD and MARK. VIF0 lacks OFFSET/BASE.
 		constexpr u32 commands = idx ? 0xbeu : 0xb2u;
 		if (cmd > 7 || !(commands & (1u << cmd)))
@@ -149,15 +164,17 @@ void vifTransferLoop(u32* data)
 			}
 		}
 
-		// Use the table's mapping so reserved unpack formats still reach the null handler.
-		const Fnptr_VifCmdHandler handler = vifCmdHandler[idx][vifX.cmd & 0x7f];
-		if (handler == vifCmdHandler[idx][0x60] && static_cast<u32>(vifX.pass) <= 1u)
+		// UNPACK covers 60-7F, except S/V2/V3 with VL=3. V4-5 is valid.
+		// Skip the indirect handler lookup for both new and split payloads.
+		const u32 cmd = vifX.cmd & 0x7fu;
+		const bool unpack = cmd >= 0x60 && ((cmd & 3u) != 3u || (cmd & 15u) == 15u);
+		if (unpack && static_cast<u32>(vifX.pass) <= 1u)
 		{
 			ret = vifUnpackCommand<idx>(vifX.pass, data);
 		}
 		else
 		{
-			ret = handler(vifX.pass, data);
+			ret = vifCmdHandler[idx][cmd](vifX.pass, data);
 		}
 		data += ret;
 		pSize -= ret;
