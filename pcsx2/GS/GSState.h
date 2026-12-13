@@ -357,6 +357,18 @@ public:
 
 	u32 m_target_offset = 0;
 	u8 m_scanmask_used = 0;
+
+	// A bounding box around arbitrary triangles cannot prove row coverage.
+	// Keep only unconditional, opaque single-sprite writes for this field.
+	struct DisplayWrite
+	{
+		u32 base;
+		u32 width;
+		u32 format;
+		GSVector4i rect;
+	};
+	std::array<DisplayWrite, 8> m_display_writes;
+	unsigned m_display_write_count = 0;
 	u32 m_dirty_gs_regs = 0;
 	int m_backed_up_ctx = 0;
 	std::vector<GSUploadQueue> m_draw_transfers;

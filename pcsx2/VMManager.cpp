@@ -190,7 +190,8 @@ static bool s_fast_boot_requested = false;
 static bool s_gs_open_on_initialize = false;
 static bool s_thread_affinities_set = false;
 
-static LimiterModeType s_limiter_mode = LimiterModeType::Nominal;
+// The GS thread reads this to suspend interpolation outside normal playback.
+static std::atomic<LimiterModeType> s_limiter_mode{LimiterModeType::Nominal};
 static s64 s_limiter_ticks_per_frame = 0;
 static u64 s_limiter_frame_start = 0;
 static float s_target_speed = 0.0f;
@@ -287,6 +288,7 @@ void VMManager::SetState(VMState state)
 			{
 				vu1Thread.WaitVU();
 			}
+			MTGS::RunOnGSThread(&GSResetPresentation);
 			MTGS::WaitGS(false);
 			InputManager::PauseVibration();
 		}
@@ -705,6 +707,9 @@ void VMManager::LoadSettings()
 	std::unique_lock<std::mutex> lock = Host::GetSettingsLock();
 	SettingsInterface* const si = Host::GetSettingsInterface();
 	LoadCoreSettings(*si);
+	if (EmuConfig.GS.ProgressiveOutput == 3 && (!s_game_settings_interface ||
+		s_game_settings_interface->GetIntValue("EmuCore/GS", "ProgressiveOutput", 0) != 3))
+		EmuConfig.GS.ProgressiveOutput = 0;
 	Pad::LoadConfig(*si);
 	Host::LoadSettings(*si, lock);
 	InputManager::ReloadSources(*si, lock);
@@ -1065,7 +1070,7 @@ void VMManager::RequestDisplaySize(float scale /*= 0.0f*/)
 			{
 				x_scale = EmuConfig.CurrentCustomAspectRatio / (static_cast<float>(iwidth) / static_cast<float>(iheight));
 			}
-			else if (GSgetDisplayMode() == GSVideoMode::SDTV_480P)
+			else if (!GSConfig.PreserveDisplayFit && GSgetDisplayMode() == GSVideoMode::SDTV_480P)
 			{
 				x_scale = (3.0f / 2.0f) / (static_cast<float>(iwidth) / static_cast<float>(iheight));
 			}
@@ -2429,7 +2434,7 @@ void VMManager::SaveStateToSlot(s32 slot, bool zip_on_thread, std::function<void
 
 LimiterModeType VMManager::GetLimiterMode()
 {
-	return s_limiter_mode;
+	return s_limiter_mode.load(std::memory_order_relaxed);
 }
 
 void VMManager::SetLimiterMode(LimiterModeType type)
@@ -2455,7 +2460,7 @@ float VMManager::GetTargetSpeedForLimiterMode(LimiterModeType mode)
 		return 0.0f;
 	}
 
-	switch (s_limiter_mode)
+	switch (mode)
 	{
 		case LimiterModeType::Nominal:
 			return EmuConfig.EmulationSpeed.NominalScalar;
@@ -3371,6 +3376,9 @@ void VMManager::CheckForPatchConfigChanges(const Pcsx2Config& old_config)
 		EmuConfig.EnableWideScreenPatches == old_config.EnableWideScreenPatches &&
 		EmuConfig.EnableNoInterlacingPatches == old_config.EnableNoInterlacingPatches &&
 		EmuConfig.Prefer480p == old_config.Prefer480p &&
+		EmuConfig.GS.ProgressiveOutput == old_config.GS.ProgressiveOutput &&
+		EmuConfig.GS.VerifiedWidescreen == old_config.GS.VerifiedWidescreen &&
+		EmuConfig.GS.AspectRatio == old_config.GS.AspectRatio &&
 		EmuConfig.EnablePatches == old_config.EnablePatches)
 	{
 		return;

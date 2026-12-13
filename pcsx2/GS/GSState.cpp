@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GS/GSState.h"
+#include "GS/GSMotionVectors.h"
 #include "GSDumpReplayer.h"
 #include "GS/GSDump.h"
 #include "GS/GSGL.h"
@@ -220,6 +221,7 @@ void GSState::Reset(bool hardware_reset)
 	m_vertex->next = 0;
 	m_index->tail = 0;
 	m_scanmask_used = 0;
+	m_display_write_count = 0;
 	m_texflush_flag = false;
 	m_channel_shuffle = false;
 	m_dirty_gs_regs = 0;
@@ -2734,7 +2736,33 @@ void GSState::FlushPrim()
 		}
 
 		if (!skip_draw)
+		{
+			// A clear or a field expanded vertically does not establish a complete frame.
+			if (GSConfig.ProgressiveOutput == 0 && idx_buff.tail == 2 && m_vt.m_primclass == GS_SPRITE_CLASS &&
+				PRIM->TME && PRIM->FST && !PRIM->ABE && !m_scanmask_used && m_display_write_count < m_display_writes.size())
+			{
+				const GIFRegTEST& test = m_context->TEST;
+				const GIFRegFRAME& frame = m_context->FRAME;
+				if ((!test.ZTE || test.ZTST == ZTST_ALWAYS) && (!test.ATE || test.ATST == ATST_ALWAYS) &&
+					!test.DATE && !frame.FBMSK && m_vt.m_max.p.y - m_vt.m_min.p.y >= 400.0f &&
+					m_vt.m_max.t.y - m_vt.m_min.t.y >= m_vt.m_max.p.y - m_vt.m_min.p.y &&
+					m_vt.m_max.t.y <= static_cast<float>(1u << m_context->TEX0.TH) &&
+					m_context->CLAMP.WMT < 2 && m_context->CLAMP.WMS < 2 &&
+					m_vt.m_max.t.x - m_vt.m_min.t.x >= m_vt.m_max.p.x - m_vt.m_min.p.x &&
+					m_vt.m_max.t.x <= static_cast<float>(1u << m_context->TEX0.TW))
+				{
+					const GSVector4i rect(static_cast<int>(std::ceil(m_vt.m_min.p.x)), static_cast<int>(std::ceil(m_vt.m_min.p.y)),
+						static_cast<int>(std::floor(m_vt.m_max.p.x)), static_cast<int>(std::floor(m_vt.m_max.p.y)));
+					m_display_writes[m_display_write_count++] = {frame.FBP, frame.FBW, frame.PSM,
+						rect.rintersect(m_context->scissor.in)};
+				}
+			}
+			if (GSConfig.FrameGeneration && GSMotionVectors::RecordsDraws())
+				GSMotionVectors::RecordRaw(m_context->TEX0, m_context->TEX0, m_context->FRAME, m_context->ZBUF, m_context->TEST,
+					PRIM->PRIM, PRIM->TME, PRIM->ABE, PRIM->FST, m_context->XYOFFSET.OFX, m_context->XYOFFSET.OFY,
+					vtx_buff.buff, vtx_buff.tail, idx_buff.buff, idx_buff.tail);
 			Draw();
+		}
 
 		g_perfmon.Put(GSPerfMon::Draw, 1);
 		g_perfmon.Put(GSPerfMon::Prim, idx_buff.tail / GSUtil::GetVertexCount(PRIM->PRIM));

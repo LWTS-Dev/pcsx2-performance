@@ -4,6 +4,7 @@
 #pragma once
 
 #include "GS/GSState.h"
+#include "GS/GSMotionVectors.h"
 #include <memory>
 #include <string>
 
@@ -11,6 +12,23 @@ class GSRenderer : public GSState
 {
 private:
 	bool Merge(int field);
+	bool UseDirectFrame(int field, bool feedback);
+	struct FieldLayout
+	{
+		u64 display;
+		u64 framebuffer;
+		u64 mode;
+		u64 sync;
+		u64 blend;
+		bool operator==(const FieldLayout&) const = default;
+	};
+	FieldLayout m_field_layout[2] = {};
+	unsigned m_complete_fields = 0;
+	int m_last_field = -1;
+	const char* m_scan_path = "Pending";
+	bool m_direct_frame = false;
+	bool m_fg_mapping_valid = false;
+	GSMotionVectors::DisplayMapping m_fg_mapping = {};
 	bool BeginPresentFrame(bool frame_skip);
 	void EndPresentFrame();
 
@@ -34,6 +52,9 @@ protected:
 public:
 	GSRenderer();
 	virtual ~GSRenderer();
+	const char* ScanPath() const { return m_scan_path; }
+	unsigned CompleteFields() const { return m_complete_fields; }
+	void ResetFieldHistory();
 
 	virtual void Reset(bool hardware_reset) override;
 

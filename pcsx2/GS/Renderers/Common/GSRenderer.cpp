@@ -52,6 +52,7 @@ static Common::Timer::Value s_last_gpu_reset_time;
 
 // Screen alignment
 static GSDisplayAlignment s_display_alignment = GSDisplayAlignment::Center;
+static GSVector4 CalculateDrawDstRect(s32, s32, const GSVector4i&, const GSVector2i&, GSDisplayAlignment, bool, bool);
 
 GSRenderer::GSRenderer()
 	: m_shader_time_start(Common::Timer::GetCurrentValue())
@@ -63,6 +64,8 @@ GSRenderer::~GSRenderer() = default;
 
 void GSRenderer::Reset(bool hardware_reset)
 {
+	ResetFieldHistory();
+	m_display_write_count = 0;
 	// Clear the current display texture.
 	if (hardware_reset)
 	{
@@ -104,6 +107,76 @@ static GSVector2i GetFeedbackSize(const GSPrivRegSet& regs)
 	return GSVector2i(static_cast<int>(width), static_cast<int>(height));
 }
 
+void GSRenderer::ResetFieldHistory()
+{
+	m_complete_fields = 0;
+	m_last_field = -1;
+	m_direct_frame = false;
+	m_scan_path = "Pending";
+	if (g_gs_device && g_gs_device->IsXeFGActive())
+		g_gs_device->ResetFrameGeneration();
+}
+
+bool GSRenderer::UseDirectFrame(int field, bool feedback)
+{
+	const unsigned writes = std::exchange(m_display_write_count, 0u);
+	const bool alternating = isReallyInterlaced();
+	const bool native = !alternating && !m_regs->SMODE2.INT;
+	const auto& a = PCRTCDisplays.PCRTCDisplays[0];
+	const auto& b = PCRTCDisplays.PCRTCDisplays[1];
+	const int index = a.enabled ? 0 : 1;
+	const auto& circuit = PCRTCDisplays.PCRTCDisplays[index];
+	const auto& regs = m_regs->DISP[index];
+	const GSVector4i rect = circuit.framebufferRect;
+	const bool full = circuit.enabled && !feedback && !m_scanmask_used && !m_regs->SMODE2.FFMD &&
+		!regs.DISPLAY.MAGV && rect.height() >= 400 && rect.width() > 0 && !PCRTCDisplays.FrameWrap();
+	const bool single = a.enabled != b.enabled || (a.enabled && b.enabled &&
+		m_regs->DISP[0].DISPFB.U64 == m_regs->DISP[1].DISPFB.U64 &&
+		m_regs->DISP[0].DISPLAY.U64 == m_regs->DISP[1].DISPLAY.U64);
+	const bool automatic = GSConfig.InterlaceMode == GSInterlaceMode::Automatic;
+	const bool force = GSConfig.ProgressiveOutput == 3 && alternating && full && single;
+	bool covered = false;
+	if (automatic && GSConfig.ProgressiveOutput == 0 && full && single && alternating && m_regs->SMODE2.INT)
+	{
+		for (unsigned i = 0; i < writes; ++i)
+		{
+			const DisplayWrite& write = m_display_writes[i];
+			if (write.base == regs.DISPFB.FBP && write.width == regs.DISPFB.FBW &&
+				write.format == regs.DISPFB.PSM && write.rect.rcontains(rect))
+			{
+				covered = true;
+				break;
+			}
+		}
+	}
+	if (!covered)
+		m_complete_fields = 0;
+	else
+	{
+		// Permit double buffering, but reject inconsistent parity or a
+		// change of either buffer's display geometry.
+		const FieldLayout layout{regs.DISPLAY.U64, regs.DISPFB.U64, m_regs->SMODE1.U64,
+			m_regs->SYNCV.U64, m_regs->PMODE.U64};
+		const int parity = field & 1;
+		if (m_last_field == parity || (m_complete_fields >= 2 && m_field_layout[parity] != layout))
+			m_complete_fields = 0;
+		m_last_field = parity;
+		m_field_layout[parity] = layout;
+		m_complete_fields = std::min(m_complete_fields + 1u, 8u);
+	}
+	const bool bypass = force || m_complete_fields == 8;
+	if (m_direct_frame != bypass)
+	{
+		g_gs_device->ClearMADHistory();
+		g_gs_device->ResetFrameGeneration();
+	}
+	m_direct_frame = bypass;
+	m_scan_path = native ? (m_regs->Has480pTiming() ? "Native 480p" : "Native progressive") : force ? "Forced (experimental)" :
+		bypass ? "Complete frame (interlaced signal)" : alternating && (!full || m_scanmask_used) ?
+		"Field source" : "Unverified";
+	return bypass;
+}
+
 bool GSRenderer::Merge(int field)
 {
 	GSVector2i fs(0, 0);
@@ -114,7 +187,9 @@ bool GSRenderer::Merge(int field)
 	const bool feedback_merge = feedback_size.x > 0 && feedback_size.y > 0;
 
 	// Need to do this here, if the user has Anti-Blur enabled, these offsets can get wiped out/changed.
-	const bool deinterlace = isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off;
+	m_fg_mapping_valid = false;
+	const bool direct = UseDirectFrame(field, feedback_merge);
+	const bool deinterlace = !direct && isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off;
 	const bool automatic = deinterlace && GSConfig.InterlaceMode == GSInterlaceMode::Automatic;
 	const bool game_deinterlacing = automatic &&
 		((PCRTCDisplays.PCRTCDisplays[0].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[0].framebufferOffsets.y) !=
@@ -165,6 +240,7 @@ bool GSRenderer::Merge(int field)
 
 	if (!tex[0] && !tex[1])
 	{
+		ResetFieldHistory();
 		// Clear out the MAD buffer as some remnants of the previously shown frame came be left over, causing a flash for one frame.
 		if (GSConfig.InterlaceMode == GSInterlaceMode::Automatic || GSConfig.InterlaceMode >= GSInterlaceMode::AdaptiveTFF)
 		{
@@ -244,7 +320,31 @@ bool GSRenderer::Merge(int field)
 		dst[2] = GSVector4(tex_scale[2]) * GSVector4(rect);
 	}
 
-	const GSVector2i resolution = PCRTCDisplays.GetResolution();
+	GSVector2i resolution = PCRTCDisplays.GetResolution();
+
+	// Remove only blank scanout margins. A 3:2 inset on a 720x480 raster
+	// preserves the pixel aspect ratio, even for non-square source pixels.
+	if (GSConfig.PreserveDisplayFit && GSConfig.PCRTCOffsets && !GSConfig.PCRTCOverscan &&
+		m_regs->Has480pScanout() && resolution.x == 720 && resolution.y == 480 &&
+		m_regs->PMODE.EN1 != m_regs->PMODE.EN2 && !feedback_merge && !m_scanmask_used &&
+		!GSConfig.Crop[0] && !GSConfig.Crop[1] && !GSConfig.Crop[2] && !GSConfig.Crop[3])
+	{
+		const int index = m_regs->PMODE.EN1 ? 0 : 1;
+		const auto& output = PCRTCDisplays.PCRTCDisplays[index];
+		const GSVector4i rect = output.displayRect;
+		if (tex[index] && output.enabled && rect.width() >= 576 && rect.height() >= 400 &&
+			!m_regs->DISP[index].DISPLAY.MAGV && !PCRTCDisplays.FrameWrap())
+		{
+			const int inset = std::min(std::min(rect.x, 720 - rect.z) / 3, std::min(rect.y, 480 - rect.w) / 2);
+			if (inset > 0)
+			{
+				const GSVector2i margin(3 * inset, 2 * inset);
+				resolution.x -= 2 * margin.x;
+				resolution.y -= 2 * margin.y;
+				dst[index] -= GSVector4(margin.x, margin.y, margin.x, margin.y) * GSVector4(tex_scale[index]);
+			}
+		}
+	}
 
 	// A 480p boot patch can leave a complete PAL frame in PAL dot coordinates.
 	// Fit the full source without cropping it or altering the framebuffer read.
@@ -290,6 +390,17 @@ bool GSRenderer::Merge(int field)
 		tex[0] = nullptr;
 	}
 
+	// Use the final merge coordinates after fitting and eliminating duplicate outputs.
+	if (GSConfig.FrameGeneration && g_gs_device->IsXeFGActive() && (tex[0] || tex[1]))
+	{
+		const int index = tex[1] ? 1 : 0;
+		const auto& circuit = PCRTCDisplays.PCRTCDisplays[index];
+		m_fg_mapping.fbp = static_cast<u32>(circuit.FBP);
+		m_fg_mapping.fb_rect = GSVector4(circuit.framebufferRect);
+		m_fg_mapping.merge_dst = dst[index];
+		m_fg_mapping_valid = true;
+	}
+
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
 	std::optional<GSDevice::InterlaceOptions> interlace;
 	if (deinterlace && (tex[0] || tex[1]))
@@ -316,7 +427,17 @@ bool GSRenderer::Merge(int field)
 	// Sharpens biinear at lower resolutions, almost nearest but with more uniform pixels.
 	if (GSConfig.LinearPresent == GSPostBilinearMode::BilinearSharp && (g_gs_device->GetWindowWidth() > fs.x || g_gs_device->GetWindowHeight() > fs.y))
 	{
-		g_gs_device->Resize(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight());
+		const int width = g_gs_device->GetWindowWidth();
+		const int height = g_gs_device->GetWindowHeight();
+		if (width > 0 && height > 0 && fs.x > 0 && fs.y > 0)
+		{
+			const GSVector4 fit = CalculateDrawDstRect(width, height, GSVector4i(0, 0, fs.x, fs.y), fs,
+				s_display_alignment, false, GetVideoMode() == GSVideoMode::SDTV_480P);
+			const int fitted_width = static_cast<int>(fit.z - fit.x);
+			const int fitted_height = static_cast<int>(fit.w - fit.y);
+			if (fitted_width > fs.x || fitted_height > fs.y)
+				g_gs_device->Resize(fitted_width, fitted_height);
+		}
 	}
 
 	if (m_scanmask_used)
@@ -370,7 +491,7 @@ static float GetCurrentAspectRatioFloat(bool is_progressive)
 			{
 				return EmuConfig.CurrentCustomAspectRatio;
 			}
-			else if (is_progressive)
+			else if (is_progressive && !GSConfig.PreserveDisplayFit)
 			{
 				return 3.0f / 2.0f;
 			}
@@ -396,7 +517,7 @@ static GSVector4 CalculateDrawDstRect(s32 window_width, s32 window_height, const
 	float targetAr = clientAr;
 	if (EmuConfig.CurrentAspectRatio == AspectRatioType::RAuto4_3_3_2)
 	{
-		if (is_progressive)
+		if (is_progressive && !GSConfig.PreserveDisplayFit)
 		{
 			targetAr = 3.0f / 2.0f;
 		}
@@ -702,7 +823,14 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	const bool fb_sprite_frame = (fb_sprite_blits > 0);
 
 	bool skip_frame = false;
-	if (GSConfig.SkipDuplicateFrames && !GSCapture::IsCapturingVideo())
+	const bool fg = GSConfig.FrameGeneration && g_gs_device->IsXeFGActive();
+	const bool generate = fg && VMManager::GetState() == VMState::Running &&
+		VMManager::GetLimiterMode() == LimiterModeType::Nominal && !GSCapture::IsCapturingVideo();
+	if (generate)
+		GSMotionVectors::OnVSync();
+	else if (fg)
+		g_gs_device->ResetFrameGeneration();
+	if ((GSConfig.SkipDuplicateFrames || generate) && !GSCapture::IsCapturingVideo())
 	{
 		bool is_unique_frame;
 		switch (PerformanceMetrics::GetInternalFPSMethod())
@@ -792,6 +920,17 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			}
 		}
 
+		if (generate && m_fg_mapping_valid && current && !blank_frame)
+		{
+			m_fg_mapping.merge_size = GSVector2(static_cast<float>(m_real_size.x), static_cast<float>(m_real_size.y));
+			m_fg_mapping.src_uv = src_uv;
+			m_fg_mapping.draw_rect = draw_rect;
+			m_fg_mapping.window_size = GSVector2i(g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight());
+			const u64 start = Common::Timer::GetCurrentValue();
+			const GSMotionVectors::Output& motion = GSMotionVectors::EndFrame(m_fg_mapping);
+			GSFrameGenStats::Get().build_ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - start);
+			g_gs_device->SetFrameGenInputs(motion, draw_rect);
+		}
 		if (BeginPresentFrame(false))
 		{
 			if (current && !blank_frame)

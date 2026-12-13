@@ -3,6 +3,7 @@
 
 #include "Config.h"
 #include "Counters.h"
+#include "PerformanceMetrics.h"
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiManager.h"
 #include "GS/GS.h"
@@ -932,6 +933,47 @@ void GSgetMemoryStats(SmallStringBase& info)
 	}
 }
 
+void GSResetPresentation()
+{
+	if (g_gs_device)
+		g_gs_device->ResetFrameGeneration();
+}
+
+void GSgetPresentationStats(SmallStringBase& info)
+{
+	info.clear();
+	if (!g_gs_renderer || !g_gs_device)
+		return;
+	const GSVector2i internal = g_gs_renderer->GetInternalResolution();
+	const auto& displays = g_gs_renderer->PCRTCDisplays.PCRTCDisplays;
+	const auto& display = displays[displays[0].enabled ? 0 : 1];
+	info.format("{} | {}x{}", g_gs_renderer->ScanPath(), display.framebufferRect.width(), display.framebufferRect.height());
+	if (GSConfig.FrameGeneration)
+	{
+		const float ms = g_gs_device->GetGeneratedInterval();
+		if (!g_gs_device->IsXeFGActive())
+			info.append(" | XeFG unavailable");
+		else if (ms > 0.0f)
+			info.append_format(" | XeFG {} ~{:.2f} ms", GSMotionVectors::LightModeActive() ? "light" : "geometry", ms);
+		else
+			info.append(" | XeFG idle");
+	}
+	if (GSConfig.PresentationStats == 2)
+	{
+		info.append_format(" | {}x{} -> {}x{} | EE {:.2f} GS {:.2f} ms", internal.x, internal.y,
+			g_gs_device->GetWindowWidth(), g_gs_device->GetWindowHeight(),
+			PerformanceMetrics::GetCPUThreadAverageTime(), PerformanceMetrics::GetGSThreadAverageTime());
+		const float rate = PerformanceMetrics::GetInternalFPS();
+		if (rate > 0.0f)
+			info.append_format(" | Game {:.2f} ms", 1000.0f / rate);
+		if (g_gs_device->IsXeFGActive() && g_gs_device->GetGeneratedInterval() > 0)
+		{
+			const auto& stats = GSFrameGenStats::Get();
+			info.append_format(" | Motion {:.2f} ms ({}/{})", stats.build_ms, stats.matched_draws, stats.total_draws);
+		}
+	}
+}
+
 void GSgetTitleStats(std::string& info)
 {
 	static constexpr const char* deinterlace_modes[] = {
@@ -944,6 +986,8 @@ void GSgetTitleStats(std::string& info)
 	const char* interlace_mode = ReportInterlaceMode();
 	const char* video_mode = ReportVideoMode();
 	info = StringUtil::StdStringFromFormat("%s%s | %s | %s | %s", api_name, hw_sw_name, video_mode, interlace_mode, deinterlace_mode);
+	if (GSConfig.PresentationStats && g_gs_renderer)
+		info += fmt::format(" | {} ({}/8)", g_gs_renderer->ScanPath(), g_gs_renderer->CompleteFields());
 }
 
 void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config)
@@ -1005,6 +1049,9 @@ void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config)
 	}
 
 	// renderer-specific options (e.g. auto flush, TC offset)
+	if (old_config.ProgressiveOutput != GSConfig.ProgressiveOutput || old_config.InterlaceMode != GSConfig.InterlaceMode ||
+		old_config.UpscaleMultiplier != GSConfig.UpscaleMultiplier || old_config.FrameGenMotionVectors != GSConfig.FrameGenMotionVectors)
+		g_gs_renderer->ResetFieldHistory();
 	g_gs_renderer->UpdateSettings(old_config);
 
 	// reload texture cache when trilinear filtering or TC options change

@@ -106,6 +106,8 @@ void GSgetInternalResolution(int* width, int* height);
 void GSgetStats(SmallStringBase& info);
 void GSgetMemoryStats(SmallStringBase& info);
 void GSgetTitleStats(std::string& info);
+void GSgetPresentationStats(SmallStringBase& info);
+void GSResetPresentation();
 
 /// Converts window position to normalized display coordinates (0..1). A value less than 0 or greater than 1 is
 /// returned if the position lies outside the display area.
