@@ -31,10 +31,12 @@
 
 #include "GS/GSVector.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
-#include <map>
-#include <unordered_set>
+#include <bitset>
 #include <unordered_map>
+#include <vector>
 
 #define FASTMEM_LOG(...)
 //#define FASTMEM_LOG(...) Console.WriteLn(__VA_ARGS__)
@@ -63,17 +65,21 @@ struct FastmemVirtualMapping
 
 struct LoadstoreBackpatchInfo
 {
+	u32 code_offset;
 	u32 guest_pc;
-	u32 gpr_bitmask;
-	u32 fpr_bitmask;
+	// x86-64 has sixteen address/data and sixteen vector registers.
+	u16 gpr_bitmask;
+	u16 fpr_bitmask;
 	u8 code_size;
-	u8 address_register;
-	u8 data_register;
+	u8 address_register : 4;
+	u8 data_register : 4;
 	u8 size_in_bits;
-	bool is_signed;
-	bool is_load;
-	bool is_fpr;
+	u8 is_signed : 1;
+	u8 is_load : 1;
+	u8 is_fpr : 1;
+	u8 immediate_offset : 5;
 };
+static_assert(sizeof(LoadstoreBackpatchInfo) == 16);
 
 static constexpr size_t FASTMEM_AREA_SIZE = 0x100000000ULL;
 static constexpr u32 FASTMEM_PAGE_COUNT = FASTMEM_AREA_SIZE / VTLB_PAGE_SIZE;
@@ -81,11 +87,114 @@ static constexpr u32 NO_FASTMEM_MAPPING = 0xFFFFFFFFu;
 
 static std::unique_ptr<SharedMemoryMappingArea> s_fastmem_area;
 using FastmemVirtualPageMappings = std::vector<u32>;
-using FastmemPhysicalPageMappings = std::unordered_multimap<u32, u32>;
+// Only EE RAM participates in code-page protection. Use one-based links
+// so the zero-initialized heads and empty free list need no sentinel fill.
+class RamAliases
+{
+	struct Alias
+	{
+		u32 address;
+		u32 next;
+	};
+
+	std::array<u32, (Ps2MemSize::TotalRam >> HostPageShift)> m_heads{};
+	std::vector<Alias> m_aliases;
+	u32 m_free = 0;
+
+	static bool Tracks(u32 offset, u32 address)
+	{
+		return offset < Ps2MemSize::TotalRam && ((offset | address) & HostPageMask) == 0;
+	}
+
+public:
+	void Add(u32 offset, u32 address)
+	{
+		offset -= HostMemoryMap::EEmemOffset;
+		if (!Tracks(offset, address))
+		{
+			return;
+		}
+		u32& head = m_heads[offset >> HostPageShift];
+		if (m_free)
+		{
+			const u32 index = m_free;
+			Alias& entry = m_aliases[index - 1];
+			m_free = entry.next;
+			entry = {address, head};
+			head = index;
+		}
+		else
+		{
+			m_aliases.push_back({address, head});
+			head = static_cast<u32>(m_aliases.size());
+		}
+	}
+
+	void Remove(u32 offset, u32 address)
+	{
+		offset -= HostMemoryMap::EEmemOffset;
+		if (!Tracks(offset, address))
+		{
+			return;
+		}
+		u32* link = &m_heads[offset >> HostPageShift];
+		while (*link)
+		{
+			const u32 index = *link;
+			Alias& entry = m_aliases[index - 1];
+			if (entry.address == address)
+			{
+				*link = entry.next;
+				entry.next = m_free;
+				m_free = index;
+				return;
+			}
+			link = &entry.next;
+		}
+	}
+
+	template <typename F>
+	void ForEach(u32 page, F visit) const
+	{
+		for (u32 index = m_heads[page]; index; index = m_aliases[index - 1].next)
+		{
+			visit(m_aliases[index - 1].address);
+		}
+	}
+
+	bool HasStorage() const { return !m_aliases.empty(); }
+
+	void Clear()
+	{
+		m_heads.fill(0);
+		m_aliases.clear();
+		m_free = 0;
+	}
+
+	void Release()
+	{
+		Clear();
+		std::vector<Alias>{}.swap(m_aliases);
+	}
+};
 static FastmemVirtualPageMappings s_fastmem_virtual_mapping; // maps vaddr -> mainmem offset
-static FastmemPhysicalPageMappings s_fastmem_physical_mapping; // maps mainmem offset -> vaddr
-static std::unordered_map<uptr, LoadstoreBackpatchInfo> s_fastmem_backpatch_info;
-static std::unordered_set<u32> s_fastmem_faulting_pcs;
+static RamAliases s_ram_aliases;
+// One byte per 4 MiB of guest space. An individual unmap may leave a
+// false positive until reset. Only a complete teardown clears the marks.
+static constexpr u32 FASTMEM_REGION_PAGES = (4u * Size1MiB) / VTLB_PAGE_SIZE;
+static_assert(FASTMEM_PAGE_COUNT % FASTMEM_REGION_PAGES == 0);
+static std::array<bool, FASTMEM_PAGE_COUNT / FASTMEM_REGION_PAGES> s_fastmem_regions{};
+using BackpatchSites = std::vector<LoadstoreBackpatchInfo>;
+static BackpatchSites s_fastmem_backpatch_info;
+static std::unordered_map<u32, u32> s_fastmem_faulting_pcs;
+// A miss avoids probing the map for every recompiled memory instruction.
+// Aliased instruction addresses still require an exact PC match.
+static std::bitset<65536> s_fault_candidates;
+
+static size_t FaultCandidateIndex(u32 pc)
+{
+	return (pc >> 2) & (s_fault_candidates.size() - 1);
+}
 
 vtlb_private::VTLBPhysical vtlb_private::VTLBPhysical::fromPointer(sptr ptr)
 {
@@ -113,51 +222,62 @@ vtlb_private::VTLBVirtual::VTLBVirtual(VTLBPhysical phys, u32 paddr, u32 vaddr)
 	}
 }
 
-__inline int CheckCache(u32 addr)
+template <bool physical = false>
+static bool LookupCachedTLB(u32 addr)
 {
-	// Check if the cache is enabled
-	if (((cpuRegs.CP0.n.Config >> 16) & 0x1) == 0)
-	{
-		return false;
-	}
-
-	size_t i = 0;
+	const u32* const even = physical ? cachedTlbs.PFN0s.data() : cachedVirtualPages.even;
+	const u32* const odd = physical ? cachedTlbs.PFN1s.data() : cachedVirtualPages.odd;
+	const GSVector4i addresses(static_cast<int>(addr));
 	const size_t size = cachedTlbs.count;
-
-	const int stride = 4;
-
-	const GSVector4i addr_vec = GSVector4i::load(addr);
-
-	for (; i + stride <= size; i += stride)
+	size_t i = 0;
+	for (; i + 4 <= size; i += 4)
 	{
-		const GSVector4i pfn1_vec = GSVector4i::load<true>(&cachedTlbs.PFN1s[i]);
-		const GSVector4i pfn0_vec = GSVector4i::load<true>(&cachedTlbs.PFN0s[i]);
-		const GSVector4i mask_vec = GSVector4i::load<true>(&cachedTlbs.PageMasks[i]);
-
-		const GSVector4i cached1_enable_vec = GSVector4i::load<true>(&cachedTlbs.CacheEnabled1[i]);
-		const GSVector4i cached0_enable_vec = GSVector4i::load<true>(&cachedTlbs.CacheEnabled0[i]);
-
-		const GSVector4i cmp1 = addr_vec.ge32(pfn1_vec) & addr_vec.le32(pfn1_vec + mask_vec);
-		const GSVector4i cmp0 = addr_vec.ge32(pfn0_vec) & addr_vec.le32(pfn1_vec + mask_vec);
-
-		const GSVector4i lanes_enabled = (cmp1 & cached1_enable_vec) | (cmp0 & cached0_enable_vec);
-
-		if (!lanes_enabled.allfalse())
-			return true;
-	}
-
-	for (; i < size; i++)
-	{
-		const u32 mask = cachedTlbs.PageMasks[i];
-		if ((cachedTlbs.CacheEnabled1[i] && addr >= cachedTlbs.PFN1s[i] && addr <= cachedTlbs.PFN1s[i] + mask) ||
-			(cachedTlbs.CacheEnabled0[i] && addr >= cachedTlbs.PFN0s[i] && addr <= cachedTlbs.PFN0s[i] + mask))
+		// Each lane represents one TLB pair. Both halves have the same
+		// page size, but may have unrelated physical bases and permissions.
+		const GSVector4i page = addresses.andnot(GSVector4i::load<true>(&cachedTlbs.PageMasks[i]));
+		const GSVector4i hit0 = page.eq32(GSVector4i::load<true>(even + i)) & GSVector4i::load<true>(&cachedTlbs.CacheEnabled0[i]);
+		const GSVector4i hit1 = page.eq32(GSVector4i::load<true>(odd + i)) & GSVector4i::load<true>(&cachedTlbs.CacheEnabled1[i]);
+		if (!(hit0 | hit1).allfalse())
 		{
 			return true;
 		}
 	}
-
+	for (; i < size; i++)
+	{
+		const u32 page = addr & ~cachedTlbs.PageMasks[i];
+		if ((cachedTlbs.CacheEnabled0[i] && page == even[i]) || (cachedTlbs.CacheEnabled1[i] && page == odd[i]))
+		{
+			return true;
+		}
+	}
 	return false;
 }
+
+template <bool physical = false>
+static bool CheckCache(u32 addr)
+{
+	if (!(cpuRegs.CP0.n.Config & 0x10000u) || !cachedTlbs.count)
+	{
+		return false;
+	}
+	if constexpr (physical)
+	{
+		return LookupCachedTLB<true>(addr);
+	}
+
+	// The smallest TLB page is 4 KiB. Cache positive and negative lookups
+	// until a cacheable TLB half is added or removed. Physical bus faults
+	// use a separate lookup above and never populate this virtual index.
+	const u32 page = addr >> VTLB_PAGE_BITS;
+	const u32 tag = (page + 1u) << 1;
+	u32& decision = cachedVirtualPages.decisions[page % std::size(cachedVirtualPages.decisions)];
+	if ((decision & ~1u) != tag)
+	{
+		decision = tag | static_cast<u32>(LookupCachedTLB<false>(addr));
+	}
+	return (decision & 1u) != 0;
+}
+
 // --------------------------------------------------------------------------------------
 // Interpreter Implementations of VTLB Memory Operations.
 // --------------------------------------------------------------------------------------
@@ -586,7 +706,7 @@ static void TAKES_R128 vtlbUnmappedVWriteLg(u32 addr, r128 data) { vtlb_Miss(add
 template <typename OperandType>
 static OperandType vtlbUnmappedPReadSm(u32 addr) {
 	vtlb_BusError(addr, 0);
-	if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)){
+	if (!CHECK_EEREC && CHECK_CACHE && CheckCache<true>(addr)){
 		switch (sizeof(OperandType)) {
 			case 1: return readCache8(addr, false);
 			case 2: return readCache16(addr, false);
@@ -597,12 +717,12 @@ static OperandType vtlbUnmappedPReadSm(u32 addr) {
 	}
 	return 0;
 }
-static RETURNS_R128 vtlbUnmappedPReadLg(u32 addr) { vtlb_BusError(addr, 0); if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)){ return readCache128(addr, false); } return r128_zero(); }
+static RETURNS_R128 vtlbUnmappedPReadLg(u32 addr) { vtlb_BusError(addr, 0); if (!CHECK_EEREC && CHECK_CACHE && CheckCache<true>(addr)){ return readCache128(addr, false); } return r128_zero(); }
 
 template <typename OperandType>
 static void vtlbUnmappedPWriteSm(u32 addr, OperandType data) {
 	vtlb_BusError(addr, 1);
-	if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)) {
+	if (!CHECK_EEREC && CHECK_CACHE && CheckCache<true>(addr)) {
 		switch (sizeof(OperandType)) {
 			case 1: writeCache8(addr, data, false); break;
 			case 2: writeCache16(addr, data, false); break;
@@ -612,7 +732,7 @@ static void vtlbUnmappedPWriteSm(u32 addr, OperandType data) {
 		}
 	}
 }
-static void TAKES_R128 vtlbUnmappedPWriteLg(u32 addr, r128 data) { vtlb_BusError(addr, 1); if (!CHECK_EEREC && CHECK_CACHE && CheckCache(addr)) { writeCache128(addr, reinterpret_cast<mem128_t*>(&data) /*Safe??*/, false); }}
+static void TAKES_R128 vtlbUnmappedPWriteLg(u32 addr, r128 data) { vtlb_BusError(addr, 1); if (!CHECK_EEREC && CHECK_CACHE && CheckCache<true>(addr)) { writeCache128(addr, reinterpret_cast<mem128_t*>(&data) /*Safe??*/, false); }}
 // clang-format on
 
 // --------------------------------------------------------------------------------------
@@ -821,14 +941,6 @@ static constexpr bool vtlb_MismatchedHostPageSize()
 	return (HostPageSize != VTLB_PAGE_SIZE);
 }
 
-static bool vtlb_IsHostAligned(u32 paddr)
-{
-	if constexpr (!vtlb_MismatchedHostPageSize())
-		return true;
-
-	return ((paddr & HostPageMask) == 0);
-}
-
 static u32 vtlb_HostPage(u32 page)
 {
 	if constexpr (!vtlb_MismatchedHostPageSize())
@@ -872,17 +984,18 @@ static bool vtlb_IsHostCoalesced(u32 page)
 	}
 }
 
-static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, u32* mainmem_size, PageProtectionMode* prot)
+static vtlb_ProtectionMode GetRamOffsetMode(uptr offset);
+
+static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, PageProtectionMode* prot)
 {
-	const uptr page_end = ptr + VTLB_PAGE_SIZE;
+	const uptr ee_offset = ptr - reinterpret_cast<uptr>(eeMem->Main);
 
 	// EE memory and ROMs.
-	if (ptr >= (uptr)eeMem->Main && page_end <= (uptr)eeMem->ZeroRead)
+	if (ee_offset <= offsetof(EEVM_MemoryAllocMess, ZeroRead) - VTLB_PAGE_SIZE)
 	{
-		const u32 eemem_offset = static_cast<u32>(ptr - (uptr)eeMem->Main);
-		const bool writeable = ((eemem_offset < Ps2MemSize::ExposedRam) ? (mmap_GetRamPageInfo(eemem_offset) != ProtMode_Write) : true);
+		const u32 eemem_offset = static_cast<u32>(ee_offset);
+		const bool writeable = GetRamOffsetMode(eemem_offset) != ProtMode_Write;
 		*mainmem_offset = (eemem_offset + HostMemoryMap::EEmemOffset);
-		*mainmem_size = (offsetof(EEVM_MemoryAllocMess, ZeroRead) - eemem_offset);
 		*prot = PageProtectionMode().Read().Write(writeable);
 		return true;
 	}
@@ -894,18 +1007,17 @@ static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, u32* 
 	{
 		const u32 offset = static_cast<u32>(iop_offset);
 		*mainmem_offset = HostMemoryMap::IOPmemOffset + offset;
-		*mainmem_size = iop_size - offset;
 		*prot = PageProtectionMode().Read().Write();
 		return true;
 	}
 
 	// VU memory - this includes both data and code for VU0/VU1.
 	// Practically speaking, this is only data, because the code goes through a handler.
-	if (ptr >= (uptr)SysMemory::GetVUMem() && page_end <= (uptr)SysMemory::GetVUMemEnd())
+	const uptr vu_offset = ptr - reinterpret_cast<uptr>(SysMemory::GetVUMem());
+	if (vu_offset <= HostMemoryMap::VUmemSize - VTLB_PAGE_SIZE)
 	{
-		const u32 vumem_offset = static_cast<u32>(ptr - (uptr)SysMemory::GetVUMem());
+		const u32 vumem_offset = static_cast<u32>(vu_offset);
 		*mainmem_offset = vumem_offset + HostMemoryMap::VUmemOffset;
-		*mainmem_size = HostMemoryMap::VUmemSize - vumem_offset;
 		*prot = PageProtectionMode().Read().Write();
 		return true;
 	}
@@ -916,17 +1028,25 @@ static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, u32* 
 	return false;
 }
 
-static bool vtlb_GetMainMemoryOffset(u32 paddr, u32* mainmem_offset, u32* mainmem_size, PageProtectionMode* prot)
+static void vtlb_RemoveFastmemMapping(u32 vaddr)
 {
-	if (paddr >= VTLB_PMAP_SZ)
-		return false;
+	const u32 page = vaddr / VTLB_PAGE_SIZE;
+	if (s_fastmem_virtual_mapping[page] == NO_FASTMEM_MAPPING)
+	{
+		return;
+	}
 
-	// Handlers aren't in our shared memory, obviously.
-	const VTLBPhysical& vm = vtlbdata.pmap[paddr >> VTLB_PAGE_BITS];
-	if (vm.isHandler())
-		return false;
+	const u32 mainmem_offset = s_fastmem_virtual_mapping[page];
+	const bool was_coalesced = vtlb_IsHostCoalesced(page);
+	FASTMEM_LOG("Remove fastmem mapping @ vaddr %08X mainmem %08X", vaddr, mainmem_offset);
+	s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
 
-	return vtlb_GetMainMemoryOffsetFromPtr(vm.raw(), mainmem_offset, mainmem_size, prot);
+	if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), HostPageSize))
+	{
+		Console.Error("Failed to unmap vaddr %08X", vtlb_HostAlignOffset(vaddr));
+	}
+
+	s_ram_aliases.Remove(mainmem_offset, vaddr);
 }
 
 static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageProtectionMode& mode)
@@ -941,25 +1061,8 @@ static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageP
 		return;
 	}
 
-	if (s_fastmem_virtual_mapping[page] != NO_FASTMEM_MAPPING)
-	{
-		// current mapping needs to be removed
-		const bool was_coalesced = vtlb_IsHostCoalesced(page);
-
-		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
-		if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), HostPageSize))
-			Console.Error("Failed to unmap vaddr %08X", vaddr);
-
-		// remove reverse mapping
-		auto range = s_fastmem_physical_mapping.equal_range(mainmem_offset);
-		for (auto it = range.first; it != range.second;)
-		{
-			auto this_it = it++;
-			if (this_it->second == vaddr)
-				s_fastmem_physical_mapping.erase(this_it);
-		}
-	}
-
+	// Remove the reverse entry using the old offset before publishing the new one.
+	vtlb_RemoveFastmemMapping(vaddr);
 	s_fastmem_virtual_mapping[page] = mainmem_offset;
 	if (vtlb_IsHostCoalesced(page))
 	{
@@ -975,31 +1078,8 @@ static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageP
 		}
 	}
 
-	s_fastmem_physical_mapping.emplace(mainmem_offset, vaddr);
-}
-
-static void vtlb_RemoveFastmemMapping(u32 vaddr)
-{
-	const u32 page = vaddr / VTLB_PAGE_SIZE;
-	if (s_fastmem_virtual_mapping[page] == NO_FASTMEM_MAPPING)
-		return;
-
-	const u32 mainmem_offset = s_fastmem_virtual_mapping[page];
-	const bool was_coalesced = vtlb_IsHostCoalesced(page);
-	FASTMEM_LOG("Remove fastmem mapping @ vaddr %08X mainmem %08X", vaddr, mainmem_offset);
-	s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
-
-	if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), HostPageSize))
-		Console.Error("Failed to unmap vaddr %08X", vtlb_HostAlignOffset(vaddr));
-
-	// remove from reverse map
-	auto range = s_fastmem_physical_mapping.equal_range(mainmem_offset);
-	for (auto it = range.first; it != range.second;)
-	{
-		auto this_it = it++;
-		if (this_it->second == vaddr)
-			s_fastmem_physical_mapping.erase(this_it);
-	}
+	s_fastmem_regions[page / FASTMEM_REGION_PAGES] = true;
+	s_ram_aliases.Add(mainmem_offset, vaddr);
 }
 
 static void vtlb_RemoveFastmemMappings(u32 vaddr, u32 size)
@@ -1020,32 +1100,44 @@ static void vtlb_RemoveFastmemMappings()
 		return;
 	}
 
-	for (u32 page = 0; page < FASTMEM_PAGE_COUNT; page++)
+	for (u32 region = 0; region < s_fastmem_regions.size(); ++region)
 	{
-		if (s_fastmem_virtual_mapping[page] == NO_FASTMEM_MAPPING)
-			continue;
-
-		if (vtlb_IsHostCoalesced(page))
+		if (!s_fastmem_regions[region])
 		{
-			if (!s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), HostPageSize))
-				Console.Error("Failed to unmap vaddr %08X", page * HostPageSize);
+			continue;
 		}
 
-		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
-	}
+		const u32 start = region * FASTMEM_REGION_PAGES;
+		for (u32 page = start; page < start + FASTMEM_REGION_PAGES; ++page)
+		{
+			if (s_fastmem_virtual_mapping[page] == NO_FASTMEM_MAPPING)
+			{
+				continue;
+			}
 
-	s_fastmem_physical_mapping.clear();
+			if (vtlb_IsHostCoalesced(page))
+			{
+				const u32 host_page = vtlb_HostPage(page);
+				if (!s_fastmem_area->Unmap(s_fastmem_area->PagePointer(host_page), HostPageSize))
+				{
+					Console.Error("Failed to unmap vaddr %08X", host_page * HostPageSize);
+				}
+			}
+			s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
+		}
+		s_fastmem_regions[region] = false;
+	}
+	s_ram_aliases.Clear();
 }
 
 bool vtlb_ResolveFastmemMapping(uptr* addr)
 {
-	uptr uaddr = *addr;
-	uptr fastmem_start = (uptr)vtlbdata.fastmem_base;
-	uptr fastmem_end = fastmem_start + 0xFFFFFFFFu;
-	if (uaddr < fastmem_start || uaddr > fastmem_end)
+	const uptr uaddr = *addr;
+	u32 vaddr;
+	if (!vtlb_GetGuestAddress(uaddr, &vaddr))
+	{
 		return false;
-
-	const u32 vaddr = static_cast<u32>(uaddr - fastmem_start);
+	}
 	FASTMEM_LOG("Trying to resolve %p (vaddr %08X)", (void*)uaddr, vaddr);
 
 	const u32 vpage = vaddr / VTLB_PAGE_SIZE;
@@ -1063,93 +1155,130 @@ bool vtlb_ResolveFastmemMapping(uptr* addr)
 
 bool vtlb_GetGuestAddress(uptr host_addr, u32* guest_addr)
 {
-	uptr fastmem_start = (uptr)vtlbdata.fastmem_base;
-	uptr fastmem_end = fastmem_start + 0xFFFFFFFFu;
-	if (host_addr < fastmem_start || host_addr > fastmem_end)
+	const uptr offset = host_addr - vtlbdata.fastmem_base;
+	if (!vtlbdata.fastmem_base || offset >= FASTMEM_AREA_SIZE)
+	{
 		return false;
+	}
 
-	*guest_addr = static_cast<u32>(host_addr - fastmem_start);
+	*guest_addr = static_cast<u32>(offset);
 	return true;
 }
 
-void vtlb_UpdateFastmemProtection(u32 paddr, u32 size, PageProtectionMode prot)
+// The block tracker already resolved the guest address to a host RAM page.
+// Only the first guest page of a coalesced mapping owns the host protection.
+static void ProtectRamAliases(u32 rampage, PageProtectionMode prot)
 {
 	if (!CHECK_FASTMEM)
-		return;
-
-	pxAssert((paddr & VTLB_PAGE_MASK) == 0);
-	pxAssert(size > 0 && (size & VTLB_PAGE_MASK) == 0);
-
-	u32 mainmem_start, mainmem_size;
-	PageProtectionMode old_prot;
-	if (!vtlb_GetMainMemoryOffset(paddr, &mainmem_start, &mainmem_size, &old_prot))
-		return;
-
-	FASTMEM_LOG("UpdateFastmemProtection %08X mmoffset %08X %08X", paddr, mainmem_start, size);
-
-	u32 current_mainmem = mainmem_start;
-	const u32 num_pages = std::min(size, mainmem_size) / VTLB_PAGE_SIZE;
-	for (u32 i = 0; i < num_pages; i++, current_mainmem += VTLB_PAGE_SIZE)
 	{
-		// update virtual mapping mapping
-		auto range = s_fastmem_physical_mapping.equal_range(current_mainmem);
-		for (auto it = range.first; it != range.second; ++it)
-		{
-			FASTMEM_LOG("  valias %08X (size %u)", it->second, VTLB_PAGE_SIZE);
-
-			if (vtlb_IsHostAligned(it->second))
-				HostSys::MemProtect(s_fastmem_area->OffsetPointer(it->second), HostPageSize, prot);
-		}
+		return;
 	}
+
+	s_ram_aliases.ForEach(rampage, [prot](u32 vaddr) {
+		if (vtlb_IsHostCoalesced(vaddr / VTLB_PAGE_SIZE))
+		{
+			HostSys::MemProtect(s_fastmem_area->OffsetPointer(vaddr), HostPageSize, prot);
+		}
+	});
 }
 
 void vtlb_ClearLoadStoreInfo()
 {
 	s_fastmem_backpatch_info.clear();
 	s_fastmem_faulting_pcs.clear();
+	s_fault_candidates.reset();
 }
 
-void vtlb_AddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr)
+static BackpatchSites::iterator FindBackpatchSite(u32 offset)
+{
+	return std::lower_bound(s_fastmem_backpatch_info.begin(), s_fastmem_backpatch_info.end(), offset,
+		[](const LoadstoreBackpatchInfo& site, u32 value) { return site.code_offset < value; });
+}
+
+void vtlb_AddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr, u8 immediate_offset)
 {
 	pxAssert(code_size < std::numeric_limits<u8>::max());
 
-	auto iter = s_fastmem_backpatch_info.find(code_address);
-	if (iter != s_fastmem_backpatch_info.end())
-		s_fastmem_backpatch_info.erase(iter);
+	const uptr offset = code_address - reinterpret_cast<uptr>(SysMemory::GetEERec());
+	pxAssert(offset < HostMemoryMap::EErecSize);
+	pxAssert((gpr_bitmask | fpr_bitmask) <= 0xffffu);
+	pxAssert(address_register < 16 && data_register < 16);
+	pxAssert(immediate_offset < 32 && immediate_offset < code_size);
+	const LoadstoreBackpatchInfo info{static_cast<u32>(offset), guest_pc,
+		static_cast<u16>(gpr_bitmask), static_cast<u16>(fpr_bitmask),
+		static_cast<u8>(code_size), address_register, data_register, size_in_bits, is_signed, is_load, is_fpr, immediate_offset};
 
-	LoadstoreBackpatchInfo info{guest_pc, gpr_bitmask, fpr_bitmask, static_cast<u8>(code_size), address_register, data_register, size_in_bits, is_signed, is_load, is_fpr};
-	s_fastmem_backpatch_info.emplace(code_address, info);
+	// Emission normally advances through the EE code buffer. Append without
+	// allocating a hash node for every guest load and store.
+	BackpatchSites& sites = s_fastmem_backpatch_info;
+	if (!sites.empty() && sites.back().code_offset >= info.code_offset) [[unlikely]]
+	{
+		const BackpatchSites::iterator existing = FindBackpatchSite(info.code_offset);
+		if (existing->code_offset == info.code_offset)
+		{
+			*existing = info;
+		}
+		else
+		{
+			sites.insert(existing, info);
+		}
+		return;
+	}
+	sites.push_back(info);
 }
 
-bool vtlb_BackpatchLoadStore(uptr code_address, uptr fault_address)
+static bool BackpatchLoadStore(uptr code_address, u32 guest_addr)
 {
-	uptr fastmem_start = (uptr)vtlbdata.fastmem_base;
-	uptr fastmem_end = fastmem_start + 0xFFFFFFFFu;
-	if (fault_address < fastmem_start || fault_address > fastmem_end)
+	const uptr offset = code_address - reinterpret_cast<uptr>(SysMemory::GetEERec());
+	if (offset >= HostMemoryMap::EErecSize)
+	{
 		return false;
-
-	auto iter = s_fastmem_backpatch_info.find(code_address);
-	if (iter == s_fastmem_backpatch_info.end())
+	}
+	const BackpatchSites::iterator site = FindBackpatchSite(static_cast<u32>(offset));
+	if (site == s_fastmem_backpatch_info.end())
+	{
 		return false;
+	}
+	if (site->code_offset != offset)
+	{
+		return false;
+	}
+	if (!site->code_size)
+	{
+		return false;
+	}
 
-	const LoadstoreBackpatchInfo& info = iter->second;
-	const u32 guest_addr = static_cast<u32>(fault_address - fastmem_start);
+	const LoadstoreBackpatchInfo info = *site;
+	site->code_size = 0; // Retire in place without shifting every subsequent site.
 	vtlb_DynBackpatchLoadStore(code_address, info.code_size, info.guest_pc, guest_addr,
 		info.gpr_bitmask, info.fpr_bitmask, info.address_register, info.data_register,
-		info.size_in_bits, info.is_signed, info.is_load, info.is_fpr);
+		info.size_in_bits, info.is_signed, info.is_load, info.is_fpr, info.immediate_offset);
 
 	// queue block for recompilation later
 	Cpu->Clear(info.guest_pc, 1);
 
 	// and store the pc in the faulting list, so that we don't emit another fastmem loadstore
-	s_fastmem_faulting_pcs.insert(info.guest_pc);
-	s_fastmem_backpatch_info.erase(iter);
+	s_fastmem_faulting_pcs.insert_or_assign(info.guest_pc, guest_addr);
+	s_fault_candidates[FaultCandidateIndex(info.guest_pc)] = true;
 	return true;
 }
 
-bool vtlb_IsFaultingPC(u32 guest_pc)
+bool vtlb_IsFaultingPC(u32 guest_pc, u32* fault_address)
 {
-	return (s_fastmem_faulting_pcs.find(guest_pc) != s_fastmem_faulting_pcs.end());
+	if (!s_fault_candidates[FaultCandidateIndex(guest_pc)])
+	{
+		return false;
+	}
+	const std::unordered_map<u32, u32>::const_iterator found = s_fastmem_faulting_pcs.find(guest_pc);
+	if (found == s_fastmem_faulting_pcs.end())
+	{
+		return false;
+	}
+	if (fault_address)
+	{
+		*fault_address = found->second;
+	}
+	return true;
 }
 
 //virtual mappings
@@ -1160,41 +1289,51 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 	verify(0 == (paddr & VTLB_PAGE_MASK));
 	verify(0 == (size & VTLB_PAGE_MASK) && size > 0);
 
-	if (CHECK_FASTMEM)
+	const bool fastmem = CHECK_FASTMEM;
+	const VTLBPhysical unmapped = VTLBPhysical::fromHandler(UnmappedPhyHandler);
+	for (; size; size -= VTLB_PAGE_SIZE, vaddr += VTLB_PAGE_SIZE, paddr += VTLB_PAGE_SIZE)
 	{
-		const u32 num_pages = size / VTLB_PAGE_SIZE;
-		u32 current_vaddr = vaddr;
-		u32 current_paddr = paddr;
-
-		for (u32 i = 0; i < num_pages; i++, current_vaddr += VTLB_PAGE_SIZE, current_paddr += VTLB_PAGE_SIZE)
+		// Resolve once so the host view and virtual table use the same page.
+		const VTLBPhysical physical = paddr < VTLB_PMAP_SZ ? vtlbdata.pmap[paddr >> VTLB_PAGE_BITS] : unmapped;
+		if (fastmem)
 		{
-			u32 hoffset, hsize;
+			u32 offset;
 			PageProtectionMode mode;
-			if (vtlb_GetMainMemoryOffset(current_paddr, &hoffset, &hsize, &mode))
-				vtlb_CreateFastmemMapping(current_vaddr, hoffset, mode);
+			if (!physical.isHandler() && vtlb_GetMainMemoryOffsetFromPtr(physical.raw(), &offset, &mode))
+			{
+				vtlb_CreateFastmemMapping(vaddr, offset, mode);
+			}
 			else
-				vtlb_RemoveFastmemMapping(current_vaddr);
+			{
+				vtlb_RemoveFastmemMapping(vaddr);
+			}
+		}
+
+		const u32 page = vaddr >> VTLB_PAGE_BITS;
+		vtlbdata.vmap[page] = VTLBVirtual(physical, paddr, vaddr);
+		if (vtlbdata.ppmap && !(vaddr & 0x80000000u))
+		{
+			vtlbdata.ppmap[page] = paddr;
 		}
 	}
+}
 
-	while (size > 0)
+// Consecutive pointer pages have a constant host-minus-guest bias.
+// Unmapped handlers similarly encode the same guest and physical address.
+static void FillVirtualPages(u32 vaddr, u32 count, VTLBVirtual entry)
+{
+	const u32 page = vaddr >> VTLB_PAGE_BITS;
+	const u32 first = std::min(count, static_cast<u32>(VTLB_VMAP_ITEMS) - page);
+	std::fill_n(vtlbdata.vmap + page, first, entry);
+	if (first < count)
 	{
-		VTLBVirtual vmv;
-		if (paddr >= VTLB_PMAP_SZ)
-			vmv = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedPhyHandler), paddr, vaddr);
-		else
-			vmv = VTLBVirtual(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS], paddr, vaddr);
-
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
-		if (vtlbdata.ppmap)
+		// A pointer bias changes at the 32-bit guest wrap.
+		const u32 remaining = count - first;
+		if (!entry.isHandler(vaddr))
 		{
-			if (!(vaddr & 0x80000000)) // those address are already physical don't change them
-				vtlbdata.ppmap[vaddr >> VTLB_PAGE_BITS] = paddr & ~VTLB_PAGE_MASK;
+			entry = VTLBVirtual::fromPointer(entry.assumePtr(vaddr) + static_cast<uptr>(first) * VTLB_PAGE_SIZE, 0);
 		}
-
-		vaddr += VTLB_PAGE_SIZE;
-		paddr += VTLB_PAGE_SIZE;
-		size -= VTLB_PAGE_SIZE;
+		std::fill_n(vtlbdata.vmap, remaining, entry);
 	}
 }
 
@@ -1219,14 +1358,7 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 		}
 	}
 
-	uptr bu8 = (uptr)buffer;
-	while (size > 0)
-	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual::fromPointer(bu8, vaddr);
-		vaddr += VTLB_PAGE_SIZE;
-		bu8 += VTLB_PAGE_SIZE;
-		size -= VTLB_PAGE_SIZE;
-	}
+	FillVirtualPages(vaddr, size / VTLB_PAGE_SIZE, VTLBVirtual::fromPointer(reinterpret_cast<uptr>(buffer), vaddr));
 }
 
 void vtlb_VMapUnmap(u32 vaddr, u32 size)
@@ -1236,12 +1368,7 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 
 	vtlb_RemoveFastmemMappings(vaddr, size);
 
-	while (size > 0)
-	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
-		vaddr += VTLB_PAGE_SIZE;
-		size -= VTLB_PAGE_SIZE;
-	}
+	FillVirtualPages(vaddr, size / VTLB_PAGE_SIZE, VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), 0, 0));
 }
 
 // vtlb_Init -- Clears vtlb handlers and memory mappings.
@@ -1271,10 +1398,9 @@ void vtlb_Init()
 	//Setup the initial mappings
 	vtlb_MapHandler(DefaultPhyHandler, 0, VTLB_PMAP_SZ);
 
-	//Set the V space as unmapped
-	vtlb_VMapUnmap(0, (VTLB_VMAP_ITEMS - 1) * VTLB_PAGE_SIZE);
-	//yeah i know, its stupid .. but this code has to be here for now ;p
-	vtlb_VMapUnmap((VTLB_VMAP_ITEMS - 1) * VTLB_PAGE_SIZE, VTLB_PAGE_SIZE);
+	// Use a page count so the full 4 GiB range fits without a split.
+	vtlb_RemoveFastmemMappings();
+	FillVirtualPages(0, VTLB_VMAP_ITEMS, VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), 0, 0));
 
 	// The LUT is only used for 1 game so we allocate it only when the gamefix is enabled (save 4MB)
 	if (EmuConfig.Gamefixes.GoemonTlbHack)
@@ -1293,8 +1419,8 @@ void vtlb_Reset()
 void vtlb_Shutdown()
 {
 	vtlb_RemoveFastmemMappings();
-	s_fastmem_backpatch_info.clear();
-	s_fastmem_faulting_pcs.clear();
+	vtlb_ClearLoadStoreInfo();
+	std::vector<LoadstoreBackpatchInfo>{}.swap(s_fastmem_backpatch_info);
 }
 
 void vtlb_ResetFastmem()
@@ -1302,8 +1428,7 @@ void vtlb_ResetFastmem()
 	DevCon.WriteLn("Resetting fastmem mappings...");
 
 	vtlb_RemoveFastmemMappings();
-	s_fastmem_backpatch_info.clear();
-	s_fastmem_faulting_pcs.clear();
+	vtlb_ClearLoadStoreInfo();
 
 	if (!CHECK_FASTMEM || !CHECK_EEREC || !vtlbdata.vmap)
 		return;
@@ -1320,10 +1445,12 @@ void vtlb_ResetFastmem()
 		}
 
 		// Check if it's a physical mapping to our main memory area.
-		u32 mainmem_offset, mainmem_size;
+		u32 mainmem_offset;
 		PageProtectionMode prot;
-		if (vtlb_GetMainMemoryOffsetFromPtr(vm.assumePtr(vaddr), &mainmem_offset, &mainmem_size, &prot))
+		if (vtlb_GetMainMemoryOffsetFromPtr(vm.assumePtr(vaddr), &mainmem_offset, &prot))
+		{
 			vtlb_CreateFastmemMapping(vaddr, mainmem_offset, prot);
+		}
 	}
 }
 
@@ -1389,7 +1516,8 @@ void vtlb_Core_Free()
 	vtlb_ClearLoadStoreInfo();
 
 	vtlbdata.fastmem_base = 0;
-	FastmemPhysicalPageMappings{}.swap(s_fastmem_physical_mapping);
+	std::vector<LoadstoreBackpatchInfo>{}.swap(s_fastmem_backpatch_info);
+	s_ram_aliases.Release();
 	FastmemVirtualPageMappings{}.swap(s_fastmem_virtual_mapping);
 	s_fastmem_area.reset();
 }
@@ -1434,6 +1562,15 @@ struct vtlb_PageProtectionInfo
 
 alignas(16) static vtlb_PageProtectionInfo m_PageProtectInfo[Ps2MemSize::TotalRam >> HostPageShift];
 
+static vtlb_ProtectionMode GetRamOffsetMode(uptr offset)
+{
+	if (offset >= Ps2MemSize::ExposedRam)
+	{
+		return ProtMode_NotRequired;
+	}
+	return m_PageProtectInfo[offset >> HostPageShift].Mode;
+}
+
 
 // returns:
 //  ProtMode_NotRequired - unchecked block (resides in ROM, thus is integrity is constant)
@@ -1445,15 +1582,8 @@ vtlb_ProtectionMode mmap_GetRamPageInfo(u32 paddr)
 
 	paddr &= ~0xfff;
 
-	uptr ptr = (uptr)PSM(paddr);
-	uptr rampage = ptr - (uptr)eeMem->Main;
-
-	if (!ptr || rampage >= Ps2MemSize::ExposedRam)
-		return ProtMode_NotRequired; //not in ram, no tracking done ...
-
-	rampage >>= HostPageShift;
-
-	return m_PageProtectInfo[rampage].Mode;
+	const uptr ptr = reinterpret_cast<uptr>(PSM(paddr));
+	return GetRamOffsetMode(ptr - reinterpret_cast<uptr>(eeMem->Main));
 }
 
 // paddr - physically mapped PS2 address
@@ -1463,8 +1593,12 @@ void mmap_MarkCountedRamPage(u32 paddr)
 
 	paddr &= ~HostPageMask;
 
-	uptr ptr = (uptr)PSM(paddr);
-	int rampage = (ptr - (uptr)eeMem->Main) >> HostPageShift;
+	const uptr offset = reinterpret_cast<uptr>(PSM(paddr)) - reinterpret_cast<uptr>(eeMem->Main);
+	if (offset >= Ps2MemSize::ExposedRam)
+	{
+		return;
+	}
+	const u32 rampage = static_cast<u32>(offset >> HostPageShift);
 
 	// Important: Update the ReverseRamMap here because TLB changes could alter the paddr
 	// mapping into eeMem->Main.
@@ -1481,7 +1615,7 @@ void mmap_MarkCountedRamPage(u32 paddr)
 
 	m_PageProtectInfo[rampage].Mode = ProtMode_Write;
 	HostSys::MemProtect(&eeMem->Main[rampage << HostPageShift], HostPageSize, PageAccess_ReadOnly());
-	vtlb_UpdateFastmemProtection(rampage << HostPageShift, HostPageSize, PageAccess_ReadOnly());
+	ProtectRamAliases(rampage, PageAccess_ReadOnly());
 }
 
 // offset - offset of address relative to psM.
@@ -1491,7 +1625,7 @@ static PCSX2_FORCE_INLINE void mmap_ClearCpuBlock(uint offset)
 {
 	pxAssert(eeMem);
 
-	int rampage = offset >> HostPageShift;
+	const u32 rampage = offset >> HostPageShift;
 
 	// Assertion: This function should never be run on a block that's already under
 	// manual protection.  Indicates a logic error in the recompiler or protection code.
@@ -1499,9 +1633,10 @@ static PCSX2_FORCE_INLINE void mmap_ClearCpuBlock(uint offset)
 		"Attempted to clear a block that is already under manual protection.");
 
 	HostSys::MemProtect(&eeMem->Main[rampage << HostPageShift], HostPageSize, PageAccess_ReadWrite());
-	vtlb_UpdateFastmemProtection(rampage << HostPageShift, HostPageSize, PageAccess_ReadWrite());
+	ProtectRamAliases(rampage, PageAccess_ReadWrite());
 	m_PageProtectInfo[rampage].Mode = ProtMode_Manual;
-	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, HostPageSize);
+	// Clear takes guest instructions, while protection covers one page in bytes.
+	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, HostPageSize / sizeof(u32));
 }
 
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)
@@ -1514,9 +1649,9 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		// this was inside the fastmem area. check if it's a code page
 		// fprintf(stderr, "Fault on fastmem %p vaddr %08X\n", info.addr, vaddr);
 
-		uptr ptr = (uptr)PSM(vaddr);
-		uptr offset = (ptr - (uptr)eeMem->Main);
-		if (ptr && m_PageProtectInfo[offset >> HostPageShift].Mode == ProtMode_Write)
+		const uptr ptr = reinterpret_cast<uptr>(PSM(vaddr));
+		const uptr offset = ptr - reinterpret_cast<uptr>(eeMem->Main);
+		if (GetRamOffsetMode(offset) == ProtMode_Write)
 		{
 			// fprintf(stderr, "Not backpatching code write at %08X\n", vaddr);
 			mmap_ClearCpuBlock(offset);
@@ -1524,9 +1659,7 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		}
 		else
 		{
-			// fprintf(stderr, "Trying backpatching vaddr %08X\n", vaddr);
-			return vtlb_BackpatchLoadStore(reinterpret_cast<uptr>(exception_pc),
-					   reinterpret_cast<uptr>(fault_address)) ?
+			return BackpatchLoadStore(reinterpret_cast<uptr>(exception_pc), vaddr) ?
 			           HandlerResult::ContinueExecution :
 			           HandlerResult::ExecuteNextHandler;
 		}
@@ -1549,9 +1682,22 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 //  (this function is called by default from the eerecReset).
 void mmap_ResetBlockTracking()
 {
-	//DbgCon.WriteLn( "vtlb/mmap: Block Tracking reset..." );
-	std::memset(m_PageProtectInfo, 0, sizeof(m_PageProtectInfo));
 	if (eeMem)
+	{
 		HostSys::MemProtect(eeMem->Main, Ps2MemSize::ExposedRam, PageAccess_ReadWrite());
-	vtlb_UpdateFastmemProtection(0, Ps2MemSize::ExposedRam, PageAccess_ReadWrite());
+	}
+
+	// Manual and untouched pages already have writable aliases.
+	if (CHECK_FASTMEM && s_ram_aliases.HasStorage())
+	{
+		const u32 pages = Ps2MemSize::ExposedRam >> HostPageShift;
+		for (u32 page = 0; page < pages; ++page)
+		{
+			if (m_PageProtectInfo[page].Mode == ProtMode_Write)
+			{
+				ProtectRamAliases(page, PageAccess_ReadWrite());
+			}
+		}
+	}
+	std::memset(m_PageProtectInfo, 0, sizeof(m_PageProtectInfo));
 }

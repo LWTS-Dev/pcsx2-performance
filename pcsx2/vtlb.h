@@ -4,6 +4,7 @@
 #pragma once
 
 #include <bit>
+#include <optional>
 
 #include "MemoryTypes.h"
 
@@ -124,13 +125,11 @@ extern void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 sz);
 extern void vtlb_VMapUnmap(u32 vaddr, u32 sz);
 extern bool vtlb_ResolveFastmemMapping(uptr* addr);
 extern bool vtlb_GetGuestAddress(uptr host_addr, u32* guest_addr);
-extern void vtlb_UpdateFastmemProtection(u32 paddr, u32 size, PageProtectionMode prot);
-extern bool vtlb_BackpatchLoadStore(uptr code_address, uptr fault_address);
 
 extern void vtlb_ClearLoadStoreInfo();
-extern void vtlb_AddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr);
-extern void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, u32 guest_addr, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr);
-extern bool vtlb_IsFaultingPC(u32 guest_pc);
+extern void vtlb_AddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr, u8 immediate_offset = 0);
+extern void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, u32 guest_addr, u32 gpr_bitmask, u32 fpr_bitmask, u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr, u8 immediate_offset);
+extern bool vtlb_IsFaultingPC(u32 guest_pc, u32* fault_address = nullptr);
 
 //Memory functions
 
@@ -162,7 +161,8 @@ extern int vtlb_DynGenReadNonQuad_Const(u32 bits, bool sign, bool xmm, u32 addr_
 extern int vtlb_DynGenReadQuad(u32 bits, int addr_reg, vtlb_ReadRegAllocCallback dest_reg_alloc = nullptr);
 extern int vtlb_DynGenReadQuad_Const(u32 bits, u32 addr_const, vtlb_ReadRegAllocCallback dest_reg_alloc = nullptr);
 
-extern void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg);
+extern void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg, std::optional<s32> immediate = std::nullopt);
+extern bool vtlb_TryWriteImmediate(u32 bits, u32 address, s64 value);
 extern void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value_reg);
 
 extern void vtlb_DynGenDispatchers();

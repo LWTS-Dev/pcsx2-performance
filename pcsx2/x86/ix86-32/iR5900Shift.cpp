@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "GS/MultiISA.h"
 #include "R5900OpcodeTables.h"
 #include "x86/iR5900.h"
 
@@ -80,17 +81,33 @@ namespace R5900::Dynarec::OpcodeImpl
 		g_cpuConstRegs[MIPS_Rd].SD[0] = (s32)(g_cpuConstRegs[MIPS_Rt].UL[0] << MIPS_Sa);
 	}
 
+	static void recSignExtendTtoD(int info)
+	{
+		if (static_cast<u32>(info) & PROCESS_EE_T)
+		{
+			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_T));
+		}
+		else
+		{
+			xMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
+		}
+	}
+
 	static void recSLLs_(int info, int sa)
 	{
-		// TODO: Use BMI
 		pxAssert(!(info & PROCESS_EE_XMM));
 
-		recMoveTtoD(info);
-		if (sa != 0)
+		if (sa == 0)
 		{
-			xSHL(xRegister32(EEREC_D), sa);
+			recSignExtendTtoD(info);
+			return;
 		}
+
+		recMoveTtoD(info);
+		xSHL(xRegister32(EEREC_D), sa);
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		// MOVSX preserves ZF. Only a nonzero shift updates it.
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	static void recSLL_(int info)
@@ -110,12 +127,16 @@ namespace R5900::Dynarec::OpcodeImpl
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
 
-		recMoveTtoD(info);
-		if (sa != 0)
+		if (sa == 0)
 		{
-			xSHR(xRegister32(EEREC_D), sa);
+			recSignExtendTtoD(info);
+			return;
 		}
-		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+
+		recMoveTtoD(info);
+		xSHR(xRegister32(EEREC_D), sa);
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
+		// A nonzero logical right shift clears bit 31 and the upper word.
 	}
 
 	static void recSRL_(int info)
@@ -135,12 +156,13 @@ namespace R5900::Dynarec::OpcodeImpl
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
 
-		recMoveTtoD(info);
+		// Extending before the arithmetic shift also folds a memory source.
+		recSignExtendTtoD(info);
 		if (sa != 0)
 		{
-			xSAR(xRegister32(EEREC_D), sa);
+			xSAR(xRegister64(EEREC_D), sa);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
-		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
 	}
 
 	static void recSRA_(int info)
@@ -164,6 +186,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (sa != 0)
 		{
 			xSHL(xRegister64(EEREC_D), sa);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -188,6 +211,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (sa != 0)
 		{
 			xSHR(xRegister64(EEREC_D), sa);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -212,6 +236,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (sa != 0)
 		{
 			xSAR(xRegister64(EEREC_D), sa);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -270,18 +295,61 @@ namespace R5900::Dynarec::OpcodeImpl
 	{
 		pxAssert(MIPS_Rs != 0);
 		recMoveSToRCX(info);
-		xMOV(xRegister32(EEREC_D), g_cpuConstRegs[MIPS_Rt].UL[0]);
+		const u32 value = g_cpuConstRegs[MIPS_Rt].UL[0];
+		xMOV(xRegister32(EEREC_D), value);
 		shift(xRegister32(EEREC_D), cl);
-		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		if (&shift == &xSHL || (value & 0x80000000u))
+		{
+			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		}
+	}
+
+	// BMI2 encodes the count in VEX.vvvv and the value in r/m. The emitter
+	// takes encoding order, so pass the count before the value. Both operands
+	// are read before Rd is written, including when Rd aliases Rs or Rt.
+	template <typename Reg>
+	static void EmitVariableShift(int info, const xImpl_Group2& shift)
+	{
+		static constexpr xImplBMI_RVM shlx{0x66, 0x38, 0xF7};
+		static constexpr xImplBMI_RVM shrx{0xF2, 0x38, 0xF7};
+		static constexpr xImplBMI_RVM sarx{0xF3, 0x38, 0xF7};
+		const xImplBMI_RVM& emit = &shift == &xSHL ? shlx : (&shift == &xSHR ? shrx : sarx);
+		const bool count_in_reg = (static_cast<u32>(info) & PROCESS_EE_S) != 0;
+		if (!count_in_reg)
+		{
+			recMoveSToRCX(info);
+		}
+
+		const Reg count(count_in_reg ? EEREC_S : ecx.GetId());
+		const Reg dest(EEREC_D);
+		if (static_cast<u32>(info) & PROCESS_EE_T)
+		{
+			emit(dest, count, Reg(EEREC_T));
+		}
+		else if constexpr (std::is_same_v<Reg, xRegister64>)
+		{
+			emit(dest, count, ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]]);
+		}
+		else
+		{
+			emit(dest, count, ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
+		}
 	}
 
 	static void recShiftV(int info, const xImpl_Group2& shift)
 	{
 		pxAssert(MIPS_Rs != 0);
 
-		recMoveSToRCX(info);
-		recMoveTtoD(info);
-		shift(xRegister32(EEREC_D), cl);
+		if (g_cpu.hasBMI2)
+		{
+			EmitVariableShift<xRegister32>(info, shift);
+		}
+		else
+		{
+			recMoveSToRCX(info);
+			recMoveTtoD(info);
+			shift(xRegister32(EEREC_D), cl);
+		}
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
 	}
 
@@ -296,6 +364,11 @@ namespace R5900::Dynarec::OpcodeImpl
 	static void recDShiftV(int info, const xImpl_Group2& shift)
 	{
 		pxAssert(MIPS_Rs != 0);
+		if (g_cpu.hasBMI2)
+		{
+			EmitVariableShift<xRegister64>(info, shift);
+			return;
+		}
 		recMoveSToRCX(info);
 		recMoveTtoD64(info);
 		shift(xRegister64(EEREC_D), cl);

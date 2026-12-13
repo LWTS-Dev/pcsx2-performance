@@ -413,8 +413,6 @@ enum EE_EventType : u8
 
 extern void CPU_INT(EE_EventType n, s32 ecycle);
 extern void CPU_SET_DMASTALL(EE_EventType n, bool set);
-extern uint intcInterrupt();
-extern uint dmacInterrupt();
 
 extern void cpuReset();
 extern void cpuException(u32 code, u32 bd);

@@ -10,6 +10,8 @@
 #include "common/Console.h"
 #include "common/emitter/x86emitter.h"
 
+#include <bit>
+
 using namespace x86Emitter;
 
 // yay sloppy crap needed until we can remove dependency on this hippopotamic
@@ -28,70 +30,79 @@ void _initX86regs()
 	g_x86checknext = 0;
 }
 
+static u32 AllocatableRegisterMask(u32 mode)
+{
+	static_assert(iREGCNT_GPR == 16);
+	// Scratch, stack and ABI arguments cannot hold persistent guest values.
+	u32 reserved = 0x7u | (1u << rsp.GetId()) | (1u << arg1reg.GetId()) | (1u << arg2reg.GetId());
+	// Non-fastmem dispatch uses the third argument in place of the RAM base.
+	reserved |= 1u << (CHECK_FASTMEM ? RFASTMEMBASE.GetId() : arg3reg.GetId());
+	if (xGetTextPtr())
+	{
+		reserved |= 1u << RTEXTPTR.GetId();
+	}
+#ifdef ENABLE_VTUNE
+	reserved |= 1u << rbp.GetId();
+#endif
+	if (mode & MODE_COP2)
+	{
+		reserved |= mVUReservedCOP2Mask();
+	}
+	return 0xffffu & ~reserved;
+}
+
 int _getFreeX86reg(int mode)
 {
-	int tempi = -1;
-	u32 bestcount = 0x10000;
-
-	for (uint i = 0; i < iREGCNT_GPR; i++)
+	// Visit only allocatable registers in the original round-robin order.
+	// Keep the fallback mask in physical order for deterministic eviction.
+	const u32 allowed = AllocatableRegisterMask(static_cast<u32>(mode));
+	u32 candidates = std::rotr(static_cast<u16>(allowed), static_cast<int>(g_x86checknext));
+	u32 spill = 0;
+	for (; candidates; candidates &= candidates - 1u)
 	{
-		const int reg = (g_x86checknext + i) % iREGCNT_GPR;
-		if (x86regs[reg].inuse || !_isAllocatableX86reg(reg))
-			continue;
-
-		if ((mode & MODE_CALLEESAVED) && xRegister32::IsCallerSaved(reg))
-			continue;
-
-		if ((mode & MODE_COP2) && mVUIsReservedCOP2(reg))
-			continue;
-
-		if (x86regs[reg].inuse == 0)
+		const u32 reg = (g_x86checknext + static_cast<u32>(std::countr_zero(candidates))) % iREGCNT_GPR;
+		if (static_cast<u32>(mode) & MODE_CALLEESAVED)
 		{
-			g_x86checknext = (reg + 1) % iREGCNT_GPR;
-			return reg;
-		}
-	}
-
-	for (uint i = 0; i < iREGCNT_GPR; i++)
-	{
-		if (!_isAllocatableX86reg(i))
-			continue;
-
-		if ((mode & MODE_CALLEESAVED) && xRegister32::IsCallerSaved(i))
-			continue;
-
-		if ((mode & MODE_COP2) && mVUIsReservedCOP2(i))
-			continue;
-
-		// should have checked inuse in the previous loop.
-		pxAssert(x86regs[i].inuse);
-
-		if (x86regs[i].needed)
-			continue;
-
-		if (x86regs[i].type != X86TYPE_TEMP)
-		{
-
-			if (x86regs[i].counter < bestcount)
+			if (xRegister32::IsCallerSaved(reg))
 			{
-				tempi = static_cast<int>(i);
-				bestcount = x86regs[i].counter;
+				continue;
 			}
-			continue;
 		}
-
-		_freeX86reg(i);
-		return i;
+		if (!x86regs[reg].inuse)
+		{
+			g_x86checknext = (reg + 1u) % iREGCNT_GPR;
+			return static_cast<int>(reg);
+		}
+		if (!x86regs[reg].needed)
+		{
+			spill |= 1u << reg;
+		}
 	}
 
-	if (tempi != -1)
+	int victim = -1;
+	u32 oldest = 0x10000u;
+	for (; spill; spill &= spill - 1u)
 	{
-		_freeX86reg(tempi);
-		return tempi;
+		const int reg = std::countr_zero(spill);
+		if (x86regs[reg].type == X86TYPE_TEMP)
+		{
+			victim = reg;
+			break;
+		}
+		if (x86regs[reg].counter < oldest)
+		{
+			victim = reg;
+			oldest = x86regs[reg].counter;
+		}
 	}
 
-	pxFailRel("x86 register allocation error");
-	return -1;
+	if (victim < 0)
+	{
+		pxFailRel("x86 register allocation error");
+		return -1;
+	}
+	_freeX86reg(victim);
+	return victim;
 }
 
 void _flushConstReg(int reg)
@@ -105,75 +116,85 @@ void _flushConstReg(int reg)
 	}
 }
 
+static u32 FlushSharedConstants(u32 pending)
+{
+	// Group common values so one materialization serves multiple stores.
+	u32 zeros = 0;
+	u32 ones = 0;
+	for (u32 bits = pending; bits; bits &= bits - 1)
+	{
+		const int i = std::countr_zero(bits);
+		if (g_cpuConstRegs[i].SD[0] == 0)
+		{
+			zeros |= 1u << i;
+			continue;
+		}
+		if (g_cpuConstRegs[i].SD[0] == -1)
+		{
+			ones |= 1u << i;
+		}
+	}
+
+	if (std::has_single_bit(zeros))
+	{
+		zeros = 0;
+	}
+	if (std::has_single_bit(ones))
+	{
+		ones = 0;
+	}
+	if (zeros)
+	{
+		// A branch can consume the preceding result flags across this flush.
+		xMOV(eax, 0, true);
+		for (u32 bits = zeros; bits; bits &= bits - 1)
+		{
+			xMOV(ptr64[&cpuRegs.GPR.r[std::countr_zero(bits)].UD[0]], rax);
+		}
+	}
+	if (ones)
+	{
+		if (zeros)
+		{
+			xNOT(rax);
+		}
+		else
+		{
+			xMOV(rax, -1);
+		}
+		for (u32 bits = ones; bits; bits &= bits - 1)
+		{
+			xMOV(ptr64[&cpuRegs.GPR.r[std::countr_zero(bits)].UD[0]], rax);
+		}
+	}
+
+	return pending & ~(zeros | ones);
+}
+
 void _flushConstRegs(bool delete_const)
 {
-	int zero_reg_count = 0;
-	int minusone_reg_count = 0;
-	for (u32 i = 0; i < 32; i++)
+	if (!EE_CONST_PROP)
 	{
-		if (!GPR_IS_CONST1(i) || g_cpuFlushedConstReg & (1u << i))
-			continue;
-
-		if (g_cpuConstRegs[i].SD[0] == 0)
-			zero_reg_count++;
-		else if (g_cpuConstRegs[i].SD[0] == -1)
-			minusone_reg_count++;
+		return;
 	}
-
-	// if we have more than one of zero/minus-one, precompute
-	bool rax_is_zero = false;
-	if (zero_reg_count > 1)
+	const u32 pending = g_cpuHasConstReg & ~g_cpuFlushedConstReg;
+	if (!pending)
 	{
-		xXOR(eax, eax);
-		for (u32 i = 0; i < 32; i++)
-		{
-			if (!GPR_IS_CONST1(i) || g_cpuFlushedConstReg & (1u << i))
-				continue;
-
-			if (g_cpuConstRegs[i].SD[0] == 0)
-			{
-				xMOV(ptr64[&cpuRegs.GPR.r[i].UD[0]], rax);
-				g_cpuFlushedConstReg |= 1u << i;
-				if (delete_const)
-					g_cpuHasConstReg &= ~(1u << i);
-			}
-		}
-		rax_is_zero = true;
+		return;
 	}
-	if (minusone_reg_count > 1)
+	const u32 individual = std::has_single_bit(pending) ? pending : FlushSharedConstants(pending);
+	for (u32 bits = individual; bits; bits &= bits - 1)
 	{
-		if (!rax_is_zero)
-			xMOV(rax, -1);
-		else
-			xNOT(rax);
-
-		for (u32 i = 0; i < 32; i++)
-		{
-			if (!GPR_IS_CONST1(i) || g_cpuFlushedConstReg & (1u << i))
-				continue;
-
-			if (g_cpuConstRegs[i].SD[0] == -1)
-			{
-				xMOV(ptr64[&cpuRegs.GPR.r[i].UD[0]], rax);
-				g_cpuFlushedConstReg |= 1u << i;
-				if (delete_const)
-					g_cpuHasConstReg &= ~(1u << i);
-			}
-		}
-	}
-
-	// and whatever's left over..
-	for (u32 i = 0; i < 32; i++)
-	{
-		if (!GPR_IS_CONST1(i) || g_cpuFlushedConstReg & (1u << i))
-			continue;
-
+		const int i = std::countr_zero(bits);
 		xWriteImm64ToMem(&cpuRegs.GPR.r[i].UD[0], rax, g_cpuConstRegs[i].UD[0]);
-		g_cpuFlushedConstReg |= 1u << i;
-		if (delete_const)
-			g_cpuHasConstReg &= ~(1u << i);
+	}
+	g_cpuFlushedConstReg |= pending;
+	if (delete_const)
+	{
+		g_cpuHasConstReg &= ~pending;
 	}
 }
+
 
 void _validateRegs()
 {
@@ -222,13 +243,14 @@ int _allocX86reg(int type, int reg, int mode)
 		pxAssertMsg(reg >= 0 && reg < 34, "Register index out of bounds.");
 	}
 
-	int hostXMMreg = (type == X86TYPE_GPR) ? _checkXMMreg(XMMTYPE_GPRREG, reg, 0) : -1;
 	if (type != X86TYPE_TEMP)
 	{
 		for (int i = 0; i < static_cast<int>(iREGCNT_GPR); i++)
 		{
 			if (!x86regs[i].inuse || x86regs[i].type != type || x86regs[i].reg != reg)
+			{
 				continue;
+			}
 
 			pxAssert(type != X86TYPE_GPR || !GPR_IS_CONST1(reg) || (GPR_IS_CONST1(reg) && g_cpuFlushedConstReg & (1u << reg)));
 
@@ -248,6 +270,7 @@ int _allocX86reg(int type, int reg, int mode)
 						GPR_DEL_CONST(reg);
 					}
 
+					const int hostXMMreg = _checkXMMreg(XMMTYPE_GPRREG, reg, 0);
 					if (hostXMMreg >= 0)
 					{
 						// ensure upper bits get written
@@ -284,6 +307,8 @@ int _allocX86reg(int type, int reg, int mode)
 		}
 	}
 
+	// Only a miss needs to import a vector lane on a read.
+	const int hostXMMreg = (type == X86TYPE_GPR) ? _checkXMMreg(XMMTYPE_GPRREG, reg, 0) : -1;
 	const int regnum = _getFreeX86reg(mode);
 	xRegister64 new_reg(regnum);
 	x86regs[regnum].type = type;

@@ -15,6 +15,8 @@
 #include "CDVD/Ps1CD.h"
 #include "CDVD/CDVD.h"
 
+#include <bit>
+
 using namespace R3000A;
 
 R3000Acpu* psxCpu;
@@ -64,9 +66,8 @@ void psxException(u32 code, u32 bd)
 {
 	//	PSXCPU_LOG("psxException %x: %x, %x", code, psxHu32(0x1070), psxHu32(0x1074));
 	//Console.WriteLn("!! psxException %x: %x, %x", code, psxHu32(0x1070), psxHu32(0x1074));
-	// Set the Cause
-	psxRegs.CP0.n.Cause &= ~0x7f;
-	psxRegs.CP0.n.Cause |= code;
+	// BD describes this exception only. Preserve the pending IRQ bits.
+	psxRegs.CP0.n.Cause = (psxRegs.CP0.n.Cause & ~0x8000007fu) | code;
 
 	// Set the EPC & PC
 	if (bd)
@@ -121,10 +122,18 @@ PCSX2_FORCE_INLINE int psxTestCycle(u64 startCycle, s32 delta)
 
 PCSX2_FORCE_INLINE int psxRemainingCycles(IopEventId n)
 {
-	if (psxRegs.interrupt & (1 << n))
-		return ((psxRegs.cycle - psxRegs.sCycle[n]) + psxRegs.eCycle[n]);
-	else
+	if (!(psxRegs.interrupt & (1u << n)))
+	{
 		return 0;
+	}
+	if (psxRegs.eCycle[n] <= 0)
+	{
+		return 0;
+	}
+
+	// A pending sector may already be due before its callback is dispatched.
+	const u64 elapsed = psxRegs.cycle - psxRegs.sCycle[n];
+	return elapsed < static_cast<u32>(psxRegs.eCycle[n]) ? psxRegs.eCycle[n] - static_cast<s32>(elapsed) : 0;
 }
 
 PCSX2_FORCE_INLINE void PSX_INT(IopEventId n, s32 ecycle)
@@ -139,14 +148,19 @@ PCSX2_FORCE_INLINE void PSX_INT(IopEventId n, s32 ecycle)
 	psxRegs.eCycle[n] = ecycle;
 
 	psxSetNextBranchDelta(ecycle);
-	const float mutiplier = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
-	const s32 iopDelta = (psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier;
-
-	if (psxRegs.iopCycleEE < iopDelta)
+	// Match psxSetNextBranch's signed cycle comparison. An overdue branch
+	// must not wrap into a large positive delay before clock conversion.
+	const s32 cycles = static_cast<s32>(psxRegs.iopNextEventCycle - psxRegs.cycle);
+	s64 eeCycles = static_cast<s64>(cycles) * 8;
+	if (PSXCLK != PS2CLK / 8u)
 	{
-		// The EE called this int, so inform it to branch as needed:
-
-		cpuSetNextEventDelta(iopDelta - psxRegs.iopCycleEE);
+		const float ratio = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
+		eeCycles = static_cast<s64>(static_cast<float>(cycles) * ratio);
+	}
+	const s64 remaining = eeCycles - psxRegs.iopCycleEE;
+	if (remaining > 0 && remaining < INT32_MAX)
+	{
+		cpuSetNextEventDelta(static_cast<s32>(remaining));
 	}
 }
 
@@ -182,12 +196,60 @@ static PCSX2_FORCE_INLINE void Sio0TestEvent(IopEventId n)
 	}
 }
 
-static PCSX2_FORCE_INLINE void _psxTestInterrupts()
+static PCSX2_FORCE_INLINE bool ScheduleFutureIopEvents(u32 events)
 {
-	IopTestEvent(IopEvt_SIF0, sif0Interrupt); // SIF0
-	IopTestEvent(IopEvt_SIF1, sif1Interrupt); // SIF1
-	IopTestEvent(IopEvt_SIF2, sif2Interrupt); // SIF2
-	Sio0TestEvent(IopEvt_SIO);
+	// A pending disc or peripheral event often spans many IOP slices.
+	// Keep the ordered dispatch below for due events, as callbacks can
+	// schedule or cancel other interrupts in the same pass.
+	constexpr u32 disc_pair = (1u << IopEvt_CdvdSectorReady) | (1u << IopEvt_CdvdRead);
+	if (events == disc_pair)
+	{
+		// A sector can become ready well before its DMA read. Preserve
+		// ready-before-read ordering, including cancellation by the callback.
+		const u64 ready = psxRegs.sCycle[IopEvt_CdvdSectorReady];
+		const s32 ready_delay = psxRegs.eCycle[IopEvt_CdvdSectorReady];
+		const u64 read = psxRegs.sCycle[IopEvt_CdvdRead];
+		const s32 read_delay = psxRegs.eCycle[IopEvt_CdvdRead];
+		const bool pending = !psxTestCycle(ready, ready_delay) && !psxTestCycle(read, read_delay);
+		if (pending)
+		{
+			psxSetNextBranch(ready, ready_delay);
+			psxSetNextBranch(read, read_delay);
+			return true;
+		}
+		return false;
+	}
+	if (std::has_single_bit(events) && events <= (1u << IopEvt_USB))
+	{
+		const u32 index = std::countr_zero(events);
+		const u64 start = psxRegs.sCycle[index];
+		const s32 delay = psxRegs.eCycle[index];
+		if (!psxTestCycle(start, delay))
+		{
+			psxSetNextBranch(start, delay);
+			return true;
+		}
+	}
+	return false;
+}
+
+static PCSX2_FORCE_INLINE void DispatchIopEvents()
+{
+	const u32 events = psxRegs.interrupt;
+	if (ScheduleFutureIopEvents(events))
+	{
+		return;
+	}
+
+	iopEventTestIsActive = true;
+	constexpr u32 interfaces = (1u << IopEvt_SIF0) | (1u << IopEvt_SIF1) | (1u << IopEvt_SIF2) | (1u << IopEvt_SIO);
+	if (events & interfaces)
+	{
+		IopTestEvent(IopEvt_SIF0, sif0Interrupt);
+		IopTestEvent(IopEvt_SIF1, sif1Interrupt);
+		IopTestEvent(IopEvt_SIF2, sif2Interrupt);
+		Sio0TestEvent(IopEvt_SIO);
+	}
 	IopTestEvent(IopEvt_CdvdSectorReady, cdvdSectorReady);
 	IopTestEvent(IopEvt_CdvdRead, cdvdReadInterrupt);
 
@@ -205,6 +267,7 @@ static PCSX2_FORCE_INLINE void _psxTestInterrupts()
 		IopTestEvent(IopEvt_DEV9, dev9Interrupt);
 		IopTestEvent(IopEvt_USB, usbInterrupt);
 	}
+	iopEventTestIsActive = false;
 }
 
 PCSX2_RELEASE_INLINE void iopEventTest()
@@ -226,19 +289,27 @@ PCSX2_RELEASE_INLINE void iopEventTest()
 
 	if (psxRegs.interrupt)
 	{
-		iopEventTestIsActive = true;
-		_psxTestInterrupts();
-		iopEventTestIsActive = false;
+		DispatchIopEvents();
 	}
 
-	if ((psxHu32(HW_ICTRL) != 0) && ((psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)) != 0))
+	// The interrupt controller drives IP2. A higher enabled interrupt
+	// mask cannot substitute for IM2 or for the current interrupt enable.
+	constexpr u32 controller_enable = 0x401u;
+	if ((psxRegs.CP0.n.Status & controller_enable) != controller_enable)
 	{
-		if ((psxRegs.CP0.n.Status & 0xFE01) >= 0x401)
-		{
-			PSXCPU_LOG("Interrupt: %x  %x", psxHu32(HW_ISTAT), psxHu32(HW_IMASK));
-			psxException(0, 0);
-			iopEventAction = true;
-		}
+		return;
+	}
+	if (psxHu32(HW_ICTRL) == 0)
+	{
+		return;
+	}
+	const u32 pending = psxHu32(HW_ISTAT);
+	const u32 enabled = psxHu32(HW_IMASK);
+	if (pending & enabled)
+	{
+		PSXCPU_LOG("Interrupt: %x  %x", pending, enabled);
+		psxException(0, 0);
+		iopEventAction = true;
 	}
 }
 

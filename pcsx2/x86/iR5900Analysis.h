@@ -8,6 +8,13 @@
 
 namespace R5900
 {
+	// Integer stores, including unaligned merges, can touch DMA control.
+	// SQ can also feed VIF0 directly. Keep both COP2 passes in agreement.
+	constexpr bool CanStartVU0Transfer(u32 opcode)
+	{
+		return (opcode >= 050 && opcode <= 056) || opcode == 037 || opcode == 071 || opcode == 077;
+	}
+
 	class AnalysisPass
 	{
 	public:
@@ -40,24 +47,23 @@ namespace R5900
 
 		void CommitStatusFlag();
 		void CommitMACFlag();
-		void CommitClipFlag();
+		void TrackMacroFlags(EEINST* inst, bool sticky_required);
 		void CommitAllFlags();
 
-		bool m_status_denormalized = false;
 		EEINST* m_last_status_write = nullptr;
 		EEINST* m_last_mac_write = nullptr;
-		EEINST* m_last_clip_write = nullptr;
-
-		u32 m_cfc2_pc = 0;
 	};
 
 	class COP2MicroFinishPass final : public AnalysisPass
 	{
 	public:
-		COP2MicroFinishPass();
+		explicit COP2MicroFinishPass(bool interlocked);
 		~COP2MicroFinishPass();
 
 		void Run(u32 start, u32 end, EEINST* inst_cache) override;
+
+	private:
+		const bool m_interlocked;
 	};
 } // namespace R5900
 

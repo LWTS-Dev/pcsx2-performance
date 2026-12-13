@@ -61,6 +61,30 @@ alignas(16) extern const u32 g_maxvals[4];
 
 extern bool g_recompilingDelaySlot;
 
+// Valid only at the exact emission boundary after a comparison. The
+// architectural result is still written for delay slots and both exits.
+struct EECompareFlags
+{
+	const u8* end;
+	const EEINST* instruction;
+	u32 guest;
+	x86Emitter::JccComparisonType nonzero;
+};
+inline EECompareFlags g_eeCompareFlags{};
+
+inline void RecordEECompare(u32 guest, x86Emitter::JccComparisonType nonzero)
+{
+	g_eeCompareFlags = {x86Ptr, g_pCurInstInfo, guest, nonzero};
+}
+
+// Normal instructions advance pc before emission. A delay slot advances it afterwards.
+inline u32 GetLoadStorePC()
+{
+	return g_recompilingDelaySlot ? pc : pc - 4;
+}
+
+bool IsPlainDmaChannelRead(u32 address, u32 bits);
+
 // Used for generating backpatch thunks for fastmem.
 u8* recBeginThunk();
 u8* recEndThunk();
@@ -115,7 +139,7 @@ inline void GPR_DEL_CONST(u32 reg)
 }
 
 // finds where the GPR is stored and moves lower 32 bits to EAX
-void _eeMoveGPRtoR(const x86Emitter::xRegister32& to, int fromgpr, bool allow_preload = true);
+void _eeMoveGPRtoR(const x86Emitter::xRegister32& to, int fromgpr, bool allow_preload = true, s16 offset = 0);
 void _eeMoveGPRtoR(const x86Emitter::xRegister64& to, int fromgpr, bool allow_preload = true);
 void _eeMoveGPRtoM(uptr to, int fromgpr); // 32-bit only
 

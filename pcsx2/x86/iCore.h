@@ -107,7 +107,6 @@ struct _x86regs
 
 extern _x86regs x86regs[iREGCNT_GPR], s_saveX86regs[iREGCNT_GPR];
 
-bool _isAllocatableX86reg(int x86reg);
 void _initX86regs();
 int _getFreeX86reg(int mode);
 int _allocX86reg(int type, int reg, int mode);
@@ -126,7 +125,7 @@ void _validateRegs();
 void _writebackX86Reg(int x86reg);
 
 void mVUFreeCOP2GPR(int hostreg);
-bool mVUIsReservedCOP2(int hostreg);
+u32 mVUReservedCOP2Mask();
 
 ////////////////////////////////////////////////////////////////////////////////
 //   XMM (128-bit) Register Allocation Tools
@@ -208,8 +207,11 @@ void _flushXMMregs();
 #define EEINST_XMM 0x20U // var will be used in xmm ops
 #define EEINST_USED 0x40U
 
-#define EEINST_COP2_DENORMALIZE_STATUS_FLAG 0x100U
-#define EEINST_COP2_NORMALIZE_STATUS_FLAG 0x200U
+#define EEINST_COP2_FMAC_RESUME 0x04U
+#define EEINST_COP2_FMAC_CONTINUES 0x10U
+#define EEINST_COP2_FOLLOWING_FINISH 0x80U
+#define EEINST_COP2_STATUS_READ_AHEAD 0x100U
+#define EEINST_COP2_FMAC_PAIR 0x200U
 #define EEINST_COP2_STATUS_FLAG 0x400U
 #define EEINST_COP2_MAC_FLAG 0x800U
 #define EEINST_COP2_CLIP_FLAG 0x1000U

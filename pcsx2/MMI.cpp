@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include <bit>
+#include <cstring>
 
 #include "Common.h"
 #include "common/BitUtils.h"
@@ -1523,60 +1524,17 @@ namespace R5900
 
 				//int saZero = 0;
 				void QFSRV()
-				{ // JayteeMaster: changed a bit to avoid screw up
-					GPR_reg Rd;
+				{
 					if (!MIPS_Rd)
 					{
 						return;
 					}
 
-					u32 const sa_amt = cpuRegs.sa << 3u;
-					if (sa_amt == 0)
-					{
-						cpuRegs.GPR.r[MIPS_Rd].UD[0] = cpuRegs.GPR.r[MIPS_Rt].UD[0];
-						cpuRegs.GPR.r[MIPS_Rd].UD[1] = cpuRegs.GPR.r[MIPS_Rt].UD[1];
-						//saZero++;
-						//if( saZero >= 388800 )
-						//Console.WriteLn( "SA Is Zero, Bitch: %d zeros and counting.", saZero );
-					}
-					else
-					{
-						//Console.WriteLn( "SA Properly Valued at: %d (after %d zeros)", sa_amt, saZero );
-						//saZero = 0;
-						if (sa_amt < 64)
-						{
-							/*
-			cpuRegs.GPR.r[_Rd_].UD[0] = cpuRegs.GPR.r[_Rt_].UD[0] >> sa_amt;
-			cpuRegs.GPR.r[_Rd_].UD[1] = cpuRegs.GPR.r[_Rt_].UD[1] >> sa_amt;
-			cpuRegs.GPR.r[_Rd_].UD[0]|= cpuRegs.GPR.r[_Rt_].UD[1] << (64 - sa_amt);
-			cpuRegs.GPR.r[_Rd_].UD[1]|= cpuRegs.GPR.r[_Rs_].UD[0] << (64 - sa_amt);
-			*/
-							Rd.UD[0] = cpuRegs.GPR.r[MIPS_Rt].UD[0] >> sa_amt;
-							Rd.UD[1] = cpuRegs.GPR.r[MIPS_Rt].UD[1] >> sa_amt;
-							Rd.UD[0] |= cpuRegs.GPR.r[MIPS_Rt].UD[1] << (64 - sa_amt);
-							Rd.UD[1] |= cpuRegs.GPR.r[MIPS_Rs].UD[0] << (64 - sa_amt);
-							cpuRegs.GPR.r[MIPS_Rd] = Rd;
-						}
-						else
-						{
-							/*
-			cpuRegs.GPR.r[_Rd_].UD[0] = cpuRegs.GPR.r[_Rt_].UD[1] >> (sa_amt - 64);
-			cpuRegs.GPR.r[_Rd_].UD[1] = cpuRegs.GPR.r[_Rs_].UD[0] >> (sa_amt - 64);
-			cpuRegs.GPR.r[_Rd_].UD[0]|= cpuRegs.GPR.r[_Rs_].UD[0] << (128 - sa_amt);
-			cpuRegs.GPR.r[_Rd_].UD[1]|= cpuRegs.GPR.r[_Rs_].UD[1] << (128 - sa_amt);
-			*/
-							Rd.UD[0] = cpuRegs.GPR.r[MIPS_Rt].UD[1] >> (sa_amt - 64);
-							Rd.UD[1] = cpuRegs.GPR.r[MIPS_Rs].UD[0] >> (sa_amt - 64);
-							if (sa_amt != 64)
-							{
-								// A 64 bit shift is equivalent to a 0 bit shift because value is masked
-								// on 6 bits
-								Rd.UD[0] |= cpuRegs.GPR.r[MIPS_Rs].UD[0] << (128u - sa_amt);
-								Rd.UD[1] |= cpuRegs.GPR.r[MIPS_Rs].UD[1] << (128u - sa_amt);
-							}
-							cpuRegs.GPR.r[MIPS_Rd] = Rd;
-						}
-					}
+					// Snapshot the inputs first because Rd may alias either one.
+					static_assert(sizeof(GPR_reg) == 16);
+					const GPR_reg pair[2] = {cpuRegs.GPR.r[MIPS_Rt], cpuRegs.GPR.r[MIPS_Rs]};
+					const u32 offset = cpuRegs.sa & 15u;
+					std::memcpy(&cpuRegs.GPR.r[MIPS_Rd], reinterpret_cast<const u8*>(&pair) + offset, sizeof(GPR_reg));
 				}
 
 				//********END OF MMI1 OPCODES***********************************

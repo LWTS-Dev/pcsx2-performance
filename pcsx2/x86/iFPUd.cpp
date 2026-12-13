@@ -366,36 +366,34 @@ namespace R5900
 						xMOVD(ecx, xRegisterSSE(tempd)); //receives regd
 						xMOVD(eax, xRegisterSSE(tempt)); //receives regt
 
-						//mask the exponents
+						// Extract the eight exponent bits below the sign.
 						xSHR(ecx, 23);
 						xSHR(eax, 23);
-						xAND(ecx, 0xff);
-						xAND(eax, 0xff);
+						xMOVZX(ecx, cl);
+						xMOVZX(eax, al);
 
-						xSUB(ecx, eax); //tempecx = exponent difference
-						xCMP(ecx, 25);
-						j8Ptr[0] = JGE8(0);
-						xCMP(ecx, 0);
+						xSUB(ecx, eax); // Branch directly on the signed exponent difference.
 						j8Ptr[1] = JG8(0);
 						j8Ptr[2] = JE8(0);
 						xCMP(ecx, -25);
 						j8Ptr[3] = JLE8(0);
 
 						//diff = -24 .. -1 , expd < expt
-						xNEG(ecx);
-						xDEC(ecx);
+						xNOT(ecx); // -difference - 1
 						xMOV(eax, 0xffffffff);
 						xSHL(eax, cl); //temp2 = 0xffffffff << tempecx
 						xMOVDZX(xRegisterSSE(xmmtemp), eax);
 						xAND.PS(xRegisterSSE(tempd), xRegisterSSE(xmmtemp));
 						j8Ptr[4] = JMP8(0);
 
-						x86SetJ8(j8Ptr[0]);
+						x86SetJ8(j8Ptr[1]);
+						xCMP(ecx, 25);
+						j8Ptr[0] = JL8(0);
 						//diff = 25 .. 255 , expt < expd
 						xAND.PS(xRegisterSSE(tempt), ptr[s_const.neg]);
 						j8Ptr[5] = JMP8(0);
 
-						x86SetJ8(j8Ptr[1]);
+						x86SetJ8(j8Ptr[0]);
 						//diff = 1 .. 24, expt < expd
 						xDEC(ecx);
 						xMOV(eax, 0xffffffff);
@@ -847,7 +845,15 @@ namespace R5900
 					void recMOV_S_xmm(int info)
 					{
 						EE::Profiler.EmitOp(eeOpcode::MOV_F);
-						GET_S(EEREC_D);
+						if (!(static_cast<u32>(info) & PROCESS_EE_S))
+						{
+							xMOVSSZX(xRegisterSSE(EEREC_D), ptr[&fpuRegs.fpr[_Fs_]]);
+							return;
+						}
+						if (EEREC_D != EEREC_S)
+						{
+							xMOVAPS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
+						}
 					}
 
 					FPURECOMPILE_CONSTCODE(MOV_S, XMMINFO_WRITED | XMMINFO_READS);

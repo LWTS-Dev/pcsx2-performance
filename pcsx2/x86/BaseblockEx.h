@@ -4,7 +4,8 @@
 #pragma once
 
 #include <cstring>
-#include <map>
+#include <unordered_map>
+#include <vector>
 
 #include "common/Assertions.h"
 
@@ -46,7 +47,7 @@ class BaseBlockArray
 		BASEBLOCKEX* newMem = new BASEBLOCKEX[size];
 		if (blocks)
 		{
-			memcpy(newMem, blocks, _Reserved * sizeof(BASEBLOCKEX));
+			std::memcpy(newMem, blocks, _Size * sizeof(BASEBLOCKEX));
 			delete[] blocks;
 		}
 		blocks = newMem;
@@ -76,38 +77,35 @@ public:
 
 	BASEBLOCKEX* insert(u32 startpc, uptr fnptr)
 	{
-		if (_Size + 1 >= _Reserved)
+		if (_Size >= _Reserved)
 		{
 			reserve(_Reserved + 0x2000); // some games requires even more!
 		}
 
-		// Insert the the new BASEBLOCKEX by startpc order
-		int imin = 0, imax = _Size, imid;
-
-		while (imin < imax)
+		// Sequential compilation can append without searching or moving entries.
+		s32 index = _Size;
+		if (_Size > 0 && startpc < blocks[_Size - 1].startpc)
 		{
-			imid = (imin + imax) >> 1;
-
-			if (blocks[imid].startpc > startpc)
-				imax = imid;
-			else
-				imin = imid + 1;
+			index = 0;
+			s32 end = _Size - 1;
+			while (index < end)
+			{
+				const s32 mid = index + ((end - index) >> 1);
+				if (blocks[mid].startpc > startpc)
+				{
+					end = mid;
+				}
+				else
+				{
+					index = mid + 1;
+				}
+			}
+			std::memmove(blocks + index + 1, blocks + index, (_Size - index) * sizeof(BASEBLOCKEX));
 		}
 
-		pxAssert(imin == _Size || blocks[imin].startpc > startpc);
-
-		if (imin < _Size)
-		{
-			// make a hole for a new block.
-			memmove(blocks + imin + 1, blocks + imin, (_Size - imin) * sizeof(BASEBLOCKEX));
-		}
-
-		memset((blocks + imin), 0, sizeof(BASEBLOCKEX));
-		blocks[imin].startpc = startpc;
-		blocks[imin].fnptr = fnptr;
-
-		_Size++;
-		return &blocks[imin];
+		blocks[index] = {fnptr, startpc, 0, 0};
+		++_Size;
+		return &blocks[index];
 	}
 
 	PCSX2_FORCE_INLINE BASEBLOCKEX& operator[](int idx) const
@@ -141,10 +139,23 @@ public:
 class BaseBlocks
 {
 protected:
-	typedef std::multimap<u32, uptr>::iterator linkiter_t;
+	// Incoming jumps only need exact target lookup. Indices survive vector growth.
+	struct IncomingJump
+	{
+		s32* displacement;
+		u32 previous;
+	};
 
-	// switch to a hash map later?
-	std::multimap<u32, uptr> links;
+	struct JumpTarget
+	{
+		uptr entry = 0;
+		u32 head = 0;
+	};
+
+	using TargetMap = std::unordered_map<u32, JumpTarget>;
+	TargetMap link_heads;
+	std::vector<IncomingJump> links;
+	void Relink(u32 pc, uptr target);
 	uptr recompiler;
 	BaseBlockArray blocks;
 
@@ -196,10 +207,7 @@ public:
 		{
 			pxAssert(idx <= last);
 
-			//u32 startpc = blocks[idx].startpc;
-			std::pair<linkiter_t, linkiter_t> range = links.equal_range(blocks[idx].startpc);
-			for (linkiter_t i = range.first; i != range.second; ++i)
-				*(u32*)i->second = recompiler - (i->second + 4);
+			Relink(blocks[idx].startpc, recompiler);
 
 			if (IsDevBuild)
 			{
@@ -222,6 +230,7 @@ public:
 	PCSX2_FORCE_INLINE void Reset()
 	{
 		blocks.clear();
+		link_heads.clear();
 		links.clear();
 	}
 };

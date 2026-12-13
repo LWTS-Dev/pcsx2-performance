@@ -92,7 +92,13 @@ void iopMemReset()
 	// but leaving it in for reference (air)
 	//for (i=0; i<0x0008; i++) psxMemWLUT[i + 0xbfc0] = (uptr)&psR[i << 16];
 
-	std::memset(iopMem, 0, sizeof(*iopMem));
+	// Preserve the guard after the last mapped byte for unaligned loads.
+	static u32 previous_ram = Ps2MemSize::IopRam;
+	const u32 clear_size = std::max(previous_ram, Ps2MemSize::ExposedIopRam);
+	previous_ram = Ps2MemSize::ExposedIopRam;
+	std::memset(iopMem->Main, 0, clear_size + PageAlignmentSize);
+	constexpr size_t tail = offsetof(IopVM_MemoryAllocMess, P);
+	std::memset(reinterpret_cast<u8*>(iopMem) + tail, 0, sizeof(*iopMem) - tail);
 }
 
 u8 iopMemRead8(u32 mem)

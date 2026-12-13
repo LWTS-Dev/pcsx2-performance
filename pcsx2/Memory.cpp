@@ -389,7 +389,7 @@ void memMapVUmicro()
 	//  prior to accessing VU memory directly).
 
 	// The VU0 mapping actually repeats 4 times across the mapped range, but we don't bother
-	// to manually mirror it here because the indirect memory handler for it (see vuMicroRead*
+	// to manually mirror it here because the indirect memory handler for it (see VuMemoryHandler
 	// functions below) automatically mask and wrap the address for us.
 
 	vtlb_MapHandler(vu0_micro_mem, 0x11000000, 0x00004000);
@@ -398,13 +398,8 @@ void memMapVUmicro()
 	// VU0/VU1 memory (data)
 	// VU0 is 4k, mirrored 4 times across a 16k area.
 	vtlb_MapBlock(VU0.Mem, 0x11004000, 0x00004000, 0x1000);
-	// Note: In order for the below conditional to work correctly
-	// support needs to be coded to reset the memMappings when MTVU is
-	// turned off/on. For now we just always use the vu data handlers...
-	if (1 || THREAD_VU1)
-		vtlb_MapHandler(vu1_data_mem, 0x1100c000, 0x00004000);
-	else
-		vtlb_MapBlock(VU1.Mem, 0x1100c000, 0x00004000);
+	// MTVU can change without rebuilding the mapping. Dispatch through the handler.
+	vtlb_MapHandler(vu1_data_mem, 0x1100c000, 0x00004000);
 }
 
 void memMapPhy()
@@ -789,270 +784,102 @@ static void TAKES_R128 _ext_memWrite128(u32 mem, r128 value)
 #define vtlb_RegisterHandlerTempl1(nam, t) vtlb_RegisterHandler(nam##Read8<t>, nam##Read16<t>, nam##Read32<t>, nam##Read64<t>, nam##Read128<t>, \
 	nam##Write8<t>, nam##Write16<t>, nam##Write32<t>, nam##Write64<t>, nam##Write128<t>)
 
-typedef void ClearFunc_t(u32 addr, u32 qwc);
-
-template <int vunum>
-static PCSX2_FORCE_INLINE void ClearVuFunc(u32 addr, u32 size)
+// VU0 repeats every 4 KiB. Split accesses at the end of the physical
+// array before forming a pointer into the next mirror.
+template <int Index, bool Micro>
+struct VuMemoryHandler
 {
-	if (vunum)
-		CpuVU1->Clear(addr, size);
-	else
-		CpuVU0->Clear(addr, size);
-}
+	static constexpr u32 Capacity = Index ? 0x4000 : 0x1000;
 
-// VU Micro Memory Reads...
-template <int vunum>
-static mem8_t vuMicroRead8(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return vu->Micro[addr];
-}
-template <int vunum>
-static mem16_t vuMicroRead16(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u16*)&vu->Micro[addr];
-}
-template <int vunum>
-static mem32_t vuMicroRead32(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u32*)&vu->Micro[addr];
-}
-template <int vunum>
-static mem64_t vuMicroRead64(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u64*)&vu->Micro[addr];
-}
-template <int vunum>
-static RETURNS_R128 vuMicroRead128(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-
-	return r128_load(&vu->Micro[addr]);
-}
-
-// Profiled VU writes: Happen very infrequently, with exception of BIOS initialization (at most twice per
-//   frame in-game, and usually none at all after BIOS), so cpu clears aren't much of a big deal.
-template <int vunum>
-static void vuMicroWrite8(u32 addr, mem8_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
+	template <typename T>
+	static T Read(u32 addr)
 	{
-		vu1Thread.WriteMicroMem(addr, &data, sizeof(u8));
-		return;
-	}
-	if (vu->Micro[addr] != data)
-	{ // Clear before writing new data
-		ClearVuFunc<vunum>(addr, 8); //(clearing 8 bytes because an instruction is 8 bytes) (cottonvibes)
-		vu->Micro[addr] = data;
-	}
-}
-template <int vunum>
-static void vuMicroWrite16(u32 addr, mem16_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
+		if (Index && THREAD_VU1)
+		{
+			vu1Thread.WaitVU();
+		}
 
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteMicroMem(addr, &data, sizeof(u16));
-		return;
-	}
-	if (*(u16*)&vu->Micro[addr] != data)
-	{
-		ClearVuFunc<vunum>(addr, 8);
-		*(u16*)&vu->Micro[addr] = data;
-	}
-}
-template <int vunum>
-static void vuMicroWrite32(u32 addr, mem32_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteMicroMem(addr, &data, sizeof(u32));
-		return;
-	}
-	if (*(u32*)&vu->Micro[addr] != data)
-	{
-		ClearVuFunc<vunum>(addr, 8);
-		*(u32*)&vu->Micro[addr] = data;
-	}
-}
-template <int vunum>
-static void vuMicroWrite64(u32 addr, mem64_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteMicroMem(addr, &data, sizeof(u64));
-		return;
+		const VURegs& vu = Index ? VU1 : VU0;
+		const u8* const memory = Micro ? vu.Micro : vu.Mem;
+		addr &= Capacity - 1;
+		T result;
+		if (addr <= Capacity - sizeof(T)) [[likely]]
+		{
+			std::memcpy(&result, memory + addr, sizeof(T));
+		}
+		else
+		{
+			const u32 first = Capacity - addr;
+			std::memcpy(&result, memory + addr, first);
+			std::memcpy(reinterpret_cast<u8*>(&result) + first, memory, sizeof(T) - first);
+		}
+		return result;
 	}
 
-	if (*(u64*)&vu->Micro[addr] != data)
+	template <typename T>
+	static void Write(u32 addr, T data)
 	{
-		ClearVuFunc<vunum>(addr, 8);
-		*(u64*)&vu->Micro[addr] = data;
-	}
-}
-template <int vunum>
-static void TAKES_R128 vuMicroWrite128(u32 addr, r128 data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
+		addr &= Capacity - 1;
+		if constexpr (Index == 1)
+		{
+			if (THREAD_VU1)
+			{
+				if constexpr (Micro)
+				{
+					vu1Thread.WriteMicroMem(addr, &data, sizeof(T));
+				}
+				else
+				{
+					vu1Thread.WriteDataMem(addr, &data, sizeof(T));
+				}
+				return;
+			}
+		}
 
-	const u128 udata = r128_to_u128(data);
+		VURegs& vu = Index ? VU1 : VU0;
+		if constexpr (Micro)
+		{
+			BaseVUmicroCPU* const cpu = Index ? CpuVU1 : CpuVU0;
+			if (addr > Capacity - sizeof(T)) [[unlikely]]
+			{
+				cpu->WriteMicroProgram(addr, &data, sizeof(T));
+				return;
+			}
+			if (std::memcmp(vu.Micro + addr, &data, sizeof(T)) != 0)
+			{
+				const u32 start = addr & ~7u;
+				cpu->Clear(start, ((addr + static_cast<u32>(sizeof(T)) + 7) & ~7u) - start);
+				std::memcpy(vu.Micro + addr, &data, sizeof(T));
+			}
+		}
+		else if (addr <= Capacity - sizeof(T)) [[likely]]
+		{
+			std::memcpy(vu.Mem + addr, &data, sizeof(T));
+		}
+		else
+		{
+			const u32 first = Capacity - addr;
+			std::memcpy(vu.Mem + addr, &data, first);
+			std::memcpy(vu.Mem, reinterpret_cast<const u8*>(&data) + first, sizeof(T) - first);
+		}
+	}
 
-	if (vunum && THREAD_VU1)
+	static RETURNS_R128 Read128(u32 addr)
 	{
-		vu1Thread.WriteMicroMem(addr, &udata, sizeof(u128));
-		return;
+		return Read<r128>(addr);
 	}
-	if ((u128&)vu->Micro[addr] != udata)
-	{
-		ClearVuFunc<vunum>(addr, 16);
-		r128_store_unaligned(&vu->Micro[addr], data);
-	}
-}
 
-// VU Data Memory Reads...
-template <int vunum>
-static mem8_t vuDataRead8(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return vu->Mem[addr];
-}
-template <int vunum>
-static mem16_t vuDataRead16(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u16*)&vu->Mem[addr];
-}
-template <int vunum>
-static mem32_t vuDataRead32(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u32*)&vu->Mem[addr];
-}
-template <int vunum>
-static mem64_t vuDataRead64(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return *(u64*)&vu->Mem[addr];
-}
-template <int vunum>
-static RETURNS_R128 vuDataRead128(u32 addr)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-		vu1Thread.WaitVU();
-	return r128_load(&vu->Mem[addr]);
-}
+	static void TAKES_R128 Write128(u32 addr, r128 data)
+	{
+		Write(addr, data);
+	}
 
-// VU Data Memory Writes...
-template <int vunum>
-static void vuDataWrite8(u32 addr, mem8_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
+	static vtlbHandler Register()
 	{
-		vu1Thread.WriteDataMem(addr, &data, sizeof(u8));
-		return;
+		return vtlb_RegisterHandler(Read<mem8_t>, Read<mem16_t>, Read<mem32_t>, Read<mem64_t>, Read128,
+			Write<mem8_t>, Write<mem16_t>, Write<mem32_t>, Write<mem64_t>, Write128);
 	}
-	vu->Mem[addr] = data;
-}
-template <int vunum>
-static void vuDataWrite16(u32 addr, mem16_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteDataMem(addr, &data, sizeof(u16));
-		return;
-	}
-	*(u16*)&vu->Mem[addr] = data;
-}
-template <int vunum>
-static void vuDataWrite32(u32 addr, mem32_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteDataMem(addr, &data, sizeof(u32));
-		return;
-	}
-	*(u32*)&vu->Mem[addr] = data;
-}
-template <int vunum>
-static void vuDataWrite64(u32 addr, mem64_t data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-	{
-		vu1Thread.WriteDataMem(addr, &data, sizeof(u64));
-		return;
-	}
-	*(u64*)&vu->Mem[addr] = data;
-}
-template <int vunum>
-static void TAKES_R128 vuDataWrite128(u32 addr, r128 data)
-{
-	VURegs* vu = vunum ? &VU1 : &VU0;
-	addr &= vunum ? 0x3fff : 0xfff;
-	if (vunum && THREAD_VU1)
-	{
-		alignas(16) const u128 udata = r128_to_u128(data);
-		vu1Thread.WriteDataMem(addr, &udata, sizeof(u128));
-		return;
-	}
-	r128_store_unaligned(&vu->Mem[addr], data);
-}
-
+};
 
 void memSetPageAddr(u32 vaddr, u32 paddr)
 {
@@ -1143,9 +970,9 @@ void memReset()
 	iop_memory = vtlb_RegisterHandlerTempl1(_ext_mem, 9);
 
 	// Dynarec versions of VUs
-	vu0_micro_mem = vtlb_RegisterHandlerTempl1(vuMicro, 0);
-	vu1_micro_mem = vtlb_RegisterHandlerTempl1(vuMicro, 1);
-	vu1_data_mem = (1 || THREAD_VU1) ? vtlb_RegisterHandlerTempl1(vuData, 1) : 0;
+	vu0_micro_mem = VuMemoryHandler<0, true>::Register();
+	vu1_micro_mem = VuMemoryHandler<1, true>::Register();
+	vu1_data_mem = VuMemoryHandler<1, false>::Register();
 
 	//////////////////////////////////////////////////////////////////////////////////////////
 	// IOP's "secret" Hardware Register mapping, accessible from the EE (and meant for use
@@ -1238,8 +1065,14 @@ void memReset()
 
 	s_dve_regs[0x7e] = 0x1C; // Status register. 0x1C seems to be the value it's expecting for everything being OK.
 
-	// BIOS is included in eeMem, so it needs to be copied after zeroing.
-	std::memset(eeMem, 0, sizeof(*eeMem));
+	// The expansion is unmapped in standard mode. Clear it when exposed
+	// and once on shrink, before another title can reuse this allocation.
+	static u32 previous_ram = Ps2MemSize::MainRam;
+	const u32 clear_size = std::max(previous_ram, Ps2MemSize::ExposedRam);
+	previous_ram = Ps2MemSize::ExposedRam;
+	std::memset(eeMem->Main, 0, clear_size);
+	constexpr size_t tail = offsetof(EEVM_MemoryAllocMess, Scratch);
+	std::memset(reinterpret_cast<u8*>(eeMem) + tail, 0, sizeof(*eeMem) - tail);
 	CopyBIOSToMemory();
 }
 

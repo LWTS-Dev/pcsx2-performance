@@ -3,6 +3,8 @@
 
 #include "Common.h"
 
+#include <bit>
+
 #include "common/Path.h"
 #include "common/StringUtil.h"
 #include "ps2/BiosTools.h"
@@ -332,15 +334,60 @@ static PCSX2_FORCE_INLINE void TESTINT(u8 n, void (*callback)())
 
 // [TODO] move this function to Dmac.cpp, and remove most of the DMAC-related headers from
 // being included into R5900.cpp.
-static PCSX2_FORCE_INLINE bool cpuTestInterrupts()
-{
+// Only DMA channels with completion callbacks may request another instant pass.
+static constexpr u32 DMA_COMPLETION_MASK = (1u << (DMAC_MFIFO_GIF + 1)) - 1u;
 
-	if (!dmacRegs.ctrl.DMAE || (psHu8(DMAC_ENABLER + 2) & 1))
+// Publish deadlines only after checking the entire group. A due
+// callback may cancel or replace a later event in the same scan.
+template <EE_EventType... Channels>
+static PCSX2_FORCE_INLINE bool ScheduleFutureChannels()
+{
+	const bool due = (cpuTestCycle(cpuRegs.sCycle[Channels], static_cast<s32>(cpuRegs.eCycle[Channels])) || ...);
+	if (due)
 	{
-		//Console.Write("DMAC Disabled or suspended");
 		return false;
 	}
+	(cpuSetNextEvent(cpuRegs.sCycle[Channels], static_cast<s32>(cpuRegs.eCycle[Channels])), ...);
+	return true;
+}
 
+static PCSX2_FORCE_INLINE bool ScheduleFutureDma(u32 events)
+{
+	if (std::has_single_bit(events))
+	{
+		const u32 index = std::countr_zero(events);
+		const u64 start = cpuRegs.sCycle[index];
+		const s32 delay = static_cast<s32>(cpuRegs.eCycle[index]);
+		if (cpuTestCycle(start, delay))
+		{
+			return false;
+		}
+		cpuSetNextEvent(start, delay);
+		return true;
+	}
+
+	constexpr u32 vif = 1u << DMAC_VIF1;
+	constexpr u32 gif = 1u << DMAC_GIF;
+	constexpr u32 vu = 1u << VU_MTVU_BUSY;
+	switch (events)
+	{
+		case vif | gif:
+			return ScheduleFutureChannels<DMAC_VIF1, DMAC_GIF>();
+		case vu | vif:
+			return ScheduleFutureChannels<VU_MTVU_BUSY, DMAC_VIF1>();
+		case vu | gif:
+			return ScheduleFutureChannels<VU_MTVU_BUSY, DMAC_GIF>();
+		case vu | vif | gif:
+			return ScheduleFutureChannels<VU_MTVU_BUSY, DMAC_VIF1, DMAC_GIF>();
+		case (1u << DMAC_MFIFO_VIF) | (1u << DMAC_MFIFO_GIF):
+			return ScheduleFutureChannels<DMAC_MFIFO_VIF, DMAC_MFIFO_GIF>();
+		default:
+			return false;
+	}
+}
+
+static PCSX2_FORCE_INLINE void DispatchDmaEvents()
+{
 	eeRunInterruptScan = INT_RUNNING;
 
 	while (eeRunInterruptScan == INT_RUNNING)
@@ -356,8 +403,12 @@ static PCSX2_FORCE_INLINE bool cpuTestInterrupts()
 		// The following ints are rarely called.  Encasing them in a conditional
 		// as follows helps speed up most games.
 
-		if (cpuRegs.interrupt & ((1 << DMAC_VIF0) | (1 << DMAC_FROM_IPU) | (1 << DMAC_TO_IPU) | (1 << DMAC_FROM_SPR) | (1 << DMAC_TO_SPR) | (1 << DMAC_MFIFO_VIF) | (1 << DMAC_MFIFO_GIF) | (1 << VIF_VU0_FINISH) | (1 << VIF_VU1_FINISH) | (1 << IPU_PROCESS)))
+		constexpr u32 secondary_events = (1u << DMAC_SIF2) | (1u << DMAC_VIF0) | (1u << DMAC_FROM_IPU) |
+		                                 (1u << DMAC_TO_IPU) | (1u << DMAC_FROM_SPR) | (1u << DMAC_TO_SPR) | (1u << DMAC_MFIFO_VIF) |
+		                                 (1u << DMAC_MFIFO_GIF) | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH) | (1u << IPU_PROCESS);
+		if (cpuRegs.interrupt & secondary_events)
 		{
+			TESTINT(DMAC_SIF2, EEsif2Interrupt);
 			TESTINT(DMAC_VIF0, vif0Interrupt);
 
 			TESTINT(DMAC_FROM_IPU, ipu0Interrupt);
@@ -385,15 +436,35 @@ static PCSX2_FORCE_INLINE bool cpuTestInterrupts()
 	}
 
 	eeRunInterruptScan = INT_NOT_RUNNING;
+}
 
-	if ((cpuRegs.interrupt & 0x1FFFFu) & ~cpuRegs.dmastall)
-	{
-		return true;
-	}
-	else
+static PCSX2_FORCE_INLINE bool cpuTestInterrupts()
+{
+	const bool suspended = !dmacRegs.ctrl.DMAE || (psHu32(DMAC_ENABLER) & DMAC_SUSPEND_MASK);
+	if (suspended)
 	{
 		return false;
 	}
+
+	// Future completions need only a deadline update. Keep the full ordered
+	// scan whenever a callback could run and change another channel.
+	constexpr u32 callbacks = DMA_COMPLETION_MASK | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH) |
+	                          (1u << IPU_PROCESS) | (1u << VU_MTVU_BUSY);
+	const u32 events = cpuRegs.interrupt & callbacks;
+	if (!events)
+	{
+		return false;
+	}
+
+	const bool deferred = !CHECK_INSTANTDMAHACK && ScheduleFutureDma(events);
+	if (deferred)
+	{
+		return (events & DMA_COMPLETION_MASK & ~cpuRegs.dmastall) != 0;
+	}
+
+	DispatchDmaEvents();
+
+	return (cpuRegs.interrupt & DMA_COMPLETION_MASK & ~cpuRegs.dmastall) != 0;
 }
 
 static PCSX2_FORCE_INLINE void cpuTestTIMR()
@@ -406,8 +477,9 @@ static PCSX2_FORCE_INLINE void cpuTestTIMR()
 	// A proper fix would schedule the TIMR to trigger at a specific cycle anytime
 	// the Count or Compare registers are modified.
 
-	if ((cpuRegs.CP0.n.Status.val & 0x8000) &&
-		cpuRegs.CP0.n.Count >= cpuRegs.CP0.n.Compare && cpuRegs.CP0.n.Count < cpuRegs.CP0.n.Compare + 1000)
+	// Measure the existing interrupt window modulo 2^32. Compare + 1000
+	// wraps near the end of the counter and would suppress the entire window.
+	if ((cpuRegs.CP0.n.Status.val & 0x8000) && (cpuRegs.CP0.n.Count - cpuRegs.CP0.n.Compare) < 1000u)
 	{
 		Console.WriteLn(Color_Magenta, "timr intr: %x, %x", cpuRegs.CP0.n.Count, cpuRegs.CP0.n.Compare);
 		cpuException(0x808000, cpuRegs.branch);
@@ -439,6 +511,103 @@ static bool cpuIntsEnabled(int Interrupt)
 
 // Shared portion of the branch test, called from both the Interpreter
 // and the recompiler.  (moved here to help alleviate redundant code)
+static PCSX2_FORCE_INLINE void SyncActiveVectorUnits()
+{
+	if (VU0.VI[REG_VPU_STAT].UL & 1u)
+	{
+		CpuVU0->ExecuteBlock();
+	}
+
+	// Threaded VU1 can publish interrupts after the running bit clears.
+	if (THREAD_VU1)
+	{
+		vu1Thread.Get_MTVUChanges();
+	}
+	else
+	{
+		if (VU0.VI[REG_VPU_STAT].UL & 0x100u)
+		{
+			CpuVU1->ExecuteBlock();
+		}
+	}
+}
+
+static PCSX2_FORCE_INLINE void ScheduleIopEvent()
+{
+	if (psxRegs.iopNextEventCycle < psxRegs.cycle)
+	{
+		cpuSetNextEventDelta(48);
+		return;
+	}
+
+	const u64 cycles = psxRegs.iopNextEventCycle - psxRegs.cycle;
+	// The normal PS2 ratio is exactly eight even beyond this event window.
+	// A horizon beyond INT32_MAX IOP ticks cannot affect the current EE slice.
+	if (PSXCLK == PS2CLK / 8u)
+	{
+		if (cycles > INT32_MAX)
+		{
+			return;
+		}
+		const s64 remaining = static_cast<s64>(cycles * 8u) - EEsCycle;
+		if (remaining <= 0)
+		{
+			cpuSetNextEventDelta(48);
+			return;
+		}
+		if (remaining < static_cast<s64>(INT32_MAX))
+		{
+			cpuSetNextEventDelta(static_cast<s32>(remaining));
+		}
+		return;
+	}
+
+	// PS1 mode has a fractional ratio.
+	const float ratio = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
+	const float remaining = static_cast<float>(cycles) * ratio - static_cast<float>(EEsCycle);
+	if (remaining < 1.0f)
+	{
+		cpuSetNextEventDelta(48);
+		return;
+	}
+	if (remaining < static_cast<float>(INT32_MAX))
+	{
+		cpuSetNextEventDelta(static_cast<s32>(remaining));
+	}
+}
+
+static PCSX2_FORCE_INLINE u32 PendingDmaInterrupts()
+{
+	// D_STAT packs channel flags below their masks. Bus errors are unmaskable.
+	const u32 status = psHu32(DMAC_STAT);
+	return status & ((status >> 16u) | 0x8000u);
+}
+
+static PCSX2_FORCE_INLINE u32 PendingCpuInterrupts()
+{
+	u32 mask = 0;
+	const u32 status = psHu32(INTC_STAT);
+	const u32 pending = status & psHu32(INTC_MASK);
+	if (pending)
+	{
+		HW_LOG("intcInterrupt %x", pending);
+		// Latch even when COP0 masks delivery of the exception.
+		if (status & 2u)
+		{
+			counters[0].hold = rcntRcount(0);
+			counters[1].hold = rcntRcount(1);
+		}
+		mask = 0x400u;
+	}
+	const u32 dma = PendingDmaInterrupts();
+	if (dma && dmacRegs.ctrl.DMAE && !(psHu32(DMAC_ENABLER) & DMAC_SUSPEND_MASK))
+	{
+		DMA_LOG("dmacInterrupt %x", dma);
+		mask |= 0x800u;
+	}
+	return mask;
+}
+
 PCSX2_FORCE_INLINE void cpuEventTest_Shared()
 {
 	eeEventTestIsActive = true;
@@ -449,7 +618,7 @@ PCSX2_FORCE_INLINE void cpuEventTest_Shared()
 	// cycles (fixes Grandia II [PAL], which does a spin loop on a vsync and expects to
 	// be able to read the value before the exception handler clears it).
 
-	const uint mask = intcInterrupt() | dmacInterrupt();
+	const u32 mask = PendingCpuInterrupts();
 	if (cpuIntsEnabled(mask))
 	{
 		cpuException(mask, cpuRegs.branch);
@@ -502,10 +671,10 @@ PCSX2_FORCE_INLINE void cpuEventTest_Shared()
 		// This is a BIOS hack because the coding in the BIOS is terrible but the bug is masked by Data Cache
 		// where a DMA buffer is overwritten without waiting for the transfer to end, which causes the fonts to get all messed up
 		// so to fix it, we run all the DMA's instantly when in the BIOS.
-		// Only use the lower 17 bits of the cpuRegs.interrupt as the upper bits are for VU0/1 sync which can't be done in a tight loop
-		if (CHECK_INSTANTDMAHACK && dmacRegs.ctrl.DMAE && !(psHu8(DMAC_ENABLER + 2) & 1) && (cpuRegs.interrupt & 0x1FFFFu))
+		// cpuTestInterrupts already checks DMA enable, suspension and pending stalls.
+		if (CHECK_INSTANTDMAHACK && (cpuRegs.interrupt & DMA_COMPLETION_MASK))
 		{
-			while ((cpuRegs.interrupt & 0x1FFFFu) && cpuTestInterrupts())
+			while (cpuTestInterrupts())
 			{
 				;
 			}
@@ -519,26 +688,8 @@ PCSX2_FORCE_INLINE void cpuEventTest_Shared()
 	// ---- VU Sync -------------
 	// We're in a EventTest.  All dynarec registers are flushed
 	// so there is no need to freeze registers here.
-	CpuVU0->ExecuteBlock();
-	CpuVU1->ExecuteBlock();
-
-	// ---- Schedule Next Event Test --------------
-	const float mutiplier = static_cast<float>(PS2CLK) / static_cast<float>(PSXCLK);
-	const int nextIopEventDeta = ((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier);
-	// 8 or more cycles behind and there's an event scheduled
-	if (EEsCycle >= nextIopEventDeta)
-	{
-		// EE's running way ahead of the IOP still, so we should branch quickly to give the
-		// IOP extra timeslices in short order.
-
-		cpuSetNextEventDelta(48);
-		//Console.Warning( "EE ahead of the IOP -- Rapid Event!  %d", EEsCycle );
-	}
-	else
-	{
-		// Otherwise IOP is caught up/not doing anything so we can wait for the next event.
-		cpuSetNextEventDelta(((psxRegs.iopNextEventCycle - psxRegs.cycle) * mutiplier) - EEsCycle);
-	}
+	SyncActiveVectorUnits();
+	ScheduleIopEvent();
 
 	// Apply vsync and other counter nextCycles
 	cpuSetNextEvent(nextStartCounter, nextDeltaCounter);
@@ -577,8 +728,7 @@ PCSX2_FORCE_INLINE void cpuTestDMACInts()
 		return;
 	}
 
-	if (((psHu16(0xe012) & psHu16(0xe010)) == 0) &&
-		((psHu16(0xe010) & 0x8000) == 0))
+	if (!PendingDmaInterrupts())
 	{
 		return;
 	}

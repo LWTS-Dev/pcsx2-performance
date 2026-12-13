@@ -134,10 +134,6 @@ void eeRecompileCodeRC0(R5900FNPTR constcode, R5900FNPTR_INFO constscode, R5900F
 	const bool s_is_const = GPR_IS_CONST1(MIPS_Rs);
 	const bool t_is_const = GPR_IS_CONST1(MIPS_Rt);
 	const bool d_is_const = GPR_IS_CONST1(MIPS_Rd);
-	const bool s_is_used = EEINST_USEDTEST(MIPS_Rs);
-	const bool t_is_used = EEINST_USEDTEST(MIPS_Rt);
-	const bool s_in_xmm = _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rs);
-	const bool t_in_xmm = _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rt);
 
 	// regular x86
 	if ((xmminfo & XMMINFO_READS) && !s_is_const)
@@ -159,7 +155,7 @@ void eeRecompileCodeRC0(R5900FNPTR constcode, R5900FNPTR_INFO constscode, R5900F
 	if (xmminfo & XMMINFO_READS)
 	{
 		regs = _checkX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-		if (regs < 0 && (!s_is_const || !FitsInImmediate(MIPS_Rs, xmminfo)) && (s_is_used || s_in_xmm || ((xmminfo & XMMINFO_WRITED) && MIPS_Rd == MIPS_Rs) || (xmminfo & XMMINFO_FORCEREGS)))
+		if (regs < 0 && (!s_is_const || !FitsInImmediate(MIPS_Rs, xmminfo)) && ((xmminfo & XMMINFO_FORCEREGS) || ((xmminfo & XMMINFO_WRITED) && MIPS_Rd == MIPS_Rs) || EEINST_USEDTEST(MIPS_Rs) || _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rs)))
 		{
 			regs = _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
 		}
@@ -172,7 +168,7 @@ void eeRecompileCodeRC0(R5900FNPTR constcode, R5900FNPTR_INFO constscode, R5900F
 	if (xmminfo & XMMINFO_READT)
 	{
 		regt = _checkX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
-		if (regt < 0 && (!t_is_const || !FitsInImmediate(MIPS_Rt, xmminfo)) && (t_is_used || t_in_xmm || ((xmminfo & XMMINFO_WRITED) && MIPS_Rd == MIPS_Rt) || (xmminfo & XMMINFO_FORCEREGT)))
+		if (regt < 0 && (!t_is_const || !FitsInImmediate(MIPS_Rt, xmminfo)) && ((xmminfo & XMMINFO_FORCEREGT) || ((xmminfo & XMMINFO_WRITED) && MIPS_Rd == MIPS_Rt) || EEINST_USEDTEST(MIPS_Rt) || _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rt)))
 		{
 			regt = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
 		}
@@ -238,12 +234,9 @@ void eeRecompileCodeRC1(R5900FNPTR constcode, R5900FNPTR_INFO noconstcode, int x
 		return;
 	}
 
-	const bool s_is_used = EEINST_USEDTEST(MIPS_Rs);
-	const bool s_in_xmm = _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rs);
-
 	u32 info = 0;
 	int regs = _checkX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-	if (regs < 0 && (s_is_used || s_in_xmm || MIPS_Rt == MIPS_Rs || (xmminfo & XMMINFO_FORCEREGS)))
+	if (regs < 0 && ((xmminfo & XMMINFO_FORCEREGS) || MIPS_Rt == MIPS_Rs || EEINST_USEDTEST(MIPS_Rs) || _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rs)))
 	{
 		regs = _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
 	}
@@ -285,12 +278,9 @@ void eeRecompileCodeRC2(R5900FNPTR constcode, R5900FNPTR_INFO noconstcode, int x
 		return;
 	}
 
-	const bool t_is_used = EEINST_USEDTEST(MIPS_Rt);
-	const bool t_in_xmm = _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rt);
-
 	u32 info = 0;
 	int regt = _checkX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
-	if (regt < 0 && (t_is_used || t_in_xmm || (MIPS_Rd == MIPS_Rt) || (xmminfo & XMMINFO_FORCEREGT)))
+	if (regt < 0 && ((xmminfo & XMMINFO_FORCEREGT) || (MIPS_Rd == MIPS_Rt) || EEINST_USEDTEST(MIPS_Rt) || _hasXMMreg(XMMTYPE_GPRREG, MIPS_Rt)))
 	{
 		regt = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
 	}

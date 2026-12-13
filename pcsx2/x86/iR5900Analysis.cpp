@@ -21,15 +21,24 @@ void PCSX2_FORCE_INLINE AnalysisPass::ForEachInstruction(u32 start, u32 end,
 	EEINST* inst_cache,
 	const F& func)
 {
-	EEINST* eeinst = inst_cache;
-	for (u32 apc = start; apc < end; apc += 4, eeinst++)
+	// Match the instruction stream used for emission. A delay slot may
+	// start on a different page. Nested lookahead must restore the opcode
+	// being analyzed even if it exits early or finds no matching transfer.
+	const u32 saved_code = cpuRegs.code;
+	const u32* code = nullptr;
+	for (u32 apc = start; apc < end; apc += 4, ++inst_cache)
 	{
-		cpuRegs.code = memRead32(apc);
-		if (!func(apc, eeinst))
+		if (apc == start || (apc & 0xfffu) == 0)
+		{
+			code = static_cast<const u32*>(PSM(apc));
+		}
+		cpuRegs.code = *code++;
+		if (!func(apc, inst_cache))
 		{
 			break;
 		}
 	}
+	cpuRegs.code = saved_code;
 }
 
 template <class F>
@@ -57,139 +66,84 @@ COP2FlagHackPass::~COP2FlagHackPass() = default;
 
 void COP2FlagHackPass::Run(u32 start, u32 end, EEINST* inst_cache)
 {
-	m_status_denormalized = false;
 	m_last_status_write = nullptr;
 	m_last_mac_write = nullptr;
-	m_last_clip_write = nullptr;
-	m_cfc2_pc = start;
-
-	ForEachInstruction(
-		start, end, inst_cache, [this, end](u32 apc, EEINST* inst) {
-			// catch SB/SH/SW to potential DMA->VIF0->VU0 exec.
-			// this is very unlikely in a cop2 chain.
-			if (MIPS_Opcode == 050 || MIPS_Opcode == 051 || MIPS_Opcode == 053)
-			{
-				CommitAllFlags();
-				return true;
-			}
-			else if (MIPS_Opcode != 022)
-			{
-				// not COP2
-				return true;
-			}
-
-			// Detect ctc2 Status, zero, ..., cfc2 v0, Status pattern where we need
-			// accurate sticky bits. Test case: Tekken Tag Tournament.
-			if (MIPS_Rs == 6 && MIPS_Rd == REG_STATUS_FLAG)
-			{
-				// Read ahead, looking for cfc2.
-				m_cfc2_pc = apc;
-				ForEachInstruction(apc, end, inst, [this](u32 capc, EEINST*) {
-					if (MIPS_Opcode == 022 && MIPS_Rs == 2 &&
-						MIPS_Rd == REG_STATUS_FLAG)
-					{
-						m_cfc2_pc = capc;
-						return false;
-					}
-					return true;
-				});
-#ifdef PCSX2_DEVBUILD
-				if (m_cfc2_pc != apc)
-					DevCon.WriteLn("CTC2 at %08X paired with CFC2 %08X", apc,
-						m_cfc2_pc);
-#endif
-			}
-
-			// CFC2/CTC2
-			if (MIPS_Rs == 6 || MIPS_Rs == 2)
-			{
-				switch (MIPS_Rd)
-				{
-					case REG_STATUS_FLAG:
-						CommitStatusFlag();
-						break;
-					case REG_MAC_FLAG:
-						CommitMACFlag();
-						break;
-					case REG_CLIP_FLAG:
-						CommitClipFlag();
-						break;
-					case REG_FBRST:
-					{
-						// only apply to CTC2, is FBRST readable?
-						if (MIPS_Rs == 2)
-						{
-							CommitAllFlags();
-						}
-					}
-					break;
-					default:
-						break;
-				}
-			}
-
-			if (((cpuRegs.code >> 25u & 1u) == 1) &&
-				((cpuRegs.code >> 2u & 15u) == 14))
-			{
-				// VCALLMS, everything needs to be up to date
-				CommitAllFlags();
-			}
-
-			// 1 - status, 2 - mac, 3 - clip
-			const u32 flags = static_cast<u32>(cop2flags(cpuRegs.code));
-			if (flags == 0)
-			{
-				return true;
-			}
-
-			// STATUS
-			if (flags & 1u)
-			{
-				if (!m_status_denormalized)
-				{
-					inst->info |= EEINST_COP2_DENORMALIZE_STATUS_FLAG;
-					m_status_denormalized = true;
-				}
-
-				// If we're still behind the next CFC2 after the sticky bits got
-				// cleared, we need to update flags. Also do this if we're a
-				// vsqrt/vrsqrt/vdiv, these update status unconditionally.
-				const u32 sub_opcode =
-					(cpuRegs.code & 3u) | ((cpuRegs.code >> 4u) & 0x7cu);
-				if (apc < m_cfc2_pc || (MIPS_Rs >= 020 && MIPS_Funct >= 074 &&
-										   sub_opcode >= 070 && sub_opcode <= 072))
-				{
-					inst->info |= EEINST_COP2_STATUS_FLAG;
-				}
-
-				m_last_status_write = inst;
-			}
-
-			// MAC
-			if (flags & 2u)
-			{
-				m_last_mac_write = inst;
-			}
-
-			// CLIP
-			if (flags & 4u)
-			{
-				// we don't track the clip flag yet..
-				// but it's unlikely that we'll have more than 4 clip flags in a row,
-				// because that would be pointless?
-				inst->info |= EEINST_COP2_CLIP_FLAG;
-				m_last_clip_write = inst;
-			}
-
+	bool sticky_required = false;
+	ForEachInstruction(start, end, inst_cache, [this, &sticky_required](u32, EEINST* inst) {
+		if (CanStartVU0Transfer(MIPS_Opcode))
+		{
+			CommitAllFlags();
 			return true;
-		});
-
+		}
+		if (MIPS_Opcode != 022)
+		{
+			return true;
+		}
+		if (MIPS_Rs == 6 || MIPS_Rs == 2)
+		{
+			switch (MIPS_Rd)
+			{
+				case REG_STATUS_FLAG:
+					// CTC2 followed by CFC2 needs every intervening sticky result.
+					sticky_required = (inst->info & EEINST_COP2_STATUS_READ_AHEAD) != 0;
+					CommitStatusFlag();
+					break;
+				case REG_MAC_FLAG:
+					CommitMACFlag();
+					break;
+				case REG_FBRST:
+					// A control write can reset either VU. Keep the read barrier too.
+					CommitAllFlags();
+					break;
+				default:
+					break;
+			}
+			return true;
+		}
+		if (MIPS_Rs >= 020)
+		{
+			if ((MIPS_Funct >> 2u) == 14)
+			{
+				CommitAllFlags(); // VCALLMS and VCALLMSR
+			}
+			else
+			{
+				TrackMacroFlags(inst, sticky_required);
+			}
+		}
+		return true;
+	});
 	CommitAllFlags();
+}
 
-#if 0
-	if (m_cfc2_pc != start)
-		DumpAnnotatedBlock(start, end, inst_cache);
-#endif
+void COP2FlagHackPass::TrackMacroFlags(EEINST* inst, bool sticky_required)
+{
+	const u32 flags = static_cast<u32>(cop2flags(cpuRegs.code));
+	if (flags & 1u)
+	{
+		const u32 sub_opcode = (cpuRegs.code & 3u) | ((cpuRegs.code >> 4u) & 0x7cu);
+		const bool writes_q = MIPS_Funct >= 074 && sub_opcode >= 070 && sub_opcode <= 072;
+		if (sticky_required || writes_q)
+		{
+			inst->info |= EEINST_COP2_STATUS_FLAG;
+			if ((inst->info & EEINST_COP2_FMAC_PAIR) && m_last_status_write &&
+				m_last_status_write + 1 == inst && (m_last_status_write->info & EEINST_COP2_STATUS_FLAG))
+			{
+				m_last_status_write->info |= EEINST_COP2_FMAC_CONTINUES;
+				inst->info |= EEINST_COP2_FMAC_RESUME;
+			}
+		}
+		m_last_status_write = inst;
+	}
+	if (flags & 2u)
+	{
+		m_last_mac_write = inst;
+	}
+	if (flags & 4u)
+	{
+		// CLIP shifts previous results into the new value. Keep every writer.
+		inst->info |= EEINST_COP2_CLIP_FLAG;
+	}
 }
 
 void COP2FlagHackPass::DumpAnnotatedBlock(u32 start, u32 end,
@@ -197,14 +151,6 @@ void COP2FlagHackPass::DumpAnnotatedBlock(u32 start, u32 end,
 {
 	AnalysisPass::DumpAnnotatedBlock(
 		start, end, inst_cache, [](u32, EEINST* eeinst, std::string& d) {
-			if (eeinst->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG)
-			{
-				d.append(" COP2_DENORMALIZE_STATUS_FLAG");
-			}
-			if (eeinst->info & EEINST_COP2_NORMALIZE_STATUS_FLAG)
-			{
-				d.append(" COP2_NORMALIZE_STATUS_FLAG");
-			}
 			if (eeinst->info & EEINST_COP2_STATUS_FLAG)
 			{
 				d.append(" COP2_STATUS_FLAG");
@@ -224,9 +170,8 @@ void COP2FlagHackPass::CommitStatusFlag()
 {
 	if (m_last_status_write)
 	{
-		m_last_status_write->info |=
-			EEINST_COP2_STATUS_FLAG | EEINST_COP2_NORMALIZE_STATUS_FLAG;
-		m_status_denormalized = false;
+		m_last_status_write->info |= EEINST_COP2_STATUS_FLAG;
+		m_last_status_write = nullptr;
 	}
 }
 
@@ -235,14 +180,7 @@ void COP2FlagHackPass::CommitMACFlag()
 	if (m_last_mac_write)
 	{
 		m_last_mac_write->info |= EEINST_COP2_MAC_FLAG;
-	}
-}
-
-void COP2FlagHackPass::CommitClipFlag()
-{
-	if (m_last_clip_write)
-	{
-		m_last_clip_write->info |= EEINST_COP2_CLIP_FLAG;
+		m_last_mac_write = nullptr;
 	}
 }
 
@@ -250,10 +188,12 @@ void COP2FlagHackPass::CommitAllFlags()
 {
 	CommitStatusFlag();
 	CommitMACFlag();
-	CommitClipFlag();
 }
 
-COP2MicroFinishPass::COP2MicroFinishPass() = default;
+COP2MicroFinishPass::COP2MicroFinishPass(bool interlocked)
+	: m_interlocked(interlocked)
+{
+}
 
 COP2MicroFinishPass::~COP2MicroFinishPass() = default;
 
@@ -261,34 +201,16 @@ void COP2MicroFinishPass::Run(u32 start, u32 end, EEINST* inst_cache)
 {
 	bool needs_vu0_sync = true;
 	bool needs_vu0_finish = true;
-	bool block_interlocked = CHECK_FULLVU0SYNCHACK;
-
-	// First pass through the block to find out if it's interlocked or not. If it
-	// is, we need to use tighter synchronization on all COP2 instructions,
-	// otherwise Crash Twinsanity breaks.
-	ForEachInstruction(start, end, inst_cache,
-		[&block_interlocked](u32 apc, EEINST* inst) {
-			if (MIPS_Opcode == 022 &&
-				(MIPS_Rs == 001 || MIPS_Rs == 002 ||
-					MIPS_Rs == 005 || MIPS_Rs == 006) &&
-				cpuRegs.code & 1u)
-			{
-				block_interlocked = true;
-				return false;
-			}
-			return true;
-		});
+	const bool block_interlocked = m_interlocked || CHECK_FULLVU0SYNCHACK;
 
 	ForEachInstruction(
 		start, end, inst_cache,
-		[this, end, inst_cache, &needs_vu0_sync, &needs_vu0_finish,
-			block_interlocked](u32 apc, EEINST* inst) {
+		[&needs_vu0_sync, &needs_vu0_finish, block_interlocked](u32, EEINST* inst) {
 			// Catch SQ/SB/SH/SW/SD to potential DMA->VIF0->VU0 exec.
 			// Also VCALLMS/VCALLMSR, that can start a micro, so the next
 			// instruction needs to finish it. This is very unlikely in a cop2
 			// chain.
-			if (MIPS_Opcode == 050 || MIPS_Opcode == 051 || MIPS_Opcode == 053 ||
-				MIPS_Opcode == 077 ||
+			if (CanStartVU0Transfer(MIPS_Opcode) ||
 				(MIPS_Opcode == 022 && MIPS_Rs >= 020 &&
 					(MIPS_Funct == 070 || MIPS_Funct == 071)))
 			{
@@ -320,33 +242,7 @@ void COP2MicroFinishPass::Run(u32 start, u32 end, EEINST* inst_cache)
 			if ((needs_vu0_sync && (is_lqc_sqc || is_non_interlocked_move)) ||
 				likely_clear)
 			{
-				bool following_needs_finish = false;
-				ForEachInstruction(
-					apc + 4, end, inst_cache + 1,
-					[&following_needs_finish](u32 apc2, EEINST* inst2) {
-						if (MIPS_Opcode == 022)
-						{
-							// For VCALLMS/VCALLMSR, we only sync, because the VCALLMS in
-							// itself will finish. Since we're paying the cost of syncing
-							// anyway, better to be less risky.
-							if (MIPS_Rs >= 020 &&
-								(MIPS_Funct == 070 || MIPS_Funct == 071))
-							{
-								return false;
-							}
-
-							// Allow the finish from COP2 to be moved to the first LQC2 of
-							// LQC2..QMTC2..COP2. Otherwise, keep searching for a
-							// finishing COP2.
-							following_needs_finish = MIPS_Rs >= 020;
-							if (following_needs_finish)
-							{
-								return false;
-							}
-						}
-
-						return true;
-					});
+				const bool following_needs_finish = (inst->info & EEINST_COP2_FOLLOWING_FINISH) != 0;
 				if (following_needs_finish && !block_interlocked)
 				{
 					inst->info |=
@@ -398,10 +294,6 @@ void COP2MicroFinishPass::Run(u32 start, u32 end, EEINST* inst_cache)
 #if 0
 	Console.WriteLn("-- Beginning of COP2 block at %08X - %08X%s", start, end, block_interlocked ? " [BLOCK IS INTERLOCKED]" : "");
 	AnalysisPass::DumpAnnotatedBlock(start, end, inst_cache, [](u32, EEINST* eeinst, std::string& d) {
-		if (eeinst->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG)
-			d.append(" COP2_DENORMALIZE_STATUS_FLAG");
-		if (eeinst->info & EEINST_COP2_NORMALIZE_STATUS_FLAG)
-			d.append(" COP2_NORMALIZE_STATUS_FLAG");
 		if (eeinst->info & EEINST_COP2_STATUS_FLAG)
 			d.append(" COP2_STATUS_FLAG");
 		if (eeinst->info & EEINST_COP2_MAC_FLAG)

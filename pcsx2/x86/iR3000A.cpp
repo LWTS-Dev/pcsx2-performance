@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "iR3000A.h"
+#include <bit>
 #include "Host.h"
 #include "R3000A.h"
 #include "BaseblockEx.h"
@@ -12,6 +13,7 @@
 #include "common/HeapArray.h"
 #include "VMManager.h"
 
+#include <array>
 #include <time.h>
 
 #ifndef _WIN32
@@ -45,7 +47,9 @@ using namespace x86Emitter;
 
 extern void psxBREAK();
 
-u32 g_psxMaxRecMem = 0;
+// One bit per compiled RAM word. Interior instructions have no LUT entry.
+static std::array<u64, Ps2MemSize::TotalIopRam / 256> s_codeWords;
+static u32 s_maxIopBlockBytes = 0;
 
 uptr psxRecLUT[0x10000];
 u32 psxhwLUT[0x10000];
@@ -72,6 +76,13 @@ static BASEBLOCKEX* s_pCurBlockEx = nullptr;
 static u32 s_nEndBlock = 0; // what psxpc the current block ends
 static u32 s_branchTo;
 static bool s_nBlockFF;
+struct IopCounterLoop
+{
+	u32 reg;
+	s32 step;
+	bool delay;
+};
+static IopCounterLoop s_iopCounter{};
 
 static u32 s_saveConstRegs[32];
 static u32 s_saveHasConstReg = 0, s_saveFlushedConstReg = 0;
@@ -91,11 +102,6 @@ static void iopClearRecLUT(BASEBLOCK* base, int count);
 static void iopRecError(int err);
 
 #define PSX_GETBLOCK(x) PC_GETBLOCK_(x, psxRecLUT)
-
-#define PSXREC_CLEARM(mem) \
-	(((mem) < g_psxMaxRecMem && (psxRecLUT[(mem) >> 16] + (mem))) ? \
-			psxRecClearMem(mem) : \
-			4)
 
 #ifdef DUMP_BLOCKS
 static ZydisFormatterFunc s_old_print_address;
@@ -1096,6 +1102,12 @@ void recResetIOP()
 		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0x0000, i, i & mask);
 		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0x8000, i, i & mask);
 		recLUT_SetPage(psxRecLUT, psxhwLUT, recRAM, 0xa000, i, i & mask);
+
+		// The mirrors already share LUT entries. Share the block and link keys too.
+		const u32 mirror = (static_cast<u32>(i) & ~mask) * Size64KiB;
+		psxhwLUT[i] -= mirror;
+		psxhwLUT[0x8000 + i] -= mirror;
+		psxhwLUT[0xa000 + i] -= mirror;
 	}
 
 	for (int i = 0x1fc0; i < 0x2000; i++)
@@ -1125,7 +1137,8 @@ void recResetIOP()
 	}
 
 	recBlocks.Reset();
-	g_psxMaxRecMem = 0;
+	s_codeWords.fill(0);
+	s_maxIopBlockBytes = 0;
 
 	psxbranch = 0;
 }
@@ -1180,76 +1193,113 @@ static PCSX2_NOINLINE s32 recExecuteBlock(s32 eeCycles)
 	return psxRegs.iopBreak + psxRegs.iopCycleEE;
 }
 
-// Returns the offset to the next instruction after any cleared memory
-static PCSX2_FORCE_INLINE u32 psxRecClearMem(u32 pc)
+// Only clear bits for the words actually written. Other words may still
+// belong to overlapping blocks. A stale set bit costs a bounded lookup.
+template <bool compiling>
+static bool UpdateIopCodeWords(u32 addr, u32 bytes)
 {
-	BASEBLOCK* pblock;
-
-	pblock = PSX_GETBLOCK(pc);
-	// if ((u8*)iopJITCompile == pblock->GetFnptr())
-	if (pblock->GetFnptr() == (uptr)iopJITCompile)
+	bool hit = false;
+	while (bytes != 0)
 	{
-		return 4;
-	}
-
-	pc = HWADDR(pc);
-
-	u32 lowerextent = pc, upperextent = pc + 4;
-	int blockidx = recBlocks.Index(pc);
-	pxAssert(blockidx != -1);
-
-	while (BASEBLOCKEX const* pexblock = recBlocks[blockidx - 1])
-	{
-		if (pexblock->startpc + pexblock->size * 4 <= lowerextent)
+		addr &= Ps2MemSize::ExposedIopRam - 1u;
+		const u32 first = (addr >> 2) & 63u;
+		const u32 span = std::min(bytes, 256u - (addr & 255u));
+		const u64 mask = (~u64{0} >> (64u - (span >> 2))) << first;
+		u64& words = s_codeWords[addr >> 8];
+		if constexpr (compiling)
 		{
-			break;
+			words |= mask;
 		}
-
-		lowerextent = std::min(lowerextent, pexblock->startpc);
-		blockidx--;
-	}
-
-	int const toRemoveFirst = blockidx;
-
-	while (BASEBLOCKEX const* pexblock = recBlocks[blockidx])
-	{
-		if (pexblock->startpc >= upperextent)
+		else
 		{
-			break;
+			if ((words & mask) != 0)
+			{
+				hit = true;
+				words &= ~mask;
+			}
 		}
-
-		lowerextent = std::min(lowerextent, pexblock->startpc);
-		upperextent = std::max(upperextent, pexblock->startpc + pexblock->size * 4);
-
-		blockidx++;
+		addr += span;
+		bytes -= span;
 	}
-
-	if (toRemoveFirst != blockidx)
-	{
-		recBlocks.Remove(toRemoveFirst, (blockidx - 1));
-	}
-
-	blockidx = 0;
-	while (BASEBLOCKEX const* pexblock = recBlocks[blockidx++])
-	{
-		if (pc >= pexblock->startpc && pc < pexblock->startpc + pexblock->size * 4) [[unlikely]]
-		{
-			DevCon.Error("[IOP] Impossible block clearing failure");
-			pxFail("[IOP] Impossible block clearing failure");
-		}
-	}
-
-	iopClearRecLUT(PSX_GETBLOCK(lowerextent), upperextent - lowerextent);
-
-	return upperextent - pc;
+	return hit;
 }
 
-static PCSX2_FORCE_INLINE void recClearIOP(u32 Addr, u32 Size)
+static void ClearIopBlocks(u32 start, u32 end)
 {
-	u32 pc = Addr;
-	while (pc < Addr + Size * 4)
+	int index = recBlocks.LastIndex(end - 1);
+	int last = index;
+	while (const BASEBLOCKEX* block = recBlocks[index])
 	{
-		pc += PSXREC_CLEARM(pc);
+		if (block->startpc >= end)
+		{
+			break;
+		}
+		if (block->startpc + s_maxIopBlockBytes <= start)
+		{
+			break;
+		}
+		if (block->startpc + block->size * 4 > start)
+		{
+			PSX_GETBLOCK(block->startpc)->SetFnptr(reinterpret_cast<uptr>(iopJITCompile));
+		}
+		else
+		{
+			if (last > index)
+			{
+				recBlocks.Remove(index + 1, last);
+			}
+			last = index - 1;
+		}
+		--index;
+	}
+	if (last > index)
+	{
+		recBlocks.Remove(index + 1, last);
+	}
+}
+
+static void recClearIOP(u32 addr, u32 size)
+{
+	const u32 ram = Ps2MemSize::ExposedIopRam;
+	if (size == 0)
+	{
+		return;
+	}
+	if ((addr & 0x1fffffffu) >= Ps2MemSize::TotalIopRam)
+	{
+		return;
+	}
+
+	const u32 start = addr & (ram - 1u) & ~3u;
+	// CPU stores normally touch one word. Skip range handling on data writes.
+	if (size == 1)
+	{
+		u64& words = s_codeWords[start >> 8];
+		const u64 mask = u64{1} << ((start >> 2) & 63u);
+		if ((words & mask) == 0)
+		{
+			return;
+		}
+		words &= ~mask;
+	}
+	else
+	{
+		if (!UpdateIopCodeWords<false>(start, std::min(size, ram / 4) * 4))
+		{
+			return;
+		}
+	}
+
+	const u32 end = start + std::min(size, ram / 4) * 4;
+	ClearIopBlocks(start, end);
+	if (end > ram)
+	{
+		ClearIopBlocks(0, end - ram);
+	}
+	if (start < s_maxIopBlockBytes)
+	{
+		// A delay slot can wrap from the last RAM word into the first.
+		ClearIopBlocks(start + ram, end + ram);
 	}
 }
 
@@ -1293,42 +1343,60 @@ static PCSX2_FORCE_INLINE u32 psxScaleBlockCycles()
 	return s_psxBlockCycles;
 }
 
+// Subtract the remaining distance to a tick. Borrow means the phase
+// did not wrap. Keep CF intact for the caller's cycle accounting.
+static void EmitPhaseUpdate(u32* phase, u32 divisor, u32 remainder)
+{
+	xMOV(eax, ptr32[phase]);
+	xSUB(eax, divisor - remainder);
+	xLEA(edx, ptr[rax + divisor], true);
+	xCMOVB(eax, edx);
+	xMOV(ptr32[phase], eax);
+}
+
 static void iPsxAddEECycles(u32 blockCycles)
 {
 	if (!(psxHu32(HW_ICFG) & (1u << 3u))) [[likely]]
 	{
-		if (blockCycles != 0xFFFFFFFF)
+		if (blockCycles)
 		{
 			xSUB(ptr32[&psxRegs.iopCycleEE], blockCycles * 8);
 		}
 		else
 		{
-			xSUB(ptr32[&psxRegs.iopCycleEE], eax);
+			xCMP(ptr32[&psxRegs.iopCycleEE], 0);
 		}
 		return;
 	}
 
-	// F = gcd(PS2CLK, PSXCLK) = 230400
-	const u32 cnum = 1280; // PS2CLK / F
-	const u32 cdenom = 147; // PSXCLK / F
-
-	if (blockCycles != 0xFFFFFFFF)
+	// PS1 clocks use 1280/147 EE ticks per IOP tick. Split the known
+	// block cost once. The saved phase is below 147, so at most one
+	// additional tick is due and no host divide is needed at execution.
+	const u64 numerator = static_cast<u64>(blockCycles) * 1280u;
+	const u32 whole = static_cast<u32>(numerator / 147u);
+	const u32 remainder = static_cast<u32>(numerator % 147u);
+	if (remainder)
 	{
-		xMOV(eax, blockCycles * cnum);
+		EmitPhaseUpdate(&psxRegs.iopCycleEECarry, 147, remainder);
+		xADC(ptr32[&psxRegs.iopCycleEE], -static_cast<s32>(whole) - 1);
+		return;
 	}
-	xADD(eax, ptr32[&psxRegs.iopCycleEECarry]);
-	xMOV(ecx, cdenom);
-	xXOR(edx, edx);
-	xUDIV(ecx);
-	xMOV(ptr32[&psxRegs.iopCycleEECarry], edx);
-	xSUB(ptr32[&psxRegs.iopCycleEE], eax);
+	if (whole)
+	{
+		xSUB(ptr32[&psxRegs.iopCycleEE], whole);
+	}
+	else
+	{
+		xCMP(ptr32[&psxRegs.iopCycleEE], 0);
+	}
 }
 
 // Charge elapsed peripheral ticks to both clocks. Keep the fractional instruction
 // cost across compiled blocks, including syscall and fall-through exits.
 static void iPsxChargeCycles(u32 instruction_cycles)
 {
-	if (EmuConfig.Speedhacks.IOPClockRate == 0 || (psxHu32(HW_ICFG) & 8))
+	const bool native_clock = EmuConfig.Speedhacks.IOPClockRate == 0 || (psxHu32(HW_ICFG) & 8);
+	if (native_clock)
 	{
 		xADD(ptr64[&psxRegs.cycle], instruction_cycles);
 		iPsxAddEECycles(instruction_cycles);
@@ -1340,13 +1408,13 @@ static void iPsxChargeCycles(u32 instruction_cycles)
 	const u32 remainder = instruction_cycles % divisor;
 	if (remainder)
 	{
-		xADD(ptr32[&iopClockPhase], remainder);
-		xCMP(ptr32[&iopClockPhase], divisor);
-		xForwardJB8 const skip_tick;
-		xSUB(ptr32[&iopClockPhase], divisor);
-		xADD(ptr64[&psxRegs.cycle], 1);
-		xSUB(ptr32[&psxRegs.iopCycleEE], 8);
-		skip_tick.SetTarget();
+		EmitPhaseUpdate(&iopClockPhase, divisor, remainder);
+		xMOV(eax, whole + 1, true);
+		xSBB(eax, 0);
+		xADD(ptr64[&psxRegs.cycle], rax);
+		xSHL(eax, 3);
+		xSUB(ptr32[&psxRegs.iopCycleEE], eax);
+		return;
 	}
 	if (whole)
 	{
@@ -1360,27 +1428,154 @@ static void iPsxChargeCycles(u32 instruction_cycles)
 	}
 }
 
+// Only fold a direct BNE-to-zero with a single nontrapping unit step.
+// The step may be in the delay slot, where it runs on the exit too.
+static IopCounterLoop DetectIopCounter(u32 start, u32 branch)
+{
+	const u32 length = s_nEndBlock - start;
+	const bool candidate = (branch >> 26) == 5 && (length == 8 || length == 12);
+	if (!candidate)
+	{
+		return {};
+	}
+	if (HWADDR(start) >= 0x200000u)
+	{
+		return {};
+	}
+	if ((start & 0xfffu) > 4096u - length)
+	{
+		return {};
+	}
+	const u32 left = (branch >> 21) & 31u;
+	const u32 right = (branch >> 16) & 31u;
+	if ((left == 0) == (right == 0))
+	{
+		return {};
+	}
+	const u32 reg = left | right;
+	const bool delay = length == 8;
+	const u32 slot = iopMemRead32(s_nEndBlock - 4);
+	const bool has_extra_step = !delay && slot != 0;
+	if (has_extra_step)
+	{
+		return {};
+	}
+	const u32 add = delay ? slot : iopMemRead32(start);
+	const s32 step = static_cast<s16>(add);
+	const bool in_place = (add >> 16) == ((9u << 10) | (reg << 5) | reg);
+	if (!in_place)
+	{
+		return {};
+	}
+	const bool unit_step = step == 1 || step == -1;
+	if (!unit_step)
+	{
+		return {};
+	}
+	return {reg, step, delay};
+}
+
+// Exact unsigned division of EAX by 1, 2, 3, 4 or 5. For the odd
+// divisors the high product contains one or two extra fraction bits.
+static void DivideIopCount(u32 divisor)
+{
+	if (divisor == 1)
+	{
+		return;
+	}
+	if (std::has_single_bit(divisor))
+	{
+		xSHR(eax, divisor == 2 ? 1 : 2);
+		return;
+	}
+	pxAssert(divisor == 3 || divisor == 5);
+	xMOV(edx, divisor == 3 ? 0xaaaaaaabu : 0xcccccccdu);
+	xUMUL(edx);
+	xSHR(edx, divisor == 3 ? 1 : 2);
+	xMOV(eax, edx);
+}
+
+// The first taken iteration has already paid its cycle cost. A group of
+// multiplier iterations costs exactly block_cycles ticks and restores the
+// same fractional phase. Leave both deadline crossings to the normal path.
+static void EmitIopCounterAdvance(u32 block_cycles)
+{
+	const u32 multiplier = Pcsx2Config::SpeedhackOptions::ProcessorClockMultiplier(EmuConfig.Speedhacks.IOPClockRate);
+	if (block_cycles - 2u > 2u)
+	{
+		return;
+	}
+	if (multiplier - 1u > 4u)
+	{
+		return;
+	}
+	xMOV(rax, ptr64[&psxRegs.iopNextEventCycle]);
+	xSUB(rax, ptr64[&psxRegs.cycle]);
+	xCMP(rax, static_cast<s32>(block_cycles));
+	xForwardJLE32 near_event;
+	xDEC(rax);
+	xMOV(edx, ptr32[&psxRegs.iopCycleEE]);
+	xDEC(edx);
+	xSHR(edx, 3);
+	xCMP(rax, rdx);
+	xCMOVA(rax, rdx);
+	DivideIopCount(block_cycles);
+	xMOV(ecx, eax);
+
+	// A pre-branch update must leave a nonzero counter. A delay-slot
+	// update may reach zero, as the next branch still has to test it.
+	u32* const counter = &psxRegs.GPR.r[s_iopCounter.reg];
+	xMOV(eax, ptr32[counter]);
+	if (s_iopCounter.step > 0)
+	{
+		xNEG(eax);
+	}
+	if (!s_iopCounter.delay)
+	{
+		xDEC(eax);
+	}
+	DivideIopCount(multiplier);
+	xCMP(eax, ecx);
+	xCMOVA(eax, ecx);
+	xMUL(edx, eax, s_iopCounter.step * static_cast<s32>(multiplier));
+	xADD(ptr32[counter], edx);
+	xMUL(eax, eax, static_cast<s32>(block_cycles));
+	xADD(ptr64[&psxRegs.cycle], rax);
+	xSHL(eax, 3);
+	xSUB(ptr32[&psxRegs.iopCycleEE], eax);
+	near_event.SetTarget();
+}
+
 static void iPsxBranchTest(u32 newpc, u32 cpuBranch)
 {
 	u32 const blockCycles = psxScaleBlockCycles();
 
-	if (EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && newpc == s_branchTo)
+	// The idle shortcut below assumes eight EE ticks per peripheral tick.
+	if (s_nBlockFF && newpc == s_branchTo)
 	{
-		xMOV(rax, ptr64[&psxRegs.cycle]);
-		xMOV(rcx, rax);
-		xMOV(rdx, ptr32[&psxRegs.iopCycleEE]);
-		xADD(rdx, 7);
-		xSHR(rdx, 3);
-		xADD(rax, rdx);
-		xCMP(rax, ptr64[&psxRegs.iopNextEventCycle]);
-		xCMOVNS(rax, ptr64[&psxRegs.iopNextEventCycle]);
-		xMOV(ptr64[&psxRegs.cycle], rax);
-		xSUB(rax, rcx);
-		xSHL(rax, 3);
-		iPsxAddEECycles(0xFFFFFFFF);
+		xMOV(edx, ptr32[&psxRegs.iopCycleEE]);
+		xTEST(edx, edx);
 		xJLE(iopExitRecompiledCode);
 
-		xFastCall((void*)iopEventTest);
+		// Work in elapsed ticks. An overdue event needs no clock stores.
+		xMOV(rcx, ptr64[&psxRegs.cycle]);
+		xMOV(rax, ptr64[&psxRegs.iopNextEventCycle]);
+		xSUB(rax, rcx);
+		xForwardJLE8 due;
+		// The positive signed budget plus seven fits in an unsigned word.
+		xADD(edx, 7);
+		xSHR(edx, 3);
+		xCMP(rax, rdx);
+		xCMOVA(rax, rdx);
+		xADD(rcx, rax);
+		xMOV(ptr64[&psxRegs.cycle], rcx);
+		xSHL(eax, 3);
+		xSUB(ptr32[&psxRegs.iopCycleEE], eax);
+		// Rounding up can charge 0x80000000 at the signed budget limit.
+		xJBE(iopExitRecompiledCode);
+		due.SetTarget();
+
+		xFastCall(reinterpret_cast<const void*>(iopEventTest));
 
 		if (newpc != 0xffffffff)
 		{
@@ -1392,13 +1587,17 @@ static void iPsxBranchTest(u32 newpc, u32 cpuBranch)
 	{
 		iPsxChargeCycles(blockCycles);
 		xJLE(iopExitRecompiledCode);
+		if (s_iopCounter.reg && newpc == s_branchTo)
+		{
+			EmitIopCounterAdvance(blockCycles);
+		}
 
 		// check if an event is pending
 		xMOV(r12, ptr64[&psxRegs.cycle]);
 		xSUB(r12, ptr64[&psxRegs.iopNextEventCycle]);
 		xForwardJS<u8> const nointerruptpending;
 
-		xFastCall((void*)iopEventTest);
+		xFastCall(reinterpret_cast<const void*>(iopEventTest));
 
 		if (newpc != 0xffffffff)
 		{
@@ -1681,9 +1880,14 @@ void psxRecompileNextInstruction(bool delayslot, bool swapped_delayslot)
 
 	if (!delayslot)
 	{
-		if (psxEncodeBreakpoint() || psxEncodeMemcheck())
+		if (CBreakPoints::HasIOPDebugChecks())
 		{
-			xFastCall((void*)CBreakPoints::CommitClearSkipFirst, BREAKPOINT_IOP);
+			const bool breakpoint = psxEncodeBreakpoint();
+			const bool memcheck = psxEncodeMemcheck();
+			if (breakpoint || memcheck)
+			{
+				xFastCall(reinterpret_cast<void*>(CBreakPoints::CommitClearSkipFirst), BREAKPOINT_IOP);
+			}
 		}
 	}
 	else
@@ -1928,21 +2132,21 @@ static void iopRecRecompile(const u32 startpc)
 
 StartRecomp:
 
-	s_nBlockFF = false;
-	if (s_branchTo == startpc)
+	// Link branches can change the next iteration's condition through $ra.
+	const u32 branch_op = psxRegs.code >> 26;
+	const bool link = branch_op == 3 || (branch_op == 1 && MIPS_Rt >= 16);
+	s_nBlockFF = s_branchTo == startpc && !link && EmuConfig.Speedhacks.WaitLoop && !(psxHu32(HW_ICFG) & 8) &&
+	             !CBreakPoints::HasIOPDebugChecks();
+	s_iopCounter = s_nBlockFF ? DetectIopCounter(startpc, psxRegs.code) : IopCounterLoop{};
+	if (s_nBlockFF)
 	{
-		s_nBlockFF = true;
 		for (i = startpc; i < s_nEndBlock; i += 4)
 		{
-			if (i != s_nEndBlock - 8)
+			const bool has_work = i != s_nEndBlock - 8 && iopMemRead32(i) != 0;
+			if (has_work)
 			{
-				switch (iopMemRead32(i))
-				{
-					case 0: // nop
-						break;
-					default:
-						s_nBlockFF = false;
-				}
+				s_nBlockFF = false;
+				break;
 			}
 		}
 	}
@@ -1981,9 +2185,11 @@ StartRecomp:
 	pxAssert((psxpc - startpc) >> 2 <= 0xffff);
 	s_pCurBlockEx->size = (psxpc - startpc) >> 2;
 
-	if (!(psxpc & 0x10000000))
+	if (s_pCurBlockEx->startpc < Ps2MemSize::ExposedIopRam)
 	{
-		g_psxMaxRecMem = std::max((psxpc & ~0xa0000000), g_psxMaxRecMem);
+		const u32 bytes = s_pCurBlockEx->size * 4;
+		s_maxIopBlockBytes = std::max(s_maxIopBlockBytes, bytes);
+		UpdateIopCodeWords<true>(s_pCurBlockEx->startpc, bytes);
 	}
 
 	if (psxbranch == 2)

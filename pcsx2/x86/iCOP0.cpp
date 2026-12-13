@@ -12,6 +12,8 @@
 #include "R5900OpcodeTables.h"
 #include "iR5900.h"
 
+#include <bit>
+
 namespace Interp = R5900::Interpreter::OpcodeImpl::COP0;
 using namespace x86Emitter;
 
@@ -140,22 +142,23 @@ namespace R5900
 				{
 					if (MIPS_Rd == 9)
 					{
-						// This case needs to be handled even if the write-back is ignored (_Rt_ == 0 )
+						// Count advances even when the destination is $zero.
+						const int regt = MIPS_Rt ? _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_WRITE) : -1;
 						xMOV(rcx, ptr64[&cpuRegs.cycle]);
 						xADD(rcx, static_cast<s32>(scaleblockcycles_clear()));
 						xMOV(ptr64[&cpuRegs.cycle], rcx); // update cycles
 						xMOV(rax, rcx);
-						xSUB(rax, ptr[&cpuRegs.lastCOP0Cycle]);
-						xADD(ptr[&cpuRegs.CP0.n.Count], rax);
-						xMOV(ptr[&cpuRegs.lastCOP0Cycle], rcx);
-
-						if (!MIPS_Rt)
+						xSUB(rax, ptr64[&cpuRegs.lastCOP0Cycle]);
+						xMOV(ptr64[&cpuRegs.lastCOP0Cycle], rcx);
+						// Match the interpreter's minimum increment for same-cycle reads.
+						// Compare the full delta, then wrap Count without touching EntryHi.
+						xCMP(rax, 1);
+						xADC(eax, ptr32[&cpuRegs.CP0.n.Count]);
+						xMOV(ptr32[&cpuRegs.CP0.n.Count], eax);
+						if (regt >= 0)
 						{
-							return;
+							xMOVSX(xRegister64(regt), eax);
 						}
-
-						const int regt = MIPS_Rt ? _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_WRITE) : -1;
-						xMOVSX(xRegister64(regt), ptr32[&cpuRegs.CP0.r[MIPS_Rd]]);
 						return;
 					}
 
@@ -204,6 +207,10 @@ namespace R5900
 
 					const int regt = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_WRITE);
 					xMOVSX(xRegister64(regt), ptr32[&cpuRegs.CP0.r[MIPS_Rd]]);
+					if (MIPS_Rd == 12)
+					{
+						xAND(xRegister64(regt), std::bit_cast<s32>(CP0_STATUS_READ_MASK));
+					}
 				}
 
 				void recMTC0()

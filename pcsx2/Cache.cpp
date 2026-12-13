@@ -10,6 +10,8 @@ using namespace vtlb_private;
 
 namespace
 {
+	constexpr int EE_CACHE_SET_COUNT = 64;
+	constexpr int EE_CACHE_WAY_COUNT = 2;
 
 	union alignas(64) CacheData
 	{
@@ -34,7 +36,7 @@ namespace
 		// 3: Lock flag.
 		// 2-0: Unused.
 
-		enum Flags : decltype(rawValue)
+		enum Flags : uptr
 		{
 			DIRTY_FLAG = 0x40,
 			VALID_FLAG = 0x20,
@@ -77,7 +79,26 @@ namespace
 
 		bool matches(uptr other) const
 		{
-			return isValid() && addr() == (other & ~ALL_BITS);
+			return (rawValue & (~ALL_BITS | VALID_FLAG)) == ((other & ~ALL_BITS) | VALID_FLAG);
+		}
+
+		u32 guestTag() const
+		{
+			const uptr offset = addr() - reinterpret_cast<uptr>(eeMem->Main);
+			const u32 page = isValidPFN() && offset < Ps2MemSize::ExposedRam ? static_cast<u32>(offset) : 0;
+			return page | static_cast<u32>(flags());
+		}
+
+		void setGuestTag(u32 value)
+		{
+			// TagLo contains a guest page number. Never retain the old host mapping bit.
+			const u32 page = value & ~static_cast<u32>(ALL_BITS);
+			rawValue = value & ALL_FLAGS;
+			if (page < Ps2MemSize::ExposedRam)
+			{
+				setAddr(reinterpret_cast<uptr>(eeMem->Main + page));
+				setValidPFN(true);
+			}
 		}
 
 		void clear()
@@ -126,7 +147,7 @@ namespace
 			CACHE_LOG("Write back at %zx", target);
 			if (tag.isValidPFN())
 			{
-				*reinterpret_cast<CacheData*>(target) = data;
+				std::memcpy(reinterpret_cast<void*>(target), &data, sizeof(data));
 			}
 			tag.clearDirty();
 		}
@@ -159,13 +180,14 @@ namespace
 
 	struct CacheSet
 	{
-		CacheTag tags[2];
-		CacheData data[2];
+		CacheTag tags[EE_CACHE_WAY_COUNT];
 	};
 
 	struct Cache
 	{
-		CacheSet sets[64];
+		// Keep tag probes contiguous without padding each pair to a 64-byte data line.
+		CacheSet sets[EE_CACHE_SET_COUNT];
+		CacheData data[EE_CACHE_SET_COUNT][EE_CACHE_WAY_COUNT];
 
 		int setIdxFor(u32 vaddr) const
 		{
@@ -174,7 +196,7 @@ namespace
 
 		CacheLine lineAt(int idx, int way)
 		{
-			return {sets[idx].tags[way], sets[idx].data[way], idx};
+			return {sets[idx].tags[way], data[idx][way], idx};
 		}
 	};
 
@@ -188,9 +210,9 @@ void resetCache()
 
 void writebackCache()
 {
-	for (int i = 0; i < 64; i++)
+	for (int i = 0; i < EE_CACHE_SET_COUNT; i++)
 	{
-		for (int j = 0; j < 2; j++)
+		for (int j = 0; j < EE_CACHE_WAY_COUNT; j++)
 		{
 			cache.lineAt(i, j).writeBackIfNeeded();
 		}
@@ -199,17 +221,15 @@ void writebackCache()
 
 static bool findInCache(const CacheSet& set, uptr ppf, int* way)
 {
-	const auto check = [&](int checkWay) -> bool {
-		if (!set.tags[checkWay].matches(ppf))
+	for (int i = 0; i < EE_CACHE_WAY_COUNT; i++)
+	{
+		if (set.tags[i].matches(ppf))
 		{
-			return false;
+			*way = i;
+			return true;
 		}
-
-		*way = checkWay;
-		return true;
-	};
-
-	return check(0) || check(1);
+	}
+	return false;
 }
 
 static int getFreeCache(u32 mem, int* way, bool validPFN)
@@ -218,7 +238,6 @@ static int getFreeCache(u32 mem, int* way, bool validPFN)
 	const CacheSet& set = cache.sets[setIdx];
 	const VTLBVirtual vmv = vtlbdata.vmap[mem >> VTLB_PAGE_BITS];
 
-	*way = set.tags[0].lrf() ^ set.tags[1].lrf();
 	if (validPFN)
 	{
 		pxAssertMsg(!vmv.isHandler(mem), "Cache currently only supports non-handler addresses!");
@@ -232,53 +251,33 @@ static int getFreeCache(u32 mem, int* way, bool validPFN)
 		CACHE_LOG("Cache off!");
 	}
 
+	// Locks restrict replacement. A hit still belongs to the matching way.
 	if (findInCache(set, ppf, way))
 	{
-		[[unlikely]]
-		if (set.tags[*way].isLocked())
-		{
-			// Check the other way
-			if (set.tags[*way ^ 1].isLocked())
-			{
-				Console.Error("CACHE: SECOND WAY IS LOCKED.", setIdx, *way);
-			}
-			else
-			{
-				// Force the unlocked way
-				*way ^= 1;
-			}
-		}
+		return setIdx;
 	}
-	else
+
+	int victim = set.tags[0].lrf() ^ set.tags[1].lrf();
+	if (set.tags[victim].isLocked()) [[unlikely]]
 	{
-		int newWay = set.tags[0].lrf() ^ set.tags[1].lrf();
-		[[unlikely]]
-		if (set.tags[newWay].isLocked())
+		victim ^= 1;
+		if (set.tags[victim].isLocked()) [[unlikely]]
 		{
-			// If the new way is locked, we force the unlocked way, ignoring the lrf bits.
-			newWay = newWay ^ 1;
-			[[unlikely]]
-			if (set.tags[newWay].isLocked())
-			{
-				Console.Warning("CACHE: SECOND WAY IS LOCKED.", setIdx, *way);
-			}
+			Console.Warning("CACHE: SECOND WAY IS LOCKED.");
 		}
-		*way = newWay;
-
-		CacheLine line = cache.lineAt(setIdx, newWay);
-		line.writeBackIfNeeded();
-		line.tag.setValidPFN(validPFN);
-		line.load(ppf);
-		line.tag.toggleLRF();
 	}
-
+	*way = victim;
+	CacheLine line = cache.lineAt(setIdx, victim);
+	line.writeBackIfNeeded();
+	line.tag.setValidPFN(validPFN);
+	line.load(ppf);
+	line.tag.toggleLRF();
 	return setIdx;
 }
 
 template <bool Write, int Bytes>
 void* prepareCacheAccess(u32 mem, int* way, int* idx, bool validPFN = true)
 {
-	*way = 0;
 	*idx = getFreeCache(mem, way, validPFN);
 	CacheLine line = cache.lineAt(*idx, *way);
 	if (Write)
@@ -296,7 +295,7 @@ void writeCache(u32 mem, Int value, bool validPFN)
 	void* addr = prepareCacheAccess<true, sizeof(Int)>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache%d %8.8x adding to %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
-	*reinterpret_cast<Int*>(addr) = value;
+	std::memcpy(addr, &value, sizeof(value));
 }
 
 void writeCache8(u32 mem, u8 value, bool validPFN)
@@ -325,7 +324,7 @@ void writeCache128(u32 mem, const mem128_t* value, bool validPFN)
 	void* addr = prepareCacheAccess<true, sizeof(mem128_t)>(mem, &way, &idx, validPFN);
 
 	CACHE_LOG("writeCache128 %8.8x adding to %d, way %x, lo %llx, hi %llx", mem, idx, way, value->lo, value->hi);
-	*reinterpret_cast<mem128_t*>(addr) = *value;
+	std::memcpy(addr, value, sizeof(*value));
 }
 
 template <typename Int>
@@ -334,7 +333,8 @@ Int readCache(u32 mem, bool validPFN)
 	int way, idx;
 	void* addr = prepareCacheAccess<false, sizeof(Int)>(mem, &way, &idx, validPFN);
 
-	Int value = *reinterpret_cast<Int*>(addr);
+	Int value;
+	std::memcpy(&value, addr, sizeof(value));
 	CACHE_LOG("readCache%d %8.8x from %d, way %d, value %llx", 8 * sizeof(value), mem, idx, way, value);
 	return value;
 }
@@ -442,7 +442,7 @@ namespace R5900
 						const int way = static_cast<int>(addr & 0x1u);
 						CacheLine line = cache.lineAt(index, way);
 
-						cpuRegs.CP0.n.TagLo = *reinterpret_cast<u32*>(&line.data.bytes[addr & 0x3Cu]);
+						std::memcpy(&cpuRegs.CP0.n.TagLo, &line.data.bytes[addr & 0x3Cu], sizeof(u32));
 
 						CACHE_LOG("CACHE DXLDT addr %x, index %d, way %d, DATA %x OP %x", addr, index, way, cpuRegs.CP0.n.TagLo, cpuRegs.code);
 						break;
@@ -458,11 +458,10 @@ namespace R5900
 						// For speed, we will do it here.
 						line.writeBackIfNeeded();
 
-						// Our tags don't contain PS2 paddrs (instead they contain x86 addrs)
-						cpuRegs.CP0.n.TagLo = line.tag.flags();
+						cpuRegs.CP0.n.TagLo = line.tag.guestTag();
 
 						CACHE_LOG("CACHE DXLTG addr %x, index %d, way %d, DATA %x OP %x ", addr, index, way, cpuRegs.CP0.n.TagLo, cpuRegs.code);
-						CACHE_LOG("WARNING: DXLTG emulation supports flags only, things could break");
+
 						break;
 					}
 
@@ -472,7 +471,7 @@ namespace R5900
 						const int way = static_cast<int>(addr & 0x1u);
 						CacheLine line = cache.lineAt(index, way);
 
-						*reinterpret_cast<u32*>(&line.data.bytes[addr & 0x3Cu]) = cpuRegs.CP0.n.TagLo;
+						std::memcpy(&line.data.bytes[addr & 0x3Cu], &cpuRegs.CP0.n.TagLo, sizeof(u32));
 
 						CACHE_LOG("CACHE DXSDT addr %x, index %d, way %d, DATA %x OP %x", addr, index, way, cpuRegs.CP0.n.TagLo, cpuRegs.code);
 						break;
@@ -484,9 +483,7 @@ namespace R5900
 						const int way = static_cast<int>(addr & 0x1u);
 						CacheLine line = cache.lineAt(index, way);
 
-						line.tag.setAddr(cpuRegs.CP0.n.TagLo);
-						line.tag.rawValue &= ~CacheTag::ALL_FLAGS;
-						line.tag.rawValue |= (cpuRegs.CP0.n.TagLo & CacheTag::ALL_FLAGS);
+						line.tag.setGuestTag(cpuRegs.CP0.n.TagLo);
 
 						CACHE_LOG("CACHE DXSTG addr %x, index %d, way %d, DATA %x OP %x", addr, index, way, cpuRegs.CP0.n.TagLo, cpuRegs.code);
 						break;

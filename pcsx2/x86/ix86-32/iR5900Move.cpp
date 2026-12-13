@@ -296,30 +296,14 @@ void recMTLO1()
 	EE::Profiler.EmitOp(eeOpcode::MTLO1);
 }
 
-//// MOVZ
-// if (rt == 0) then rd <- rs
-static void recMOVZtemp_const()
+// A known-taken move only needs Rs. Let the allocator reuse a dead source
+// and avoid loading the old destination or materializing the condition.
+static void MoveConstantSource()
 {
 	g_cpuConstRegs[MIPS_Rd].UD[0] = g_cpuConstRegs[MIPS_Rs].UD[0];
 }
 
-static void recMOVZtemp_consts(int info)
-{
-	// we need the constant anyway, so just force it into a register
-	const int regs = (static_cast<u32>(info) & PROCESS_EE_S) ? EEREC_S : _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-	if (static_cast<u32>(info) & PROCESS_EE_T)
-	{
-		xTEST(xRegister64(EEREC_T), xRegister64(EEREC_T));
-	}
-	else
-	{
-		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]], 0);
-	}
-
-	xCMOVE(xRegister64(EEREC_D), xRegister64(regs));
-}
-
-static void recMOVZtemp_constt(int info)
+static void MoveSource(int info)
 {
 	if (static_cast<u32>(info) & PROCESS_EE_S)
 	{
@@ -331,8 +315,19 @@ static void recMOVZtemp_constt(int info)
 	}
 }
 
-static void recMOVZtemp_(int info)
+template <bool Nonzero, bool ConstantSource>
+static void MoveConditionalSource(int info)
 {
+	// Materialize constants before TEST, since allocation may change flags.
+	int source = (static_cast<u32>(info) & PROCESS_EE_S) ? EEREC_S : -1;
+	if constexpr (ConstantSource)
+	{
+		if (source < 0)
+		{
+			source = _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
+		}
+	}
+
 	if (static_cast<u32>(info) & PROCESS_EE_T)
 	{
 		xTEST(xRegister64(EEREC_T), xRegister64(EEREC_T));
@@ -342,104 +337,60 @@ static void recMOVZtemp_(int info)
 		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]], 0);
 	}
 
-	if (static_cast<u32>(info) & PROCESS_EE_S)
+	const xImpl_CMov& move = Nonzero ? xCMOVNE : xCMOVE;
+	if (source >= 0)
 	{
-		xCMOVE(xRegister64(EEREC_D), xRegister64(EEREC_S));
+		move(xRegister64(EEREC_D), xRegister64(source));
 	}
 	else
 	{
-		xCMOVE(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
+		move(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
 	}
 }
 
-// Specify READD here, because we might not write to it, and want to preserve the value.
-static EERECOMPILE_CODERC0(MOVZtemp, XMMINFO_READS | XMMINFO_READT | XMMINFO_READD | XMMINFO_WRITED | XMMINFO_NORENAME);
+template <bool Nonzero>
+static void RecompileConditionalMove()
+{
+	if (MIPS_Rd == 0)
+	{
+		return;
+	}
+	if (MIPS_Rs == MIPS_Rd)
+	{
+		return;
+	}
+	if (GPR_IS_CONST2(MIPS_Rs, MIPS_Rd))
+	{
+		if (g_cpuConstRegs[MIPS_Rs].UD[0] == g_cpuConstRegs[MIPS_Rd].UD[0])
+		{
+			return;
+		}
+	}
+
+	const bool known = GPR_IS_CONST1(MIPS_Rt);
+	if (known)
+	{
+		if ((g_cpuConstRegs[MIPS_Rt].UD[0] != 0) != Nonzero)
+		{
+			return;
+		}
+	}
+
+	EE::Profiler.EmitOp(Nonzero ? eeOpcode::MOVNtemp : eeOpcode::MOVZtemp);
+	constexpr int write = XMMINFO_READS | XMMINFO_WRITED;
+	constexpr int conditional = write | XMMINFO_READT | XMMINFO_READD | XMMINFO_NORENAME;
+	eeRecompileCodeRC0(MoveConstantSource, MoveConditionalSource<Nonzero, true>, MoveSource,
+		MoveConditionalSource<Nonzero, false>, known ? write : conditional);
+}
 
 void recMOVZ()
 {
-	if (MIPS_Rs == MIPS_Rd)
-	{
-		return;
-	}
-
-	if (GPR_IS_CONST1(MIPS_Rt) && g_cpuConstRegs[MIPS_Rt].UD[0] != 0)
-	{
-		return;
-	}
-
-	recMOVZtemp();
+	RecompileConditionalMove<false>();
 }
-
-//// MOVN
-static void recMOVNtemp_const()
-{
-	g_cpuConstRegs[MIPS_Rd].UD[0] = g_cpuConstRegs[MIPS_Rs].UD[0];
-}
-
-static void recMOVNtemp_consts(int info)
-{
-	// we need the constant anyway, so just force it into a register
-	const int regs = (static_cast<u32>(info) & PROCESS_EE_S) ? EEREC_S : _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-	if (static_cast<u32>(info) & PROCESS_EE_T)
-	{
-		xTEST(xRegister64(EEREC_T), xRegister64(EEREC_T));
-	}
-	else
-	{
-		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]], 0);
-	}
-
-	xCMOVNE(xRegister64(EEREC_D), xRegister64(regs));
-}
-
-static void recMOVNtemp_constt(int info)
-{
-	if (static_cast<u32>(info) & PROCESS_EE_S)
-	{
-		xMOV(xRegister64(EEREC_D), xRegister64(EEREC_S));
-	}
-	else
-	{
-		xMOV(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
-	}
-}
-
-static void recMOVNtemp_(int info)
-{
-	if (static_cast<u32>(info) & PROCESS_EE_T)
-	{
-		xTEST(xRegister64(EEREC_T), xRegister64(EEREC_T));
-	}
-	else
-	{
-		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]], 0);
-	}
-
-	if (static_cast<u32>(info) & PROCESS_EE_S)
-	{
-		xCMOVNE(xRegister64(EEREC_D), xRegister64(EEREC_S));
-	}
-	else
-	{
-		xCMOVNE(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
-	}
-}
-
-static EERECOMPILE_CODERC0(MOVNtemp, XMMINFO_READS | XMMINFO_READT | XMMINFO_READD | XMMINFO_WRITED | XMMINFO_NORENAME);
 
 void recMOVN()
 {
-	if (MIPS_Rs == MIPS_Rd)
-	{
-		return;
-	}
-
-	if (GPR_IS_CONST1(MIPS_Rt) && g_cpuConstRegs[MIPS_Rt].UD[0] == 0)
-	{
-		return;
-	}
-
-	recMOVNtemp();
+	RecompileConditionalMove<true>();
 }
 
 #endif

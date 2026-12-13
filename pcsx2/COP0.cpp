@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-#include <bit>
-
 #include "Common.h"
-
-#include <bit>
 #include "COP0.h"
+
+#include <algorithm>
+#include <bit>
 
 // Updates the CPU's mode of operation (either, Kernel, Supervisor, or User modes).
 // Currently the different modes are not implemented.
@@ -232,11 +231,68 @@ PCSX2_FORCE_INLINE void COP0_UpdatePCCR()
 //
 
 
+template <bool map>
+static void UpdateTLBHalf(const tlbs& t, u32 start, u32 physical)
+{
+	const u32 pages = t.Mask() + 1u;
+	if (!std::has_single_bit(pages)) [[unlikely]]
+	{
+		// Non-contiguous masks require the original per-page match.
+		const u32 mask = ((~t.Mask()) << 1) & 0xfffffu;
+		for (u32 page = 0; page < pages; page++)
+		{
+			const u32 address = start + (page << 12);
+			if (((address ^ t.VPN2()) >> 12) & mask)
+			{
+				continue;
+			}
+			if constexpr (map)
+			{
+				memSetPageAddr(address, physical + (page << 12));
+			}
+			else
+			{
+				memClearPageAddr(address);
+			}
+			Cpu->Clear(address, 0x400);
+		}
+		return;
+	}
+
+	const u32 bytes = pages << 12;
+	if constexpr (map)
+	{
+		vtlb_VMap(start, physical, bytes);
+	}
+	else
+	{
+		vtlb_VMapUnmap(start, bytes);
+	}
+
+	// A recompiler lookup entry covers 64 KiB. Larger TLB pages may
+	// cross into a different physical alias or an unmapped entry.
+	const u32 chunk = std::min(bytes, 0x10000u);
+	for (u32 offset = 0; offset < bytes; offset += chunk)
+	{
+		Cpu->Clear(start + offset, chunk / sizeof(u32));
+	}
+}
+
+template <bool map>
+static void UpdateTLBPages(const tlbs& t)
+{
+	if (t.EntryLo0.V)
+	{
+		UpdateTLBHalf<map>(t, t.VPN2(), t.PFN0());
+	}
+	if (t.EntryLo1.V)
+	{
+		UpdateTLBHalf<map>(t, t.VPN2() + ((t.Mask() + 1u) << 12), t.PFN1());
+	}
+}
+
 void MapTLB(const tlbs& t, int i)
 {
-	u32 mask, addr;
-	u32 saddr, eaddr;
-
 	COP0_LOG("MAP TLB %d: 0x%08X-> [0x%08X 0x%08X] S=%d G=%d ASID=%d Mask=0x%03X EntryLo0 PFN=%x EntryLo0 Cache=%x EntryLo1 PFN=%x EntryLo1 Cache=%x VPN2=%x",
 		i, t.VPN2(), t.PFN0(), t.PFN1(), t.isSPR() >> 31, t.isGlobal(), t.EntryHi.ASID,
 		t.Mask(), t.EntryLo0.PFN, t.EntryLo0.C, t.EntryLo1.PFN, t.EntryLo1.C, t.VPN2());
@@ -256,113 +312,111 @@ void MapTLB(const tlbs& t, int i)
 	}
 	else
 	{
-		if (t.EntryLo0.V)
-		{
-			mask = ((~t.Mask()) << 1) & 0xfffff;
-			saddr = t.VPN2() >> 12;
-			eaddr = saddr + t.Mask() + 1;
-
-			for (addr = saddr; addr < eaddr; addr++)
-			{
-				if ((addr & mask) == ((t.VPN2() >> 12) & mask))
-				{ //match
-					memSetPageAddr(addr << 12, t.PFN0() + ((addr - saddr) << 12));
-					Cpu->Clear(addr << 12, 0x400);
-				}
-			}
-		}
-
-		if (t.EntryLo1.V)
-		{
-			mask = ((~t.Mask()) << 1) & 0xfffff;
-			saddr = (t.VPN2() >> 12) + t.Mask() + 1;
-			eaddr = saddr + t.Mask() + 1;
-
-			for (addr = saddr; addr < eaddr; addr++)
-			{
-				if ((addr & mask) == ((t.VPN2() >> 12) & mask))
-				{ //match
-					memSetPageAddr(addr << 12, t.PFN1() + ((addr - saddr) << 12));
-					Cpu->Clear(addr << 12, 0x400);
-				}
-			}
-		}
+		UpdateTLBPages<true>(t);
 	}
 }
 
-__inline u32 ConvertPageMask(const u32 PageMask)
+CachedVirtualPages cachedVirtualPages;
+static u8 s_cached_slots[48];
+
+static void AddCachedTLB(const tlbs& t, int slot)
 {
-	const u32 mask = std::popcount(PageMask >> 13);
+	if (t.isSPR())
+	{
+		return;
+	}
+	const bool even = t.EntryLo0.V && t.EntryLo0.isCached();
+	const bool odd = t.EntryLo1.V && t.EntryLo1.isCached();
+	const bool cacheable = even || odd;
+	if (!cacheable)
+	{
+		return;
+	}
 
-	pxAssertMsg(!((mask & 1) || mask > 12), "Invalid page mask for this TLB entry. EE cache doesn't know what to do here.");
+	std::fill_n(cachedVirtualPages.decisions, std::size(cachedVirtualPages.decisions), 0u);
+	const size_t idx = cachedTlbs.count++;
+	pxAssert(idx < std::size(s_cached_slots));
+	const u32 page_size = (t.Mask() + 1u) << 12;
+	s_cached_slots[idx] = static_cast<u8>(slot);
+	cachedVirtualPages.even[idx] = t.VPN2();
+	cachedVirtualPages.odd[idx] = t.VPN2() + page_size;
+	cachedTlbs.CacheEnabled0[idx] = even ? ~0u : 0u;
+	cachedTlbs.CacheEnabled1[idx] = odd ? ~0u : 0u;
+	cachedTlbs.PFN0s[idx] = t.PFN0();
+	cachedTlbs.PFN1s[idx] = t.PFN1();
+	cachedTlbs.PageMasks[idx] = page_size - 1u;
+}
 
-	return (1 << (12 + mask)) - 1;
+void RebuildCachedTLBs()
+{
+	cachedTlbs.count = 0;
+	for (int slot = 0; slot < 48; slot++)
+	{
+		AddCachedTLB(tlb[slot], slot);
+	}
+}
+
+static void RemoveCachedTLB(int slot)
+{
+	// The slot identifies the mapping even when two aliases have identical PFNs.
+	for (size_t idx = 0; idx < cachedTlbs.count; idx++)
+	{
+		if (s_cached_slots[idx] != slot)
+		{
+			continue;
+		}
+		std::fill_n(cachedVirtualPages.decisions, std::size(cachedVirtualPages.decisions), 0u);
+		const size_t last = --cachedTlbs.count;
+		s_cached_slots[idx] = s_cached_slots[last];
+		cachedVirtualPages.even[idx] = cachedVirtualPages.even[last];
+		cachedVirtualPages.odd[idx] = cachedVirtualPages.odd[last];
+		cachedTlbs.CacheEnabled0[idx] = cachedTlbs.CacheEnabled0[last];
+		cachedTlbs.CacheEnabled1[idx] = cachedTlbs.CacheEnabled1[last];
+		cachedTlbs.PFN0s[idx] = cachedTlbs.PFN0s[last];
+		cachedTlbs.PFN1s[idx] = cachedTlbs.PFN1s[last];
+		cachedTlbs.PageMasks[idx] = cachedTlbs.PageMasks[last];
+		break;
+	}
 }
 
 void UnmapTLB(const tlbs& t, int i)
 {
-	//Console.WriteLn("Clear TLB %d: %08x-> [%08x %08x] S=%d G=%d ASID=%d Mask= %03X", i,t.VPN2,t.PFN0,t.PFN1,t.S,t.G,t.ASID,t.Mask);
-	u32 mask, addr;
-	u32 saddr, eaddr;
-
 	if (t.isSPR())
 	{
-		vtlb_VMapUnmap(t.VPN2(), 0x4000);
+		vtlb_VMapUnmap(t.VPN2(), Ps2MemSize::Scratch);
 		return;
 	}
 
-	if (t.EntryLo0.V)
+	UpdateTLBPages<false>(t);
+	RemoveCachedTLB(i);
+}
+
+// VMap replaces existing mappings, retaining an identical fastmem view.
+// Only unmap halves which the replacement will no longer cover. MapTLB
+// still refreshes translation metadata and invalidates compiled code.
+static void RetireTLBMapping(const tlbs& old, const tlbs& replacement, int slot)
+{
+	const bool same_range = old.VPN2() == replacement.VPN2() && old.Mask() == replacement.Mask();
+	if (!same_range || old.isSPR() || replacement.isSPR())
 	{
-		mask = ((~t.Mask()) << 1) & 0xfffff;
-		saddr = t.VPN2() >> 12;
-		eaddr = saddr + t.Mask() + 1;
-		//	Console.WriteLn("Clear TLB: %08x ~ %08x",saddr,eaddr-1);
-		for (addr = saddr; addr < eaddr; addr++)
-		{
-			if ((addr & mask) == ((t.VPN2() >> 12) & mask))
-			{ //match
-				memClearPageAddr(addr << 12);
-				Cpu->Clear(addr << 12, 0x400);
-			}
-		}
+		UnmapTLB(old, slot);
+		return;
 	}
 
-	if (t.EntryLo1.V)
+	if (old.EntryLo0.V && !replacement.EntryLo0.V)
 	{
-		mask = ((~t.Mask()) << 1) & 0xfffff;
-		saddr = (t.VPN2() >> 12) + t.Mask() + 1;
-		eaddr = saddr + t.Mask() + 1;
-		//	Console.WriteLn("Clear TLB: %08x ~ %08x",saddr,eaddr-1);
-		for (addr = saddr; addr < eaddr; addr++)
-		{
-			if ((addr & mask) == ((t.VPN2() >> 12) & mask))
-			{ //match
-				memClearPageAddr(addr << 12);
-				Cpu->Clear(addr << 12, 0x400);
-			}
-		}
+		UpdateTLBHalf<false>(old, old.VPN2(), old.PFN0());
 	}
-
-	for (size_t i = 0; i < cachedTlbs.count; i++)
+	if (old.EntryLo1.V && !replacement.EntryLo1.V)
 	{
-		if (cachedTlbs.PFN0s[i] == t.PFN0() && cachedTlbs.PFN1s[i] == t.PFN1() && cachedTlbs.PageMasks[i] == ConvertPageMask(t.PageMask.UL))
-		{
-			for (size_t j = i; j < cachedTlbs.count - 1; j++)
-			{
-				cachedTlbs.CacheEnabled0[j] = cachedTlbs.CacheEnabled0[j + 1];
-				cachedTlbs.CacheEnabled1[j] = cachedTlbs.CacheEnabled1[j + 1];
-				cachedTlbs.PFN0s[j] = cachedTlbs.PFN0s[j + 1];
-				cachedTlbs.PFN1s[j] = cachedTlbs.PFN1s[j + 1];
-				cachedTlbs.PageMasks[j] = cachedTlbs.PageMasks[j + 1];
-			}
-			cachedTlbs.count--;
-			break;
-		}
+		UpdateTLBHalf<false>(old, old.VPN2() + ((old.Mask() + 1u) << 12), old.PFN1());
 	}
+	RemoveCachedTLB(slot);
 }
 
 void WriteTLB(int i)
 {
+	const tlbs old = tlb[i];
 	tlb[i].PageMask.UL = cpuRegs.CP0.n.PageMask;
 	tlb[i].EntryHi.UL = cpuRegs.CP0.n.EntryHi;
 	tlb[i].EntryLo0.UL = cpuRegs.CP0.n.EntryLo0;
@@ -388,18 +442,8 @@ void WriteTLB(int i)
 		}
 	}
 
-	if (!tlb[i].isSPR() && ((tlb[i].EntryLo0.V && tlb[i].EntryLo0.isCached()) || (tlb[i].EntryLo1.V && tlb[i].EntryLo1.isCached())))
-	{
-		const size_t idx = cachedTlbs.count;
-		cachedTlbs.CacheEnabled0[idx] = tlb[i].EntryLo0.isCached() ? ~0 : 0;
-		cachedTlbs.CacheEnabled1[idx] = tlb[i].EntryLo1.isCached() ? ~0 : 0;
-		cachedTlbs.PFN1s[idx] = tlb[i].PFN1();
-		cachedTlbs.PFN0s[idx] = tlb[i].PFN0();
-		cachedTlbs.PageMasks[idx] = ConvertPageMask(tlb[i].PageMask.UL);
-
-		cachedTlbs.count++;
-	}
-
+	RetireTLBMapping(old, tlb[i], i);
+	AddCachedTLB(tlb[i], i);
 	MapTLB(tlb[i], i);
 }
 
@@ -450,7 +494,6 @@ namespace R5900
 						cpuRegs.CP0.n.Index, cpuRegs.CP0.n.PageMask, cpuRegs.CP0.n.EntryHi,
 						cpuRegs.CP0.n.EntryLo0, cpuRegs.CP0.n.EntryLo1);
 
-					UnmapTLB(tlb[j], j);
 					WriteTLB(j);
 				}
 
@@ -468,7 +511,6 @@ namespace R5900
 						cpuRegs.CP0.n.Random, cpuRegs.CP0.n.PageMask, cpuRegs.CP0.n.EntryHi,
 						cpuRegs.CP0.n.EntryLo0, cpuRegs.CP0.n.EntryLo1);
 
-					UnmapTLB(tlb[j], j);
 					WriteTLB(j);
 				}
 
@@ -517,7 +559,7 @@ namespace R5900
 					switch (MIPS_Rd)
 					{
 						case 12:
-							cpuRegs.GPR.r[MIPS_Rt].SD[0] = (s32)(cpuRegs.CP0.r[MIPS_Rd] & 0xf0c79c1f);
+							cpuRegs.GPR.r[MIPS_Rt].SD[0] = std::bit_cast<s32>(cpuRegs.CP0.r[MIPS_Rd] & CP0_STATUS_READ_MASK);
 							break;
 
 						case 25:
@@ -545,12 +587,8 @@ cpuRegs.PERF.n.pccr, cpuRegs.PERF.n.pcr0, cpuRegs.PERF.n.pcr1, _Imm_ & 0x3F);*/
 
 						case 9:
 						{
-							s64 incr = std::bit_cast<s64>(cpuRegs.cycle - cpuRegs.lastCOP0Cycle);
-							if (incr == 0)
-							{
-								incr++;
-							}
-							cpuRegs.CP0.n.Count += incr;
+							const u64 elapsed = cpuRegs.cycle - cpuRegs.lastCOP0Cycle;
+							cpuRegs.CP0.n.Count += elapsed ? static_cast<u32>(elapsed) : 1u;
 							cpuRegs.lastCOP0Cycle = cpuRegs.cycle;
 							if (!MIPS_Rt)
 							{

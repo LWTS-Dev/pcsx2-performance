@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <array>
+#include <bit>
+
 #include "Common.h"
+#include "GS/MultiISA.h"
 #include "R5900OpcodeTables.h"
 #include "iR5900.h"
 #include "common/BitUtils.h"
@@ -481,45 +485,74 @@ void recPLZCW()
 				}
 
 				////////////////////////////////////////////////////
+				// Gather even elements from Rt into the low half and Rs into
+				// the high half. A zero source needs no register or second shuffle.
+				template <u32 Bytes>
+				static void PackEvenElements()
+				{
+					alignas(16) static constexpr std::array<u8, 32> masks = [] {
+						std::array<u8, 32> result{};
+						result.fill(0x80);
+						for (u32 i = 0; i < 8; ++i)
+						{
+							const u8 index = static_cast<u8>(i + (i / Bytes) * Bytes);
+							result[i] = index;
+							result[24 + i] = index;
+						}
+						return result;
+					}();
+					const int info = eeRecompileCodeXMM((MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) |
+														(MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
+					const xRegisterSSE dst(EEREC_D);
+					if (!MIPS_Rs && !MIPS_Rt)
+					{
+						xPXOR(dst, dst);
+					}
+					else if (!MIPS_Rs)
+					{
+						xPSHUF.B(dst, xRegisterSSE(EEREC_T), ptr[masks.data()]);
+					}
+					else if (!MIPS_Rt)
+					{
+						xPSHUF.B(dst, xRegisterSSE(EEREC_S), ptr[masks.data() + 16]);
+					}
+					else if constexpr (Bytes == 4)
+					{
+						if (CanUse3Arg({static_cast<u32>(EEREC_D), static_cast<u32>(EEREC_T), static_cast<u32>(EEREC_S)}))
+						{
+							xSHUF.PS(dst, xRegisterSSE(EEREC_T), xRegisterSSE(EEREC_S), 0x88);
+						}
+						else
+						{
+							// Two-operand SSE with Rd == Rs. Swap the packed halves.
+							xSHUF.PS(dst, xRegisterSSE(EEREC_T), 0x88);
+							xPSHUF.D(dst, dst, 0x4e);
+						}
+					}
+					else if (MIPS_Rs == MIPS_Rt)
+					{
+						xPSHUF.B(dst, xRegisterSSE(EEREC_T), ptr[masks.data()]);
+						xPUNPCK.LQDQ(dst, dst);
+					}
+					else
+					{
+						const int temp = _allocTempXMMreg(XMMT_INT);
+						xPSHUF.B(xRegisterSSE(temp), xRegisterSSE(EEREC_S), ptr[masks.data()]);
+						xPSHUF.B(dst, xRegisterSSE(EEREC_T), ptr[masks.data()]);
+						xPUNPCK.LQDQ(dst, xRegisterSSE(temp));
+						_freeXMMreg(temp);
+					}
+					_clearNeededXMMregs();
+				}
+
 				void recPPACW()
 				{
 					if (!MIPS_Rd)
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PPACW);
-
-					int const info = eeRecompileCodeXMM(((MIPS_Rs != 0) ? XMMINFO_READS : XMMINFO_NONE) | XMMINFO_READT | XMMINFO_WRITED);
-
-					if (MIPS_Rs == 0)
-					{
-						xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-						xPSRL.DQ(xRegisterSSE(EEREC_D), 8);
-					}
-					else
-					{
-						int const t0reg = _allocTempXMMreg(XMMT_INT);
-						if (EEREC_D == EEREC_T)
-						{
-							xPSHUF.D(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 0x88);
-							xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-							xPUNPCK.LQDQ(xRegisterSSE(EEREC_D), xRegisterSSE(t0reg));
-							_freeXMMreg(t0reg);
-						}
-						else
-						{
-							xPSHUF.D(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T), 0x88);
-							xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S), 0x88);
-							xPUNPCK.LQDQ(xRegisterSSE(t0reg), xRegisterSSE(EEREC_D));
-
-							// swap mmx regs.. don't ask
-							xmmregs[t0reg] = xmmregs[EEREC_D];
-							xmmregs[EEREC_D].inuse = 0;
-						}
-					}
-
-					_clearNeededXMMregs();
+					PackEvenElements<4>();
 				}
 
 				void recPPACH()
@@ -528,72 +561,20 @@ void recPLZCW()
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PPACH);
-
-					int const info = eeRecompileCodeXMM((MIPS_Rs != 0 ? XMMINFO_READS : XMMINFO_NONE) | XMMINFO_READT | XMMINFO_WRITED);
-					if (MIPS_Rs == 0)
-					{
-						xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-						xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0x88);
-						xPSLL.DQ(xRegisterSSE(EEREC_D), 4);
-						xPSRL.DQ(xRegisterSSE(EEREC_D), 8);
-					}
-					else
-					{
-						int const t0reg = _allocTempXMMreg(XMMT_INT);
-						xPSHUF.LW(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 0x88);
-						xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-						xPSHUF.HW(xRegisterSSE(t0reg), xRegisterSSE(t0reg), 0x88);
-						xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0x88);
-
-						xPSRL.DQ(xRegisterSSE(t0reg), 4);
-						xPSRL.DQ(xRegisterSSE(EEREC_D), 4);
-						xPUNPCK.LQDQ(xRegisterSSE(EEREC_D), xRegisterSSE(t0reg));
-
-						_freeXMMreg(t0reg);
-					}
-					_clearNeededXMMregs();
+					PackEvenElements<2>();
 				}
 
-				////////////////////////////////////////////////////
 				void recPPACB()
 				{
 					if (!MIPS_Rd)
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PPACB);
-
-					int const info = eeRecompileCodeXMM((MIPS_Rs != 0 ? XMMINFO_READS : XMMINFO_NONE) | XMMINFO_READT | XMMINFO_WRITED);
-					if (MIPS_Rs == 0)
-					{
-						const int t0reg = _allocTempXMMreg(XMMT_INT);
-
-						xPSLL.W(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 8);
-						xPXOR(xRegisterSSE(t0reg), xRegisterSSE(t0reg));
-						xPSRL.W(xRegisterSSE(EEREC_D), 8);
-						xPACK.USWB(xRegisterSSE(EEREC_D), xRegisterSSE(t0reg));
-
-						_freeXMMreg(t0reg);
-					}
-					else
-					{
-						const int t0reg = _allocTempXMMreg(XMMT_INT);
-
-						xPSLL.W(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 8);
-						xPSLL.W(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 8);
-						xPSRL.W(xRegisterSSE(t0reg), 8);
-						xPSRL.W(xRegisterSSE(EEREC_D), 8);
-
-						xPACK.USWB(xRegisterSSE(EEREC_D), xRegisterSSE(t0reg));
-						_freeXMMreg(t0reg);
-					}
-					_clearNeededXMMregs();
+					PackEvenElements<1>();
 				}
 
-				////////////////////////////////////////////////////
 				void recPEXT5()
 				{
 					if (!MIPS_Rd)
@@ -1388,7 +1369,21 @@ void recPLZCW()
 					_clearNeededXMMregs();
 				}
 
-				alignas(16) static u32 tempqw[8];
+				// QFSRV selects a 16-byte window in Rt || Rs. PSHUFB zeros a
+				// lane when its selector has bit 7 set.
+				alignas(32) static constexpr std::array<u8, 16 * 32> s_qfsrv_masks = [] {
+					std::array<u8, 16 * 32> masks{};
+					for (u32 shift = 0; shift < 16; ++shift)
+					{
+						for (u32 lane = 0; lane < 16; ++lane)
+						{
+							const u32 index = shift + lane;
+							masks[shift * 32 + lane] = static_cast<u8>(index < 16 ? index : 0x80);
+							masks[shift * 32 + 16 + lane] = static_cast<u8>(index < 16 ? 0x80 : index - 16);
+						}
+					}
+					return masks;
+				}();
 
 				void recQFSRV()
 				{
@@ -1396,33 +1391,42 @@ void recPLZCW()
 					{
 						return;
 					}
-					//Console.WriteLn("recQFSRV()");
-
 					EE::Profiler.EmitOp(eeOpcode::QFSRV);
-
-					if (MIPS_Rs == MIPS_Rt + 1)
+					const int info = eeRecompileCodeXMM((MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) |
+														(MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
+					const xRegisterSSE dst(EEREC_D);
+					if ((MIPS_Rs | MIPS_Rt) == 0)
 					{
-						_flushEEreg(MIPS_Rs);
-						_flushEEreg(MIPS_Rt);
-						int const info = eeRecompileCodeXMM(XMMINFO_WRITED);
-
-						xMOV(eax, ptr32[&cpuRegs.sa]);
-						xLEA(rcx, ptr[&cpuRegs.GPR.r[MIPS_Rt]]);
-						xMOVDQU(xRegisterSSE(EEREC_D), ptr32[rax + rcx]);
+						xPXOR(dst, dst);
+						_clearNeededXMMregs();
 						return;
 					}
 
-					int const info = eeRecompileCodeXMM(XMMINFO_READS | XMMINFO_READT | XMMINFO_WRITED);
-
+					const int temp = (MIPS_Rs && MIPS_Rt) ? _allocTempXMMreg(XMMT_INT) : -1;
+					// A restored SA may contain high bits. Only the byte offset
+					// participates, even when the two inputs are adjacent GPRs.
 					xMOV(eax, ptr32[&cpuRegs.sa]);
-					xLEA(rcx, ptr[tempqw]);
-					xMOVDQA(ptr32[rcx], xRegisterSSE(EEREC_T));
-					xMOVDQA(ptr32[rcx + 16], xRegisterSSE(EEREC_S));
-					xMOVDQU(xRegisterSSE(EEREC_D), ptr32[rax + rcx]);
-
+					xAND(eax, 15);
+					xSHL(eax, 5);
+					xMOV64(rcx, reinterpret_cast<sptr>(s_qfsrv_masks.data()));
+					if (!MIPS_Rs)
+					{
+						xPSHUF.B(dst, xRegisterSSE(EEREC_T), ptr[rcx + rax]);
+					}
+					else if (!MIPS_Rt)
+					{
+						xPSHUF.B(dst, xRegisterSSE(EEREC_S), ptr[rcx + rax + 16]);
+					}
+					else
+					{
+						// Read Rs first so Rd can alias either input.
+						xPSHUF.B(xRegisterSSE(temp), xRegisterSSE(EEREC_S), ptr[rcx + rax + 16]);
+						xPSHUF.B(dst, xRegisterSSE(EEREC_T), ptr[rcx + rax]);
+						xPOR(dst, xRegisterSSE(temp));
+						_freeXMMreg(temp);
+					}
 					_clearNeededXMMregs();
 				}
-
 
 				void recPEXTUB()
 				{
@@ -1568,10 +1572,161 @@ void recPLZCW()
 				}
 
 #endif
-/*********************************************************
+				/*********************************************************
 *   MMI2 opcodes                                         *
 *                                                        *
 *********************************************************/
+				// Apply the same four-halfword permutation to both 64-bit halves.
+				template <u32 Selector>
+				static void ShuffleHalfwords()
+				{
+					alignas(16) static constexpr std::array<u8, 16> mask = [] {
+						std::array<u8, 16> bytes{};
+						for (u32 i = 0; i < 16; ++i)
+						{
+							const u32 lane = (Selector >> (i & 6u)) & 3u;
+							bytes[i] = static_cast<u8>((i & 9u) | (lane << 1));
+						}
+						return bytes;
+					}();
+					const int info = eeRecompileCodeXMM(XMMINFO_READT | XMMINFO_WRITED);
+					xPSHUF.B(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), ptr[mask.data()]);
+					_clearNeededXMMregs();
+				}
+
+				// VEX.128.66.0F38.W0 per-lane dword shifts.
+				enum class WordShift : u8
+				{
+					PSRLVW = 0x45,
+					PSRAVW = 0x46,
+					PSLLVW = 0x47
+				};
+
+				template <typename Shift>
+				static void ShiftEvenWords(WordShift op, const Shift& scalar)
+				{
+					const int info = eeRecompileCodeXMM((MIPS_Rt && MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) |
+														(MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
+					const xRegisterSSE dst(EEREC_D);
+					const xRegisterSSE value(EEREC_T);
+					if (!MIPS_Rt)
+					{
+						xPXOR(dst, dst);
+						_clearNeededXMMregs();
+						return;
+					}
+					if (!MIPS_Rs)
+					{
+						xPSHUF.D(dst, value, 0x88);
+					}
+					else
+					{
+						// The EE uses the low five bits of words 0 and 2. Clearing
+						// their neighbors also supplies the two SSE scalar counts.
+						alignas(16) static constexpr u32 mask[4] = {31, 0, 31, 0};
+						const int temp = _allocTempXMMreg(XMMT_INT);
+						const xRegisterSSE counts(temp);
+						xPAND(counts, xRegisterSSE(EEREC_S), ptr[mask]);
+						if (x86Emitter::use_avx && g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX2)
+						{
+							const xImplSimd_3Arg shift{SIMDInstructionInfo(static_cast<u8>(op)).i().p66().m0f38()};
+							shift(dst, value, counts);
+							xPSHUF.D(dst, dst, 0x88);
+						}
+						else
+						{
+							const int high = _allocTempXMMreg(XMMT_INT);
+							const xRegisterSSE upper(high);
+							xMOVHL.PS(upper, value);
+							scalar(dst, value, counts);
+							xMOVHL.PS(counts, counts);
+							scalar(upper, counts);
+							xPUNPCK.LDQ(dst, upper);
+							_freeXMMreg(high);
+						}
+						_freeXMMreg(temp);
+					}
+					xPMOVSX.DQ(dst, dst);
+					_clearNeededXMMregs();
+				}
+
+				// EAX holds the dividend and ECX the divisor. Leave ECX intact
+				// for all four lanes of PDIVBW.
+				static void DivideWordLane(bool is_signed)
+				{
+					xTEST(ecx, ecx);
+					xForwardJNZ8 nonzero;
+					xMOV(edx, eax);
+					if (is_signed)
+					{
+						xSAR(eax, 31);
+						xSHL(eax, 1);
+						xNOT(eax);
+					}
+					else
+					{
+						xMOV(eax, -1);
+					}
+					xForwardJump8 done;
+					nonzero.SetTarget();
+					if (is_signed)
+					{
+						// NEG wraps INT_MIN exactly as the EE does. IDIV would fault.
+						xCMP(ecx, -1);
+						xForwardJNZ8 regular;
+						xNEG(eax);
+						xXOR(edx, edx);
+						xForwardJump8 negated;
+						regular.SetTarget();
+						xCDQ();
+						xDIV(ecx);
+						negated.SetTarget();
+					}
+					else
+					{
+						xXOR(edx, edx);
+						xUDIV(ecx);
+					}
+					done.SetTarget();
+				}
+
+				static void DividePackedWords(bool is_signed, bool broadcast)
+				{
+					const int info = eeRecompileCodeXMM(XMMINFO_READS | XMMINFO_READT | XMMINFO_WRITELO | XMMINFO_WRITEHI);
+					const xRegisterSSE dividend(EEREC_S);
+					const xRegisterSSE divisor(EEREC_T);
+					const xRegisterSSE lo(EEREC_LO);
+					const xRegisterSSE hi(EEREC_HI);
+					xMOVD(ecx, divisor);
+					if (broadcast)
+					{
+						xMOVSX(ecx, xRegister16(ecx));
+					}
+					xMOVD(eax, dividend);
+					DivideWordLane(is_signed);
+					xMOVDZX(lo, eax);
+					xMOVDZX(hi, edx);
+					const u8 lanes = broadcast ? 4 : 2;
+					for (u8 i = 1; i < lanes; ++i)
+					{
+						xPEXTR.D(eax, dividend, broadcast ? i : 2);
+						if (!broadcast)
+						{
+							xPEXTR.D(ecx, divisor, 2);
+						}
+						DivideWordLane(is_signed);
+						xPINSR.D(lo, eax, i);
+						xPINSR.D(hi, edx, i);
+					}
+					if (!broadcast)
+					{
+						// PDIVUW also sign extends its two 32-bit results.
+						xPMOVSX.DQ(lo, lo);
+						xPMOVSX.DQ(hi, hi);
+					}
+					_clearNeededXMMregs();
+				}
+
 #ifndef MMI2_RECOMPILE
 
 				REC_FUNC_DEL(PMFHI, MIPS_Rd);
@@ -1637,112 +1792,20 @@ void recPLZCW()
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PSLLVW);
-
-					int const info = eeRecompileCodeXMM((MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) | (MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
-					if (MIPS_Rs == 0)
-					{
-						if (MIPS_Rt == 0)
-						{
-							xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-						else
-						{
-							xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-							xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-					}
-					else if (MIPS_Rt == 0)
-					{
-						xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-					}
-					else
-					{
-						int const t0reg = _allocTempXMMreg(XMMT_INT);
-						int const t1reg = _allocTempXMMreg(XMMT_INT);
-
-						// shamt is 5-bit
-						xPSLL.Q(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 27 + 32);
-						xPSRL.Q(xRegisterSSE(t0reg), 27 + 32);
-
-						// EEREC_D[0] <- Rt[0], t1reg[0] <- Rt[2]
-						xMOVHL.PS(xRegisterSSE(t1reg), xRegisterSSE(EEREC_T));
-
-						// shift (left) Rt[0]
-						xPSLL.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), xRegisterSSE(t0reg));
-
-						// shift (left) Rt[2]
-						xMOVHL.PS(xRegisterSSE(t0reg), xRegisterSSE(t0reg));
-						xPSLL.D(xRegisterSSE(t1reg), xRegisterSSE(t0reg));
-
-						// merge & sign extend
-						xPUNPCK.LDQ(xRegisterSSE(EEREC_D), xRegisterSSE(t1reg));
-						xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-
-						_freeXMMreg(t0reg);
-						_freeXMMreg(t1reg);
-					}
-					_clearNeededXMMregs();
+					ShiftEvenWords(WordShift::PSLLVW, xPSLL.D);
 				}
 
-				////////////////////////////////////////////////////
 				void recPSRLVW()
 				{
 					if (!MIPS_Rd)
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PSRLVW);
-
-					int const info = eeRecompileCodeXMM((MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) | (MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
-					if (MIPS_Rs == 0)
-					{
-						if (MIPS_Rt == 0)
-						{
-							xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-						else
-						{
-							xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-							xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-					}
-					else if (MIPS_Rt == 0)
-					{
-						xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-					}
-					else
-					{
-						int const t0reg = _allocTempXMMreg(XMMT_INT);
-						int const t1reg = _allocTempXMMreg(XMMT_INT);
-
-						// shamt is 5-bit
-						xPSLL.Q(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 27 + 32);
-						xPSRL.Q(xRegisterSSE(t0reg), 27 + 32);
-
-						// EEREC_D[0] <- Rt[0], t1reg[0] <- Rt[2]
-						xMOVHL.PS(xRegisterSSE(t1reg), xRegisterSSE(EEREC_T));
-
-						// shift (right logical) Rt[0]
-						xPSRL.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), xRegisterSSE(t0reg));
-
-						// shift (right logical) Rt[2]
-						xMOVHL.PS(xRegisterSSE(t0reg), xRegisterSSE(t0reg));
-						xPSRL.D(xRegisterSSE(t1reg), xRegisterSSE(t0reg));
-
-						// merge & sign extend
-						xPUNPCK.LDQ(xRegisterSSE(EEREC_D), xRegisterSSE(t1reg));
-						xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-
-						_freeXMMreg(t0reg);
-						_freeXMMreg(t1reg);
-					}
-					_clearNeededXMMregs();
+					ShiftEvenWords(WordShift::PSRLVW, xPSRL.D);
 				}
 
-				////////////////////////////////////////////////////
 				void recPMSUBW()
 				{
 					EE::Profiler.EmitOp(eeOpcode::PMSUBW);
@@ -1811,18 +1874,71 @@ void recPLZCW()
 				void recPDIVW()
 				{
 					EE::Profiler.EmitOp(eeOpcode::PDIVW);
-
-					_deleteEEreg(MIPS_Rd, 0);
-					recCall(Interp::PDIVW);
+					DividePackedWords(true, false);
 				}
 
 				////////////////////////////////////////////////////
+				static bool TryBroadcastShift()
+				{
+					const bool known = !MIPS_Rt || GPR_IS_CONST1(MIPS_Rt);
+					if (!known)
+					{
+						return false;
+					}
+					const s32 divisor = MIPS_Rt ? g_cpuConstRegs[MIPS_Rt].SS[0] : 0;
+					const u32 magnitude = static_cast<u32>(divisor < 0 ? -divisor : divisor);
+					if (std::popcount(magnitude) > 1)
+					{
+						return false;
+					}
+					const int info = eeRecompileCodeXMM(XMMINFO_READS | XMMINFO_WRITELO | XMMINFO_WRITEHI);
+					const xRegisterSSE src(EEREC_S);
+					const xRegisterSSE lo(EEREC_LO);
+					const xRegisterSSE hi(EEREC_HI);
+					if (!magnitude)
+					{
+						xPCMP.EQD(lo, lo);
+						xPSRA.D(hi, src, 31);
+						xPADD.D(hi, hi);
+						xPSUB.D(lo, hi);
+						xMOVDQA(hi, src);
+					}
+					else if (magnitude == 1)
+					{
+						xMOVDQA(lo, src);
+						xPXOR(hi, hi);
+					}
+					else
+					{
+						// Bias negative dividends so the quotient truncates toward
+						// zero. Form the remainder before negating the quotient.
+						const u8 shift = static_cast<u8>(std::countr_zero(magnitude));
+						xPSRA.D(lo, src, 31);
+						xPSRL.D(lo, 32 - shift);
+						xPADD.D(lo, src);
+						xPSRA.D(lo, shift);
+						xPSLL.D(hi, lo, shift);
+						ThreeArg(xPSUB.D, EEREC_HI, EEREC_S, EEREC_HI);
+					}
+					if (divisor < 0)
+					{
+						const int tmp = _allocTempXMMreg(XMMT_INT);
+						xPXOR(xRegisterSSE(tmp), xRegisterSSE(tmp));
+						xPSUB.D(xRegisterSSE(tmp), lo);
+						xMOVDQA(lo, xRegisterSSE(tmp));
+						_freeXMMreg(tmp);
+					}
+					_clearNeededXMMregs();
+					return true;
+				}
+
 				void recPDIVBW()
 				{
 					EE::Profiler.EmitOp(eeOpcode::PDIVBW);
-
-					_deleteEEreg(MIPS_Rd, 0);
-					recCall(Interp::PDIVBW); //--
+					if (!TryBroadcastShift())
+					{
+						DividePackedWords(true, true);
+					}
 				}
 
 				////////////////////////////////////////////////////
@@ -1967,10 +2083,7 @@ void recPLZCW()
 
 					EE::Profiler.EmitOp(eeOpcode::PEXEH);
 
-					int const info = eeRecompileCodeXMM(XMMINFO_READT | XMMINFO_WRITED);
-					xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0xc6);
-					xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0xc6);
-					_clearNeededXMMregs();
+					ShuffleHalfwords<0xc6>();
 				}
 
 				////////////////////////////////////////////////////
@@ -1983,10 +2096,7 @@ void recPLZCW()
 
 					EE::Profiler.EmitOp(eeOpcode::PREVH);
 
-					int const info = eeRecompileCodeXMM(XMMINFO_READT | XMMINFO_WRITED);
-					xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x1B);
-					xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0x1B);
-					_clearNeededXMMregs();
+					ShuffleHalfwords<0x1B>();
 				}
 
 				////////////////////////////////////////////////////
@@ -2267,58 +2377,10 @@ void recPLZCW()
 					{
 						return;
 					}
-
 					EE::Profiler.EmitOp(eeOpcode::PSRAVW);
-
-					int const info = eeRecompileCodeXMM((MIPS_Rs ? XMMINFO_READS : XMMINFO_NONE) | (MIPS_Rt ? XMMINFO_READT : XMMINFO_NONE) | XMMINFO_WRITED);
-					if (MIPS_Rs == 0)
-					{
-						if (MIPS_Rt == 0)
-						{
-							xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-						else
-						{
-							xPSHUF.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0x88);
-							xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-						}
-					}
-					else if (MIPS_Rt == 0)
-					{
-						xPXOR(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-					}
-					else
-					{
-						int const t0reg = _allocTempXMMreg(XMMT_INT);
-						int const t1reg = _allocTempXMMreg(XMMT_INT);
-
-						// shamt is 5-bit
-						xPSLL.Q(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S), 27 + 32);
-						xPSRL.Q(xRegisterSSE(t0reg), 27 + 32);
-
-						// EEREC_D[0] <- Rt[0], t1reg[0] <- Rt[2]
-						xMOVHL.PS(xRegisterSSE(t1reg), xRegisterSSE(EEREC_T));
-
-						// shift (right arithmetic) Rt[0]
-						xPSRA.D(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), xRegisterSSE(t0reg));
-
-						// shift (right arithmetic) Rt[2]
-						xMOVHL.PS(xRegisterSSE(t0reg), xRegisterSSE(t0reg));
-						xPSRA.D(xRegisterSSE(t1reg), xRegisterSSE(t0reg));
-
-						// merge & sign extend
-						xPUNPCK.LDQ(xRegisterSSE(EEREC_D), xRegisterSSE(t1reg));
-						xPMOVSX.DQ(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D));
-
-						_freeXMMreg(t0reg);
-						_freeXMMreg(t1reg);
-					}
-
-					_clearNeededXMMregs();
+					ShiftEvenWords(WordShift::PSRAVW, xPSRA.D);
 				}
 
-
-				////////////////////////////////////////////////////
 				alignas(16) static const u32 s_tempPINTEH[4] = {0x0000ffff, 0x0000ffff, 0x0000ffff, 0x0000ffff};
 
 				void recPINTEH()
@@ -2411,28 +2473,44 @@ void recPLZCW()
 				{
 					EE::Profiler.EmitOp(eeOpcode::PMADDUW);
 
-					int const info = eeRecompileCodeXMM((((MIPS_Rs) && (MIPS_Rt)) ? XMMINFO_READS : XMMINFO_NONE) | (((MIPS_Rs) && (MIPS_Rt)) ? XMMINFO_READT : XMMINFO_NONE) | (MIPS_Rd ? XMMINFO_WRITED : XMMINFO_NONE) | XMMINFO_WRITELO | XMMINFO_WRITEHI | XMMINFO_READLO | XMMINFO_READHI);
-					xSHUF.PS(xRegisterSSE(EEREC_LO), xRegisterSSE(EEREC_HI), 0x88);
-					xPSHUF.D(xRegisterSSE(EEREC_LO), xRegisterSSE(EEREC_LO), 0xd8); // LO = {LO[0], HI[0], LO[2], HI[2]}
-					int const dst = MIPS_Rd ? EEREC_D : EEREC_HI;
-					xPMUL.UDQ(xRegisterSSE(dst), xRegisterSSE(EEREC_S), xRegisterSSE(EEREC_T));
-					xPADD.Q(xRegisterSSE(dst), xRegisterSSE(EEREC_LO));
-					// interleave & sign extend
-					xPSHUF.D(xRegisterSSE(EEREC_LO), xRegisterSSE(dst), 0x88);
-					xPSHUF.D(xRegisterSSE(EEREC_HI), xRegisterSSE(dst), 0xdd);
-					xPMOVSX.DQ(xRegisterSSE(EEREC_LO), xRegisterSSE(EEREC_LO));
-					xPMOVSX.DQ(xRegisterSSE(EEREC_HI), xRegisterSSE(EEREC_HI));
+					const bool multiply = MIPS_Rs && MIPS_Rt;
+					const int inputs = multiply ? XMMINFO_READS | XMMINFO_READT : XMMINFO_NONE;
+					const int info = eeRecompileCodeXMM(inputs | (MIPS_Rd ? XMMINFO_WRITED : XMMINFO_NONE) |
+														XMMINFO_WRITELO | XMMINFO_WRITEHI | XMMINFO_READLO | XMMINFO_READHI);
+					const xRegisterSSE lo(EEREC_LO);
+					const xRegisterSSE hi(EEREC_HI);
+					const xRegisterSSE dst(MIPS_Rd ? EEREC_D : EEREC_HI);
 
+					// Zero products do not allocate either input. Reading the
+					// absent mappings here would multiply unrelated XMM data.
+					xSHUF.PS(lo, hi, 0x88);
+					if (multiply)
+					{
+						xPSHUF.D(lo, lo, 0xd8);
+						xPMUL.UDQ(dst, xRegisterSSE(EEREC_S), xRegisterSSE(EEREC_T));
+						xPADD.Q(dst, lo);
+						xPSHUF.D(lo, dst, 0x88);
+						xPSHUF.D(hi, dst, 0xdd);
+					}
+					else
+					{
+						// LO already contains both low words followed by both high
+						// words. Only Rd needs them interleaved as 64-bit sums.
+						if (MIPS_Rd)
+						{
+							xPSHUF.D(dst, lo, 0xd8);
+						}
+						xPSHUF.D(hi, lo, 0xee);
+					}
+					xPMOVSX.DQ(lo, lo);
+					xPMOVSX.DQ(hi, hi);
 					_clearNeededXMMregs();
 				}
 
-				////////////////////////////////////////////////////
 				void recPDIVUW()
 				{
 					EE::Profiler.EmitOp(eeOpcode::PDIVUW);
-
-					_deleteEEreg(MIPS_Rd, 0);
-					recCall(Interp::PDIVUW);
+					DividePackedWords(false, false);
 				}
 
 				////////////////////////////////////////////////////
@@ -2460,10 +2538,7 @@ void recPLZCW()
 						return;
 					}
 
-					int const info = eeRecompileCodeXMM(XMMINFO_READT | XMMINFO_WRITED);
-					xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0xd8);
-					xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0xd8);
-					_clearNeededXMMregs();
+					ShuffleHalfwords<0xd8>();
 				}
 
 				////////////////////////////////////////////////////
@@ -2646,10 +2721,7 @@ void recPLZCW()
 
 					EE::Profiler.EmitOp(eeOpcode::PCPYH);
 
-					int const info = eeRecompileCodeXMM(XMMINFO_READT | XMMINFO_WRITED);
-					xPSHUF.LW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_T), 0);
-					xPSHUF.HW(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_D), 0);
-					_clearNeededXMMregs();
+					ShuffleHalfwords<0>();
 				}
 
 #endif // else MMI3_RECOMPILE

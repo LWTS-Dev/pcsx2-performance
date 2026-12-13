@@ -65,8 +65,15 @@ static void recADDI_(int info)
 {
 	pxAssert(!(info & PROCESS_EE_XMM));
 	recMoveStoT(info);
-	xADD(xRegister32(EEREC_T), MIPS_Imm);
+	if (MIPS_Imm != 0)
+	{
+		xADD(xRegister32(EEREC_T), MIPS_Imm);
+	}
 	xMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));
+	if (MIPS_Imm != 0)
+	{
+		RecordEECompare(MIPS_Rt, Jcc_NotZero);
+	}
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, ADDI, XMMINFO_WRITET | XMMINFO_READS);
@@ -87,7 +94,11 @@ static void recDADDI_(int info)
 {
 	pxAssert(!(info & PROCESS_EE_XMM));
 	recMoveStoT64(info);
-	xADD(xRegister64(EEREC_T), MIPS_Imm);
+	if (MIPS_Imm != 0)
+	{
+		xADD(xRegister64(EEREC_T), MIPS_Imm);
+		RecordEECompare(MIPS_Rt, Jcc_NotZero);
+	}
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, DADDI, XMMINFO_WRITET | XMMINFO_READS | XMMINFO_64BITOP);
@@ -104,15 +115,32 @@ static void recSLTIU_const()
 	g_cpuConstRegs[MIPS_Rt].UD[0] = g_cpuConstRegs[MIPS_Rs].UD[0] < (u64)(MIPS_Imm);
 }
 
-static void recSLTIU_(int info)
+static void EmitLessThanImmediate(int info, bool signed_compare)
 {
 	pxAssert(!(info & PROCESS_EE_XMM));
+	const xRegister32 dst(EEREC_T);
+	if (MIPS_Imm == 0)
+	{
+		if (signed_compare)
+		{
+			recMoveStoT64(info);
+			xSHR(xRegister64(EEREC_T), 63);
+			RecordEECompare(MIPS_Rt, Jcc_NotZero);
+		}
+		else
+		{
+			xXOR(dst, dst);
+		}
+		return;
+	}
 
-	// TODO(Stenzek): this can be made to suck less by turning Rs into a temp and reallocating Rt.
-	const xRegister32 dreg((MIPS_Rt == MIPS_Rs) ? _allocX86reg(X86TYPE_TEMP, 0, 0) : EEREC_T);
-	xXOR(dreg, dreg);
-
-	if (static_cast<u32>(info) & PROCESS_EE_S)
+	const bool in_register = (static_cast<u32>(info) & PROCESS_EE_S) != 0;
+	const bool overlaps = in_register && EEREC_S == EEREC_T;
+	if (!overlaps)
+	{
+		xXOR(dst, dst);
+	}
+	if (in_register)
 	{
 		xCMP(xRegister64(EEREC_S), MIPS_Imm);
 	}
@@ -120,14 +148,19 @@ static void recSLTIU_(int info)
 	{
 		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]], MIPS_Imm);
 	}
-
-	xSETB(xRegister8(dreg));
-
-	if (dreg.GetId() != EEREC_T)
+	const xImpl_Set& set = signed_compare ? xSETL : xSETB;
+	set(xRegister8(dst));
+	if (overlaps)
 	{
-		std::swap(x86regs[dreg.GetId()], x86regs[EEREC_T]);
-		_freeX86reg(EEREC_T);
+		// The compare consumed the old value. No temporary or register swap is needed.
+		xMOVZX(dst, xRegister8(dst));
 	}
+	RecordEECompare(MIPS_Rt, signed_compare ? Jcc_Less : Jcc_Below);
+}
+
+static void recSLTIU_(int info)
+{
+	EmitLessThanImmediate(info, false);
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, SLTIU, XMMINFO_WRITET | XMMINFO_READS | XMMINFO_64BITOP | XMMINFO_NORENAME);
@@ -140,25 +173,7 @@ static void recSLTI_const()
 
 static void recSLTI_(int info)
 {
-	const xRegister32 dreg((MIPS_Rt == MIPS_Rs) ? _allocX86reg(X86TYPE_TEMP, 0, 0) : EEREC_T);
-	xXOR(dreg, dreg);
-
-	if (static_cast<u32>(info) & PROCESS_EE_S)
-	{
-		xCMP(xRegister64(EEREC_S), MIPS_Imm);
-	}
-	else
-	{
-		xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]], MIPS_Imm);
-	}
-
-	xSETL(xRegister8(dreg));
-
-	if (dreg.GetId() != EEREC_T)
-	{
-		std::swap(x86regs[dreg.GetId()], x86regs[EEREC_T]);
-		_freeX86reg(EEREC_T);
-	}
+	EmitLessThanImmediate(info, true);
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, SLTI, XMMINFO_WRITET | XMMINFO_READS | XMMINFO_64BITOP | XMMINFO_NORENAME);
@@ -199,13 +214,17 @@ static void recANDI_(int info)
 	// ANDI clears all bits above its zero-extended immediate.
 	recMoveStoT(info);
 	xAND(dest, MIPS_ImmU);
+	RecordEECompare(MIPS_Rt, Jcc_NotZero);
 }
 
 static void recLogicalOpI64(int info, const xImpl_G1Logic& op)
 {
 	recMoveStoT64(info);
 	if (MIPS_ImmU != 0)
+	{
 		op(xRegister64(EEREC_T), MIPS_ImmU);
+		RecordEECompare(MIPS_Rt, Jcc_NotZero);
+	}
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, ANDI, XMMINFO_WRITET | XMMINFO_READS | XMMINFO_64BITOP);

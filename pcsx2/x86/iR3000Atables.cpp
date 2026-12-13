@@ -14,7 +14,6 @@
 using namespace x86Emitter;
 
 extern int g_psxWriteOk;
-extern u32 g_psxMaxRecMem;
 
 // R3000A instruction implementation
 #define REC_FUNC(f) \

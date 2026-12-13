@@ -5,6 +5,7 @@
 
 #include <bit>
 #include <float.h>
+#include <type_traits>
 
 #include "R5900.h"
 #include "R5900OpcodeTables.h"
@@ -20,47 +21,25 @@
 s32 gsVideoMode = GS_VideoMode::Uninitialized;
 bool gsIsInterlaced = false;
 
-static PCSX2_FORCE_INLINE bool add64_Overflow(s64 x, s64 y, s64& ret)
+// Compute in the unsigned guest width. Subtracting INT_MIN cannot be
+// implemented as adding its signed negation, even when the result fits.
+template <bool subtract, typename UInt>
+static PCSX2_FORCE_INLINE bool ArithmeticOverflow(UInt lhs, UInt rhs, s64& result)
 {
-	const s64 result = x + y;
-
-	// Let's all give gigaherz a big round of applause for finding this gem,
-	// which apparently works, and generates compact/fast x86 code too (the
-	// other method below is like 5-10 times slower).
-
-	if (static_cast<s64>((~(static_cast<u64>(x) ^ static_cast<u64>(y))) & (static_cast<u64>(x) ^ static_cast<u64>(result))) < 0)
+	static_assert(std::is_unsigned_v<UInt>);
+	using Signed = std::make_signed_t<UInt>;
+	const UInt bits = subtract ? lhs - rhs : lhs + rhs;
+	// Overflow changes the sign of the left operand. Addition requires
+	// matching operand signs, subtraction requires opposite signs.
+	const UInt signs = subtract ? (lhs ^ rhs) : ~(lhs ^ rhs);
+	if (static_cast<Signed>((bits ^ lhs) & signs) < 0)
 	{
-		cpuException(0x30, cpuRegs.branch); // fixme: is 0x30 right for overflow??
-		return true;
-	}
-
-	// the not-as-fast style!
-	//if( ((x >= 0) && (y >= 0) && (result <  0)) ||
-	//	((x <  0) && (y <  0) && (result >= 0)) )
-	//	cpuException(0x30, cpuRegs.branch);
-
-	ret = result;
-	return false;
-}
-
-static PCSX2_FORCE_INLINE bool add32_Overflow(s32 x, s32 y, s64& ret)
-{
-	GPR_reg64 result;
-	result.SD[0] = (s64)x + y;
-
-	// This 32bit method can rely on the MIPS documented method of checking for
-	// overflow, whichs imply compares bit 32 (rightmost bit of the upper word),
-	// against bit 31 (leftmost of the lower word).
-
-	// If bit32 != bit31 then we have an overflow.
-	if ((result.UL[0] >> 31u) != (result.UL[1] & 1u))
-	{
+		cpuRegs.pc -= 4; // The interpreter advanced past the faulting instruction.
 		cpuException(0x30, cpuRegs.branch);
 		return true;
 	}
 
-	ret = result.SD[0];
-
+	result = static_cast<Signed>(bits);
 	return false;
 }
 
@@ -398,7 +377,7 @@ namespace R5900
 			void ADDI()
 			{
 				s64 result;
-				bool const overflow = add32_Overflow(static_cast<s32>(cpuRegs.GPR.r[MIPS_Rs].SD[0]), MIPS_Imm, result);
+				bool const overflow = ArithmeticOverflow<false>(cpuRegs.GPR.r[MIPS_Rs].UL[0], static_cast<u32>(MIPS_Imm), result);
 				if (overflow || !MIPS_Rt)
 				{
 					return;
@@ -424,7 +403,7 @@ namespace R5900
 			void DADDI()
 			{
 				s64 result;
-				bool const overflow = add64_Overflow(cpuRegs.GPR.r[MIPS_Rs].SD[0], MIPS_Imm, result);
+				bool const overflow = ArithmeticOverflow<false>(cpuRegs.GPR.r[MIPS_Rs].UD[0], static_cast<u64>(MIPS_Imm), result);
 				if (overflow || !MIPS_Rt)
 				{
 					return;
@@ -493,7 +472,7 @@ namespace R5900
 			void ADD()
 			{
 				s64 result;
-				bool const overflow = add32_Overflow(static_cast<s32>(cpuRegs.GPR.r[MIPS_Rs].SD[0]), static_cast<s32>(cpuRegs.GPR.r[MIPS_Rt].SD[0]), result);
+				bool const overflow = ArithmeticOverflow<false>(cpuRegs.GPR.r[MIPS_Rs].UL[0], cpuRegs.GPR.r[MIPS_Rt].UL[0], result);
 				if (overflow || !MIPS_Rd)
 				{
 					return;
@@ -504,7 +483,7 @@ namespace R5900
 			void DADD()
 			{
 				s64 result;
-				bool const overflow = add64_Overflow(cpuRegs.GPR.r[MIPS_Rs].SD[0], cpuRegs.GPR.r[MIPS_Rt].SD[0], result);
+				bool const overflow = ArithmeticOverflow<false>(cpuRegs.GPR.r[MIPS_Rs].UD[0], cpuRegs.GPR.r[MIPS_Rt].UD[0], result);
 				if (overflow || !MIPS_Rd)
 				{
 					return;
@@ -516,7 +495,7 @@ namespace R5900
 			void SUB()
 			{
 				s64 result;
-				bool const overflow = add32_Overflow(static_cast<s32>(cpuRegs.GPR.r[MIPS_Rs].SD[0]), static_cast<s32>(-cpuRegs.GPR.r[MIPS_Rt].SD[0]), result);
+				bool const overflow = ArithmeticOverflow<true>(cpuRegs.GPR.r[MIPS_Rs].UL[0], cpuRegs.GPR.r[MIPS_Rt].UL[0], result);
 				if (overflow || !MIPS_Rd)
 				{
 					return;
@@ -528,7 +507,7 @@ namespace R5900
 			void DSUB()
 			{
 				s64 result;
-				bool const overflow = add64_Overflow(cpuRegs.GPR.r[MIPS_Rs].SD[0], -cpuRegs.GPR.r[MIPS_Rt].SD[0], result);
+				bool const overflow = ArithmeticOverflow<true>(cpuRegs.GPR.r[MIPS_Rs].UD[0], cpuRegs.GPR.r[MIPS_Rt].UD[0], result);
 				if (overflow || !MIPS_Rd)
 				{
 					return;
@@ -1743,7 +1722,7 @@ namespace R5900
 
 			void MTSA()
 			{
-				cpuRegs.sa = (u32)cpuRegs.GPR.r[MIPS_Rs].UD[0];
+				cpuRegs.sa = cpuRegs.GPR.r[MIPS_Rs].UL[0] & 0xfu;
 			}
 
 			// SNY supports three basic modes, two which synchronize memory accesses (related

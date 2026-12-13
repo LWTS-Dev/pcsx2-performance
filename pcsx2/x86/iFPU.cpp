@@ -5,6 +5,8 @@
 #include "R5900OpcodeTables.h"
 #include "iR5900.h"
 
+#include <array>
+
 using namespace x86Emitter;
 
 alignas(16) const u32 g_minvals[4] = {0xff7fffff, 0xff7fffff, 0xff7fffff, 0xff7fffff};
@@ -119,8 +121,9 @@ namespace R5900
 					{
 						xMOV(xRegister32(regt), ptr32[&fpuRegs.fprc[31]]);
 						xAND(xRegister32(regt), 0x0083c078); //remove always-zero bits
-						xOR(xRegister32(regt), 0x01000001); //set always-one bits
-						xMOVSX(xRegister64(regt), xRegister32(regt));
+						// The mask above clears bit 31, so the 32-bit OR already
+						// produces the correctly extended value.
+						xOR(xRegister32(regt), 0x01000001);
 					}
 					else
 					{
@@ -142,26 +145,19 @@ namespace R5900
 					}
 					else
 					{
-						int mmreg = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rt, MODE_READ);
-
-						if (mmreg >= 0)
+						const int xmm = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rt, MODE_READ);
+						if (xmm >= 0)
 						{
-							xMOVSS(ptr[&fpuRegs.fprc[FpuFs]], xRegisterSSE(mmreg));
+							xMOVSS(ptr[&fpuRegs.fprc[31]], xRegisterSSE(xmm));
+							return;
 						}
-						else
+						const int reg = _checkX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
+						if (reg < 0)
 						{
-							mmreg = _checkX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
-							if (mmreg >= 0)
-							{
-								xMOV(ptr32[&fpuRegs.fprc[FpuFs]], xRegister32(mmreg));
-							}
-							else
-							{
-								_deleteGPRtoXMMreg(MIPS_Rt, 1);
-								xMOV(eax, ptr[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
-								xMOV(ptr[&fpuRegs.fprc[FpuFs]], eax);
-							}
+							// Both caches missed. No stale XMM mapping to invalidate.
+							xMOV(eax, ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
 						}
+						xMOV(ptr32[&fpuRegs.fprc[31]], reg < 0 ? eax : xRegister32(reg));
 					}
 				}
 				//------------------------------------------------------------------
@@ -182,16 +178,19 @@ namespace R5900
 
 					const int xmmregt = _allocIfUsedGPRtoXMM(MIPS_Rt, MODE_READ | MODE_WRITE);
 					const int regs = _allocIfUsedFPUtoXMM(FpuFs, MODE_READ);
-					if (regs >= 0 && xmmregt >= 0)
+					if (xmmregt >= 0)
 					{
 						// if we're in xmm, we shouldn't be const
 						pxAssert(!GPR_IS_CONST1(MIPS_Rt));
 
-						// both in xmm, sign extend and insert lower bits
+						// Sign-extend the low word and preserve the upper 64 bits.
 						const int temp = _allocTempXMMreg(XMMT_FPS);
-						xPSRA.D(xRegisterSSE(temp), xRegisterSSE(regs), 31);
-						xMOVSS(xRegisterSSE(xmmregt), xRegisterSSE(regs));
-						xINSERTPS(xRegisterSSE(xmmregt), xRegisterSSE(temp), _MM_MK_INSERTPS_NDX(0, 1, 0));
+						if (regs < 0)
+						{
+							xMOVSSZX(xRegisterSSE(temp), ptr[&fpuRegs.fpr[FpuFs].UL]);
+						}
+						xPMOVSX.DQ(xRegisterSSE(temp), xRegisterSSE(regs < 0 ? temp : regs));
+						xMOVSD(xRegisterSSE(xmmregt), xRegisterSSE(temp));
 						_freeXMMreg(temp);
 						return;
 					}
@@ -221,71 +220,85 @@ namespace R5900
 				//------------------------------------------------------------------
 				// MTC1
 				//------------------------------------------------------------------
+				static void MoveConstantToFpu()
+				{
+					const int dest = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
+					const u32 word = g_cpuConstRegs[MIPS_Rt].UL[0];
+					if (dest < 0)
+					{
+						pxAssert(!_hasXMMreg(XMMTYPE_FPREG, FpuFs));
+						xMOV(ptr32[&fpuRegs.fpr[FpuFs].UL], word);
+						return;
+					}
+					if (word == 0)
+					{
+						xPXOR(xRegisterSSE(dest), xRegisterSSE(dest));
+						return;
+					}
+
+					// MTC1 consumes only the low word. Avoid materializing an
+					// otherwise unused 64-bit guest constant in the GPR cache.
+					const int reg = _allocIfUsedGPRtoX86(MIPS_Rt, MODE_READ);
+					if (reg < 0)
+					{
+						xMOV(eax, word);
+					}
+					xMOVDZX(xRegisterSSE(dest), reg < 0 ? eax : xRegister32(reg));
+				}
+
+				static void MoveVectorToFpu(int source)
+				{
+					if (g_pCurInstInfo->regs[MIPS_Rt] & static_cast<u32>(EEINST_LASTUSE))
+					{
+						_deleteFPtoXMMreg(FpuFs, DELETE_REG_FREE_NO_WRITEBACK);
+						_reallocateXMMreg(source, XMMTYPE_FPREG, FpuFs, MODE_WRITE);
+						return;
+					}
+
+					const int dest = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
+					if (dest >= 0)
+					{
+						xMOVAPS(xRegisterSSE(dest), xRegisterSSE(source));
+					}
+					else
+					{
+						xMOVSS(ptr[&fpuRegs.fpr[FpuFs].UL], xRegisterSSE(source));
+					}
+				}
+
 				void recMTC1()
 				{
 					EE::Profiler.EmitOp(eeOpcode::MTC1);
 					if (GPR_IS_CONST1(MIPS_Rt))
 					{
-						const int xmmreg = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
-						if (xmmreg >= 0)
+						MoveConstantToFpu();
+						return;
+					}
+					const int vector = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rt, MODE_READ);
+					if (vector >= 0)
+					{
+						MoveVectorToFpu(vector);
+						return;
+					}
+
+					const int source = _allocIfUsedGPRtoX86(MIPS_Rt, MODE_READ);
+					const int dest = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
+					if (dest < 0)
+					{
+						if (source < 0)
 						{
-							// common case: mtc1 zero, fnn
-							if (g_cpuConstRegs[MIPS_Rt].UL[0] == 0)
-							{
-								xPXOR(xRegisterSSE(xmmreg), xRegisterSSE(xmmreg));
-							}
-							else
-							{
-								// may as well flush the constant register, since we're needing it in a gpr anyway
-								const int x86reg = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
-								xMOVDZX(xRegisterSSE(xmmreg), xRegister32(x86reg));
-							}
+							xMOV(eax, ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
 						}
-						else
-						{
-							pxAssert(!_hasXMMreg(XMMTYPE_FPREG, FpuFs));
-							xMOV(ptr32[&fpuRegs.fpr[FpuFs].UL], g_cpuConstRegs[MIPS_Rt].UL[0]);
-						}
+						xMOV(ptr32[&fpuRegs.fpr[FpuFs].UL], source < 0 ? eax : xRegister32(source));
+						return;
+					}
+					if (source >= 0)
+					{
+						xMOVDZX(xRegisterSSE(dest), xRegister32(source));
 					}
 					else
 					{
-						const int xmmgpr = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rt, MODE_READ);
-						if (xmmgpr >= 0)
-						{
-							if (g_pCurInstInfo->regs[MIPS_Rt] & static_cast<u32>(EEINST_LASTUSE))
-							{
-								// transfer the reg directly
-								_deleteFPtoXMMreg(FpuFs, DELETE_REG_FREE_NO_WRITEBACK);
-								_reallocateXMMreg(xmmgpr, XMMTYPE_FPREG, FpuFs, MODE_WRITE);
-							}
-							else
-							{
-								const int xmmreg2 = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
-								if (xmmreg2 >= 0)
-								{
-									xMOVSS(xRegisterSSE(xmmreg2), xRegisterSSE(xmmgpr));
-								}
-								else
-								{
-									xMOVSS(ptr[&fpuRegs.fpr[FpuFs].UL], xRegisterSSE(xmmgpr));
-								}
-							}
-						}
-						else
-						{
-							// may as well cache it..
-							const int regt = _allocX86reg(X86TYPE_GPR, MIPS_Rt, MODE_READ);
-							const int mmreg2 = _allocIfUsedFPUtoXMM(FpuFs, MODE_WRITE);
-
-							if (mmreg2 >= 0)
-							{
-								xMOVDZX(xRegisterSSE(mmreg2), xRegister32(regt));
-							}
-							else
-							{
-								xMOV(ptr32[&fpuRegs.fpr[FpuFs].UL], xRegister32(regt));
-							}
-						}
+						xMOVSSZX(xRegisterSSE(dest), ptr[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
 					}
 				}
 #endif
@@ -431,103 +444,66 @@ namespace R5900
 				// The difference of the exponents = the amount that the smaller operand will be shifted right by.
 				// Modification - the PS2 uses a single guard bit? (Coded by Nneeve)
 				//------------------------------------------------------------------
+				// Exponents differ by at most 255. Each entry masks both operands,
+				// keeping one guard bit or only the sign once the gap reaches 25.
+				struct GuardMasks
+				{
+					u32 left;
+					u32 right;
+				};
+				static_assert(sizeof(GuardMasks) == 8);
+
+				alignas(64) static constexpr std::array<GuardMasks, 511> s_guard_masks = [] {
+					std::array<GuardMasks, 511> masks{};
+					masks[255] = {~0u, ~0u};
+					for (size_t gap = 1; gap <= 255; ++gap)
+					{
+						const u32 smaller = gap >= 25 ? 0x80000000u : (~0u << (gap - 1));
+						masks[255 - gap] = {smaller, ~0u};
+						masks[255 + gap] = {~0u, smaller};
+					}
+					return masks;
+				}();
+
+				static void EmitScalarAddSub(const xRegisterSSE& dest, const xRegisterSSE& operand, int issub)
+				{
+					if (issub)
+					{
+						xSUB.SS(dest, operand);
+					}
+					else
+					{
+						xADD.SS(dest, operand);
+					}
+				}
+
 				void FPU_ADD_SUB(int regd, int regt, int issub)
 				{
-					const int xmmtemp = _allocTempXMMreg(XMMT_FPS); //temporary for anding with regd/regt
-					xMOVD(ecx, xRegisterSSE(regd)); // ecx receives regd
-					xMOVD(eax, xRegisterSSE(regt)); // eax receives regt
+					const xRegisterSSE dest(regd), source(regt);
+					if (regd == regt)
+					{
+						EmitScalarAddSub(dest, source, issub);
+						return;
+					}
 
-					//mask the exponents
+					const int xmmtemp = _allocTempXMMreg(XMMT_FPS);
+					const xRegisterSSE temp(xmmtemp);
+					xMOVD(ecx, dest);
+					xMOVD(eax, source);
 					xSHR(ecx, 23);
 					xSHR(eax, 23);
-					xAND(ecx, 0xff);
-					xAND(eax, 0xff);
+					xMOVZX(ecx, cl);
+					xMOVZX(eax, al);
 
-					xSUB(ecx, eax); //tempecx = exponent difference
-					xCMP(ecx, 25);
-					j8Ptr[0] = JGE8(0);
-					xCMP(ecx, 0);
-					j8Ptr[1] = JG8(0);
-					j8Ptr[2] = JE8(0);
-					xCMP(ecx, -25);
-					j8Ptr[3] = JLE8(0);
-
-					//diff = -24 .. -1 , expd < expt
-					xNEG(ecx);
-					xDEC(ecx);
-					xMOV(eax, 0xffffffff);
-					xSHL(eax, cl); //temp2 = 0xffffffff << tempecx
-					xMOVDZX(xRegisterSSE(xmmtemp), eax);
-					xAND.PS(xRegisterSSE(regd), xRegisterSSE(xmmtemp));
-					if (issub)
-					{
-						xSUB.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-					else
-					{
-						xADD.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-					j8Ptr[4] = JMP8(0);
-
-					x86SetJ8(j8Ptr[0]);
-					//diff = 25 .. 255 , expt < expd
-					xAND.PS(xRegisterSSE(xmmtemp), xRegisterSSE(regt), ptr[s_neg]);
-					if (issub)
-					{
-						xSUB.SS(xRegisterSSE(regd), xRegisterSSE(xmmtemp));
-					}
-					else
-					{
-						xADD.SS(xRegisterSSE(regd), xRegisterSSE(xmmtemp));
-					}
-					j8Ptr[5] = JMP8(0);
-
-					x86SetJ8(j8Ptr[1]);
-					//diff = 1 .. 24, expt < expd
-					xDEC(ecx);
-					xMOV(eax, 0xffffffff);
-					xSHL(eax, cl); //temp2 = 0xffffffff << tempecx
-					xMOVDZX(xRegisterSSE(xmmtemp), eax);
-					xAND.PS(xRegisterSSE(xmmtemp), xRegisterSSE(regt));
-					if (issub)
-					{
-						xSUB.SS(xRegisterSSE(regd), xRegisterSSE(xmmtemp));
-					}
-					else
-					{
-						xADD.SS(xRegisterSSE(regd), xRegisterSSE(xmmtemp));
-					}
-					j8Ptr[6] = JMP8(0);
-
-					x86SetJ8(j8Ptr[3]);
-					//diff = -255 .. -25, expd < expt
-					xAND.PS(xRegisterSSE(regd), ptr[s_neg]);
-					if (issub)
-					{
-						xSUB.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-					else
-					{
-						xADD.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-					j8Ptr[7] = JMP8(0);
-
-					x86SetJ8(j8Ptr[2]);
-					//diff == 0
-					if (issub)
-					{
-						xSUB.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-					else
-					{
-						xADD.SS(xRegisterSSE(regd), xRegisterSSE(regt));
-					}
-
-					x86SetJ8(j8Ptr[4]);
-					x86SetJ8(j8Ptr[5]);
-					x86SetJ8(j8Ptr[6]);
-					x86SetJ8(j8Ptr[7]);
-
+					// Signed pointer-width difference indexes either side of the
+					// center entry, including subnormal and all-ones exponents.
+					xSUB(rcx, rax);
+					xMOV64(rax, reinterpret_cast<sptr>(&s_guard_masks[255]));
+					xMOVDZX(temp, ptr32[rcx * 8 + rax]);
+					xAND.PS(dest, temp);
+					xMOVDZX(temp, ptr32[rcx * 8 + rax + 4]);
+					xAND.PS(temp, source);
+					EmitScalarAddSub(dest, temp, issub);
 					_freeXMMreg(xmmtemp);
 				}
 
@@ -614,9 +590,12 @@ namespace R5900
 
 				int recCommutativeOp(int info, int regd, int op)
 				{
-					int const t0reg = _allocTempXMMreg(XMMT_FPS);
+					const u32 inputs = static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T);
+					const bool needs_temp = inputs == 0 || (inputs == PROCESS_EE_S && regd == EEREC_S) ||
+					                        (inputs == PROCESS_EE_T && regd == EEREC_T);
+					const int t0reg = needs_temp ? _allocTempXMMreg(XMMT_FPS) : -1;
 
-					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
+					switch (inputs)
 					{
 						case PROCESS_EE_S:
 							if (regd == EEREC_S)
@@ -696,7 +675,10 @@ namespace R5900
 							break;
 					}
 
-					_freeXMMreg(t0reg);
+					if (needs_temp)
+					{
+						_freeXMMreg(t0reg);
+					}
 					return regd;
 				}
 				//------------------------------------------------------------------
@@ -1276,8 +1258,47 @@ namespace R5900
 				//------------------------------------------------------------------
 				// MADD XMM
 				//------------------------------------------------------------------
+				static bool EmitCachedProduct(int info, int regd, bool subtract)
+				{
+					constexpr u32 required = PROCESS_EE_S | PROCESS_EE_T | PROCESS_EE_ACC;
+					if (!x86Emitter::use_avx || CHECK_FPU_EXTRA_OVERFLOW || (static_cast<u32>(info) & required) != required)
+					{
+						return false;
+					}
+
+					// Preserve operand order and round the product before applying the EE guard bits.
+					const bool reverse = regd == EEREC_T && regd != EEREC_S;
+					const bool scratch = subtract || regd == EEREC_ACC;
+					const int product = scratch ? _allocTempXMMreg(XMMT_FPS) : regd;
+					xMUL.SS(xRegisterSSE(product), xRegisterSSE(reverse ? EEREC_T : EEREC_S),
+						xRegisterSSE(reverse ? EEREC_S : EEREC_T));
+					if (subtract)
+					{
+						if (regd != EEREC_ACC)
+						{
+							xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_ACC));
+						}
+						FPU_SUB(regd, product);
+					}
+					else
+					{
+						FPU_ADD(regd, scratch ? product : EEREC_ACC);
+					}
+					if (scratch)
+					{
+						_freeXMMreg(product);
+					}
+					ClampValues(regd);
+					return true;
+				}
+
 				void recMADDtemp(int info, int regd)
 				{
+					if (EmitCachedProduct(info, regd, false))
+					{
+						return;
+					}
+
 					const int t0reg = _allocTempXMMreg(XMMT_FPS);
 
 					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
@@ -1306,7 +1327,7 @@ namespace R5900
 									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
 									if (CHECK_FPU_EXTRA_OVERFLOW)
 									{
-										fpuFloat(EEREC_ACC);
+										fpuFloat(regd);
 										fpuFloat(t0reg);
 									}
 									FPU_ADD(regd, t0reg);
@@ -1351,7 +1372,7 @@ namespace R5900
 									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
 									if (CHECK_FPU_EXTRA_OVERFLOW)
 									{
-										fpuFloat(EEREC_ACC);
+										fpuFloat(regd);
 										fpuFloat(t0reg);
 									}
 									FPU_ADD(regd, t0reg);
@@ -1382,7 +1403,7 @@ namespace R5900
 									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
 									if (CHECK_FPU_EXTRA_OVERFLOW)
 									{
-										fpuFloat(EEREC_ACC);
+										fpuFloat(regd);
 										fpuFloat(t0reg);
 									}
 									FPU_ADD(regd, t0reg);
@@ -1427,7 +1448,7 @@ namespace R5900
 									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
 									if (CHECK_FPU_EXTRA_OVERFLOW)
 									{
-										fpuFloat(EEREC_ACC);
+										fpuFloat(regd);
 										fpuFloat(t0reg);
 									}
 									FPU_ADD(regd, t0reg);
@@ -1645,7 +1666,12 @@ namespace R5900
 					EE::Profiler.EmitOp(eeOpcode::MOV_F);
 					if (static_cast<u32>(info) & PROCESS_EE_S)
 					{
-						xMOVSS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
+						// Only the low word belongs to the guest FPR. Avoid a merge
+						// dependency on the previous destination and elide renames.
+						if (EEREC_D != EEREC_S)
+						{
+							xMOVAPS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
+						}
 					}
 					else
 					{
@@ -1662,6 +1688,11 @@ namespace R5900
 				//------------------------------------------------------------------
 				void recMSUBtemp(int info, int regd)
 				{
+					if (EmitCachedProduct(info, regd, true))
+					{
+						return;
+					}
+
 					int const t0reg = _allocTempXMMreg(XMMT_FPS);
 
 					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))

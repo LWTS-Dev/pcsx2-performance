@@ -103,6 +103,10 @@ namespace R5900::Dynarec::OpcodeImpl
 			xADD(xRegister32(EEREC_D), cval);
 		}
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		if (cval != 0)
+		{
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+		}
 	}
 
 	// t is constant
@@ -117,6 +121,10 @@ namespace R5900::Dynarec::OpcodeImpl
 			xADD(xRegister32(EEREC_D), cval);
 		}
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		if (cval != 0)
+		{
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+		}
 	}
 
 	// nothing is constant
@@ -157,6 +165,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		}
 
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	EERECOMPILE_CODERC0(ADD, XMMINFO_WRITED | XMMINFO_READS | XMMINFO_READT);
@@ -183,6 +192,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (cval != 0)
 		{
 			xImm64Op(xADD, xRegister64(EEREC_D), rax, cval);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -196,6 +206,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (cval != 0)
 		{
 			xImm64Op(xADD, xRegister64(EEREC_D), rax, cval);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -235,6 +246,7 @@ namespace R5900::Dynarec::OpcodeImpl
 			xMOV(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
 			xADD(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]]);
 		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	EERECOMPILE_CODERC0(DADD, XMMINFO_WRITED | XMMINFO_READS | XMMINFO_READT | XMMINFO_64BITOP);
@@ -257,6 +269,14 @@ namespace R5900::Dynarec::OpcodeImpl
 		pxAssert(!(info & PROCESS_EE_XMM));
 
 		const s32 sval = g_cpuConstRegs[MIPS_Rs].SL[0];
+		if (sval == 0)
+		{
+			recMoveTtoD(info);
+			xNEG(xRegister32(EEREC_D));
+			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+			return;
+		}
 		xMOV(eax, sval);
 
 		if (info & PROCESS_EE_T)
@@ -269,6 +289,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		}
 
 		xMOVSX(xRegister64(EEREC_D), eax);
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	static void recSUB_constt(int info)
@@ -283,6 +304,10 @@ namespace R5900::Dynarec::OpcodeImpl
 		}
 
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+		if (tval != 0)
+		{
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+		}
 	}
 
 	static void recSUB_(int info)
@@ -336,6 +361,7 @@ namespace R5900::Dynarec::OpcodeImpl
 			xSUB(xRegister32(EEREC_D), ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
 			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
 		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	EERECOMPILE_CODERC0(SUB, XMMINFO_READS | XMMINFO_READT | XMMINFO_WRITED);
@@ -358,6 +384,13 @@ namespace R5900::Dynarec::OpcodeImpl
 
 		// gross, because if d == t, we can't destroy t
 		const s64 sval = g_cpuConstRegs[MIPS_Rs].SD[0];
+		if (sval == 0)
+		{
+			recMoveTtoD64(info);
+			xNEG(xRegister64(EEREC_D));
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+			return;
+		}
 		const xRegister64 regd((info & PROCESS_EE_T && EEREC_D == EEREC_T) ? rax.GetId() : EEREC_D);
 		xMOV64(regd, sval);
 
@@ -372,6 +405,7 @@ namespace R5900::Dynarec::OpcodeImpl
 
 		// emitter will eliminate redundant moves.
 		xMOV(xRegister64(EEREC_D), regd);
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	static void recDSUB_constt(int info)
@@ -383,6 +417,7 @@ namespace R5900::Dynarec::OpcodeImpl
 		if (tval != 0)
 		{
 			xImm64Op(xSUB, xRegister64(EEREC_D), rax, tval);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -423,6 +458,7 @@ namespace R5900::Dynarec::OpcodeImpl
 			xMOV(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
 			xSUB(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]]);
 		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	EERECOMPILE_CODERC0(DSUB, XMMINFO_READS | XMMINFO_READT | XMMINFO_WRITED | XMMINFO_64BITOP);
@@ -444,47 +480,75 @@ namespace R5900::Dynarec::OpcodeImpl
 		};
 	} // namespace
 
+	static void EmitWordMask(int info, u32 vreg, int regv, u32 mask)
+	{
+		// A 32-bit write clears the upper half. MOVZX also preserves that
+		// effect when the allocator reuses the source register for Rd.
+		const xRegister32 dest(EEREC_D);
+
+		if (mask == 0xffu)
+		{
+			if (regv >= 0)
+			{
+				xMOVZX(dest, xRegister8(xRegister32(regv)));
+			}
+			else
+			{
+				xMOVZX(dest, ptr8[&cpuRegs.GPR.r[vreg].UC[0]]);
+			}
+		}
+		else if (mask == 0xffffu)
+		{
+			if (regv >= 0)
+			{
+				xMOVZX(dest, xRegister16(regv));
+			}
+			else
+			{
+				xMOVZX(dest, ptr16[&cpuRegs.GPR.r[vreg].US[0]]);
+			}
+		}
+		else if (mask == 0xffffffffu)
+		{
+			if (regv >= 0)
+			{
+				xMOVZX(xRegister64(EEREC_D), xRegister32(regv));
+			}
+			else
+			{
+				xMOV(dest, ptr32[&cpuRegs.GPR.r[vreg].UL[0]]);
+			}
+		}
+		else
+		{
+			if (regv >= 0)
+			{
+				xMOV(dest, xRegister32(regv));
+			}
+			else
+			{
+				xMOV(dest, ptr32[&cpuRegs.GPR.r[vreg].UL[0]]);
+			}
+			xAND(dest, static_cast<s32>(mask));
+		}
+	}
+
 	static void recLogicalOp_constv(LogicalOp op, int info, int creg, u32 vreg, int regv)
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
 
-		xImpl_G1Logic* bad = nullptr;
-		const xImpl_G1Logic& xOP = op == LogicalOp::AND ? xAND : op == LogicalOp::OR ? xOR :
-		                                                     op == LogicalOp::XOR    ? xXOR :
-		                                                     op == LogicalOp::NOR    ? xOR :
-		                                                                               *bad;
-		s64 fixedInput, fixedOutput, identityInput;
-		bool hasFixed = true;
-		switch (op)
+		const xImpl_G1Logic& xOP = op == LogicalOp::AND ? xAND : (op == LogicalOp::XOR ? xXOR : xOR);
+		const GPR_reg64 cval = g_cpuConstRegs[creg];
+		const s64 identityInput = op == LogicalOp::AND ? -1 : 0;
+		const bool zero = op == LogicalOp::AND && cval.UD[0] == 0;
+		const bool all_bits = (op == LogicalOp::OR || op == LogicalOp::NOR) && cval.SD[0] == -1;
+		if (zero || all_bits)
 		{
-			case LogicalOp::AND:
-				fixedInput = 0;
-				fixedOutput = 0;
-				identityInput = -1;
-				break;
-			case LogicalOp::OR:
-				fixedInput = -1;
-				fixedOutput = -1;
-				identityInput = 0;
-				break;
-			case LogicalOp::XOR:
-				hasFixed = false;
-				identityInput = 0;
-				break;
-			case LogicalOp::NOR:
-				fixedInput = -1;
-				fixedOutput = 0;
-				identityInput = 0;
-				break;
-			default:
-				pxAssert(0);
+			xMOV64(xRegister64(EEREC_D), op == LogicalOp::OR ? -1 : 0);
 		}
-
-		GPR_reg64 cval = g_cpuConstRegs[creg];
-
-		if (hasFixed && cval.SD[0] == fixedInput)
+		else if (op == LogicalOp::AND && cval.UD[0] <= 0xffffffffu)
 		{
-			xMOV64(xRegister64(EEREC_D), fixedOutput);
+			EmitWordMask(info, vreg, regv, cval.UL[0]);
 		}
 		else
 		{
@@ -499,6 +563,10 @@ namespace R5900::Dynarec::OpcodeImpl
 			if (cval.SD[0] != identityInput)
 			{
 				xImm64Op(xOP, xRegister64(EEREC_D), rax, cval.UD[0]);
+				if (op != LogicalOp::NOR)
+				{
+					RecordEECompare(MIPS_Rd, Jcc_NotZero);
+				}
 			}
 			if (op == LogicalOp::NOR)
 			{
@@ -511,12 +579,7 @@ namespace R5900::Dynarec::OpcodeImpl
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
 
-		xImpl_G1Logic* bad = nullptr;
-		const xImpl_G1Logic& xOP = op == LogicalOp::AND ? xAND : op == LogicalOp::OR ? xOR :
-		                                                     op == LogicalOp::XOR    ? xXOR :
-		                                                     op == LogicalOp::NOR    ? xOR :
-		                                                                               *bad;
-		pxAssert(&xOP != bad);
+		const xImpl_G1Logic& xOP = op == LogicalOp::AND ? xAND : (op == LogicalOp::XOR ? xXOR : xOR);
 
 		// swap because it's commutative and Rd might be Rt
 		u32 rs = MIPS_Rs, rt = MIPS_Rt;
@@ -542,19 +605,28 @@ namespace R5900::Dynarec::OpcodeImpl
 				xMOV(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[rs].UD[0]]);
 			}
 
-			if (regt >= 0)
+			// XOR of identical inputs was handled above. AND/OR are identities,
+			// and NOR only needs the inversion below.
+			if (rs != rt)
 			{
-				xOP(xRegister64(EEREC_D), xRegister64(regt));
-			}
-			else
-			{
-				xOP(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[rt].UD[0]]);
+				if (regt >= 0)
+				{
+					xOP(xRegister64(EEREC_D), xRegister64(regt));
+				}
+				else
+				{
+					xOP(xRegister64(EEREC_D), ptr64[&cpuRegs.GPR.r[rt].UD[0]]);
+				}
 			}
 
 			if (op == LogicalOp::NOR)
 			{
 				xNOT(xRegister64(EEREC_D));
 			}
+		}
+		if (op != LogicalOp::NOR && rs != rt)
+		{
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
 		}
 	}
 
@@ -659,17 +731,35 @@ namespace R5900::Dynarec::OpcodeImpl
 	static void recSLTs_const(int info, int sign, int st)
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
-
 		const s64 cval = g_cpuConstRegs[st ? MIPS_Rt : MIPS_Rs].SD[0];
-
-		const xImpl_Set& SET = st ? (sign ? xSETL : xSETB) : (sign ? xSETG : xSETA);
-
-		// If Rd == Rs or Rt, we can't xor it before it's used.
-		// So, allocate a temporary register first, and then reallocate it to Rd.
-		const xRegister32 dreg((MIPS_Rd == (st ? MIPS_Rs : MIPS_Rt)) ? _allocX86reg(X86TYPE_TEMP, 0, 0) : EEREC_D);
 		const int regs = st ? ((info & PROCESS_EE_S) ? EEREC_S : -1) : ((info & PROCESS_EE_T) ? EEREC_T : -1);
-		xXOR(dreg, dreg);
+		const xRegister32 dst(EEREC_D);
+		const bool compare_with_zero = st && cval == 0;
+		if (compare_with_zero)
+		{
+			if (!sign)
+			{
+				xXOR(dst, dst);
+				return;
+			}
+			const xRegister64 result(EEREC_D);
+			if (regs >= 0)
+			{
+				xMOV(result, xRegister64(regs));
+			}
+			else
+			{
+				xMOV(result, ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
+			}
+			xSHR(result, 63);
+			RecordEECompare(MIPS_Rd, Jcc_NotZero);
+			return;
+		}
 
+		if (regs != EEREC_D)
+		{
+			xXOR(dst, dst);
+		}
 		if (regs >= 0)
 		{
 			xImm64Op(xCMP, xRegister64(regs), rcx, cval);
@@ -678,44 +768,58 @@ namespace R5900::Dynarec::OpcodeImpl
 		{
 			xImm64Op(xCMP, ptr64[&cpuRegs.GPR.r[st ? MIPS_Rs : MIPS_Rt].UD[0]], rcx, cval);
 		}
-		SET(xRegister8(dreg));
-
-		if (dreg.GetId() != EEREC_D)
+		const xImpl_Set& set = st ? (sign ? xSETL : xSETB) : (sign ? xSETG : xSETA);
+		set(xRegister8(dst));
+		if (regs == EEREC_D)
 		{
-			std::swap(x86regs[dreg.GetId()], x86regs[EEREC_D]);
-			_freeX86reg(EEREC_D);
+			xMOVZX(dst, xRegister8(dst));
 		}
+		RecordEECompare(MIPS_Rd, st ? (sign ? Jcc_Less : Jcc_Below) : (sign ? Jcc_Greater : Jcc_Above));
 	}
 
 	static void recSLTs_(int info, int sign)
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
-
-		const xImpl_Set& SET = sign ? xSETL : xSETB;
-
-		// need to keep Rs/Rt around.
-		const xRegister32 dreg((MIPS_Rd == MIPS_Rt || MIPS_Rd == MIPS_Rs) ? _allocX86reg(X86TYPE_TEMP, 0, 0) : EEREC_D);
-
-		// force Rs into a register, may as well cache it since we're loading anyway.
-		const int regs = (info & PROCESS_EE_S) ? EEREC_S : _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-
-		xXOR(dreg, dreg);
-		if (info & PROCESS_EE_T)
+		const xRegister32 dst(EEREC_D);
+		if (MIPS_Rs == MIPS_Rt)
 		{
-			xCMP(xRegister64(regs), xRegister64(EEREC_T));
+			xXOR(dst, dst);
+			return;
+		}
+
+		const bool has_s = (info & PROCESS_EE_S) != 0;
+		const bool has_t = (info & PROCESS_EE_T) != 0;
+		// When neither operand is cached, the destination can hold the first input.
+		const bool overlaps = (!has_s && !has_t) || (has_s && EEREC_S == EEREC_D) || (has_t && EEREC_T == EEREC_D);
+		if (!overlaps)
+		{
+			xXOR(dst, dst);
+		}
+		if (has_s && has_t)
+		{
+			xCMP(xRegister64(EEREC_S), xRegister64(EEREC_T));
+		}
+		else if (has_t)
+		{
+			xCMP(ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]], xRegister64(EEREC_T));
 		}
 		else
 		{
+			const int regs = has_s ? EEREC_S : EEREC_D;
+			if (!has_s)
+			{
+				xMOV(xRegister64(regs), ptr64[&cpuRegs.GPR.r[MIPS_Rs].UD[0]]);
+			}
 			xCMP(xRegister64(regs), ptr64[&cpuRegs.GPR.r[MIPS_Rt].UD[0]]);
 		}
 
-		SET(xRegister8(dreg));
-
-		if (dreg.GetId() != EEREC_D)
+		const xImpl_Set& set = sign ? xSETL : xSETB;
+		set(xRegister8(dst));
+		if (overlaps)
 		{
-			std::swap(x86regs[dreg.GetId()], x86regs[EEREC_D]);
-			_freeX86reg(EEREC_D);
+			xMOVZX(dst, xRegister8(dst));
 		}
+		RecordEECompare(MIPS_Rd, sign ? Jcc_Less : Jcc_Below);
 	}
 
 	static void recSLT_consts(int info)

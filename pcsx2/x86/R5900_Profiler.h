@@ -566,8 +566,9 @@ struct eeProfiler
 		// Compact the 4GB virtual address to a 512KB virtual address
 		if (g_cpu.hasBMI2)
 		{
-			xPEXT(arg1regd, xRegister32(addr_reg), ptr[&memMask]);
-			xADD(ptr32[(arg1reg * 4) + memStats], 1);
+			// The virtual address is live in arg1 through the page lookup.
+			xPEXT(eax, xRegister32(addr_reg), ptr[&memMask]);
+			xADD(ptr32[(rax * 4) + memStats], 1);
 		}
 	}
 

@@ -31,44 +31,6 @@ void _initXMMregs()
 	g_xmmAllocCounter = 0;
 }
 
-bool _isAllocatableX86reg(int x86reg)
-{
-	// we use rax, rcx and rdx as scratch (they have special purposes...)
-	if (x86reg <= 2)
-		return false;
-
-	// We keep the first two argument registers free.
-	// On windows, this is ecx/edx, and it's taken care of above, but on Linux, it uses rsi/rdi.
-	// The issue is when we do a load/store, the address register overlaps a cached register.
-	// TODO(Stenzek): Rework loadstores to handle this and allow caching.
-	if (x86reg == arg1reg.GetId() || x86reg == arg2reg.GetId())
-		return false;
-
-	// arg3reg is also used for dispatching without fastmem
-	if (!CHECK_FASTMEM && x86reg == arg3reg.GetId())
-		return false;
-
-	// rbp is used as the fastmem base
-	if (CHECK_FASTMEM && x86reg == 5)
-		return false;
-
-	// rbx is used to reference PCSX2 program text
-	if (xGetTextPtr() && x86reg == RTEXTPTR.GetId())
-		return false;
-
-#ifdef ENABLE_VTUNE
-	// vtune needs ebp...
-	if (!CHECK_FASTMEM && x86reg == 5)
-		return false;
-#endif
-
-	// rsp is never allocatable..
-	if (x86reg == 4)
-		return false;
-
-	return true;
-}
-
 bool _hasX86reg(int type, int reg, int required_mode /*= 0*/)
 {
 	for (uint i = 0; i < iREGCNT_GPR; i++)
@@ -82,37 +44,40 @@ bool _hasX86reg(int type, int reg, int required_mode /*= 0*/)
 	return false;
 }
 
-// Get the index of a free register
-// Step1: check any available register (inuse == 0)
-// Step2: check registers that are not live (both EEINST_LIVE* are cleared)
-// Step3: check registers that won't use SSE in the future (likely broken as EEINST_XMM isn't set properly)
-// Step4: take a randome register
-//
-// Note: I don't understand why we don't check register that aren't useful anymore
-// (i.e EEINST_USED is cleared)
+// Prefer the least recently needed value without a pending use.
 int _getFreeXMMreg(u32 maxreg)
 {
-	int i, tempi;
-	u32 bestcount = 0x10000;
+	int i;
 
 	// check for free registers
 	for (i = 0; (uint)i < maxreg; i++)
 	{
 		if (!xmmregs[i].inuse)
+		{
 			return i;
+		}
 	}
 
 	// check for dead regs
-	tempi = -1;
-	bestcount = 0xffff;
+	int tempi = -1;
+	int fallback = -1;
+	u32 bestcount = 0x10000;
 	for (i = 0; (uint)i < maxreg; i++)
 	{
 		pxAssert(xmmregs[i].inuse);
 		if (xmmregs[i].needed)
+		{
 			continue;
+		}
 
 		// temps should be needed
 		pxAssert(xmmregs[i].type != XMMTYPE_TEMP);
+
+		// Track the oldest live candidate until a dead one wins.
+		if (tempi < 0 && (fallback < 0 || xmmregs[i].counter < xmmregs[fallback].counter))
+		{
+			fallback = i;
+		}
 
 		if (xmmregs[i].counter < bestcount)
 		{
@@ -121,21 +86,27 @@ int _getFreeXMMreg(u32 maxreg)
 				case XMMTYPE_GPRREG:
 				{
 					if (EEINST_USEDTEST(xmmregs[i].reg))
+					{
 						continue;
+					}
 				}
 				break;
 
 				case XMMTYPE_FPREG:
 				{
 					if (FPUINST_USEDTEST(xmmregs[i].reg))
+					{
 						continue;
+					}
 				}
 				break;
 
 				case XMMTYPE_VFREG:
 				{
 					if (EEINST_VFUSEDTEST(xmmregs[i].reg))
+					{
 						continue;
+					}
 				}
 				break;
 			}
@@ -144,25 +115,9 @@ int _getFreeXMMreg(u32 maxreg)
 			bestcount = xmmregs[i].counter;
 		}
 	}
-	if (tempi != -1)
+	if (tempi < 0)
 	{
-		_freeXMMreg(tempi);
-		return tempi;
-	}
-
-	// lastly, try without the used check
-	bestcount = 0xffff;
-	for (i = 0; (uint)i < maxreg; i++)
-	{
-		pxAssert(xmmregs[i].inuse);
-		if (xmmregs[i].needed)
-			continue;
-
-		if (xmmregs[i].counter < bestcount)
-		{
-			tempi = i;
-			bestcount = xmmregs[i].counter;
-		}
+		tempi = fallback;
 	}
 
 	if (tempi != -1)
@@ -187,12 +142,38 @@ int _allocTempXMMreg(XMMSSEType type)
 	return xmmreg;
 }
 
-// Search register "reg" of type "type" which is inuse
-// If register doesn't have the read flag but mode is read
-// then populate the register from the memory
-// Note: There is a special HALF mode (to handle low 64 bits copy) but it seems to be unused
-//
-// So basically it is mostly used to set the mode of the register, and load value if we need to read it
+static int ReuseGprVector(int i, int gprreg, int mode)
+{
+	if (!(xmmregs[i].mode & (MODE_READ | MODE_WRITE)) && (mode & MODE_READ))
+	{
+		pxFailRel("Somehow ended up with an allocated register without mode");
+	}
+
+	// A read hit needs only the vector mapping. Writes must retire
+	// any clean scalar alias before redefining the vector.
+	if (mode & MODE_WRITE)
+	{
+		const int hostx86reg = _checkX86reg(X86TYPE_GPR, gprreg, MODE_READ);
+		if (GPR_IS_CONST1(gprreg))
+		{
+			RALOG("Clearing constant value for guest GPR reg %d on XMM reconfig\n", gprreg);
+			GPR_DEL_CONST(gprreg);
+		}
+		if (hostx86reg >= 0)
+		{
+			// x86 register should be up to date, because if it was written, it should've been invalidated
+			pxAssert(!(x86regs[hostx86reg].mode & MODE_WRITE));
+			_freeX86regWithoutWriteback(hostx86reg);
+		}
+	}
+
+	xmmregs[i].counter = g_xmmAllocCounter++; // update counter
+	xmmregs[i].needed = true;
+	xmmregs[i].mode |= mode;
+	return i;
+}
+
+// Update an existing mapping without allocating on a miss.
 int _checkXMMreg(int type, int reg, int mode)
 {
 	for (size_t i = 0; i < iREGCNT_XMM; i++)
@@ -202,13 +183,9 @@ int _checkXMMreg(int type, int reg, int mode)
 			// shouldn't have dirty constants...
 			pxAssert(type != XMMTYPE_GPRREG || !GPR_IS_DIRTY_CONST(reg));
 
-			if (type == XMMTYPE_GPRREG && !(xmmregs[i].mode & (MODE_READ | MODE_WRITE)) && (mode & MODE_READ))
-				pxFailRel("Somehow ended up with an allocated xmm without mode");
-
-			if (type == XMMTYPE_GPRREG && (mode & MODE_WRITE))
+			if (type == XMMTYPE_GPRREG)
 			{
-				// go through the alloc path instead, because we might need to invalidate a gpr.
-				return _allocGPRtoXMMreg(reg, mode);
+				return ReuseGprVector(static_cast<int>(i), reg, mode);
 			}
 
 			xmmregs[i].mode |= mode;
@@ -283,46 +260,19 @@ int _allocFPtoXMMreg(int fpreg, int mode)
 
 int _allocGPRtoXMMreg(int gprreg, int mode)
 {
-#define MODE_STRING(x) ((((x) & MODE_READ)) ? (((x)&MODE_WRITE) ? "readwrite" : "read") : "write")
-
-	// is this already in a gpr?
-	const int hostx86reg = _checkX86reg(X86TYPE_GPR, gprreg, MODE_READ);
+#define MODE_STRING(x) ((((x) & MODE_READ)) ? (((x) & MODE_WRITE) ? "readwrite" : "read") : "write")
 
 	for (u32 i = 0; i < iREGCNT_XMM; i++)
 	{
 		if (!xmmregs[i].inuse || xmmregs[i].type != XMMTYPE_GPRREG || xmmregs[i].reg != gprreg)
+		{
 			continue;
-
-		if (!(xmmregs[i].mode & (MODE_READ | MODE_WRITE)) && (mode & MODE_READ))
-			pxFailRel("Somehow ended up with an allocated register without mode");
-
-		if (mode & MODE_WRITE && hostx86reg >= 0)
-		{
-			RALOG("Invalidating cached guest GPR reg %d in host reg GPR %d due to XMM transition\n", gprreg, hostx86reg);
-			x86regs[hostx86reg].inuse = 0;
 		}
 
-		if (mode & MODE_WRITE)
-		{
-			if (GPR_IS_CONST1(gprreg))
-			{
-				RALOG("Clearing constant value for guest GPR reg %d on XMM reconfig\n", gprreg);
-				GPR_DEL_CONST(gprreg);
-			}
-			if (hostx86reg >= 0)
-			{
-				// x86 register should be up to date, because if it was written, it should've been invalidated
-				pxAssert(!(x86regs[hostx86reg].mode & MODE_WRITE));
-				_freeX86regWithoutWriteback(hostx86reg);
-			}
-		}
-
-		xmmregs[i].counter = g_xmmAllocCounter++; // update counter
-		xmmregs[i].needed = true;
-		xmmregs[i].mode |= mode;
-		return i;
+		return ReuseGprVector(static_cast<int>(i), gprreg, mode);
 	}
 
+	const int hostx86reg = _checkX86reg(X86TYPE_GPR, gprreg, MODE_READ);
 	const int xmmreg = _getFreeXMMreg();
 	RALOG("Allocating host XMM %d to guest GPR %d in %s mode\n", xmmreg, gprreg, GetModeString(mode));
 
@@ -345,10 +295,18 @@ int _allocGPRtoXMMreg(int gprreg, int mode)
 			{
 				RALOG("Writing constant value %lld from guest reg %d to host XMM reg %d\n", g_cpuConstRegs[gprreg].SD[0], gprreg, xmmreg);
 
-				// load lower+upper, replace lower
-				xMOVDQA(xRegisterSSE(xmmreg), ptr128[&cpuRegs.GPR.r[gprreg].UQ]);
-				xMOV64(rax, g_cpuConstRegs[gprreg].SD[0]);
-				xPINSR.Q(xRegisterSSE(xmmreg), rax, 0);
+				// Only the upper half is authoritative in memory.
+				const xRegisterSSE dst(xmmreg);
+				if (g_cpuConstRegs[gprreg].SD[0] == 0)
+				{
+					xPXOR(dst, dst);
+				}
+				else
+				{
+					xMOV64(rax, g_cpuConstRegs[gprreg].SD[0]);
+					xMOVDZX(dst, rax);
+				}
+				xMOVH.PS(dst, ptr64[&cpuRegs.GPR.r[gprreg].UD[1]]);
 				xmmregs[xmmreg].mode |= MODE_WRITE; // reg is dirty
 				g_cpuFlushedConstReg |= (1u << gprreg);
 
@@ -359,21 +317,13 @@ int _allocGPRtoXMMreg(int gprreg, int mode)
 					x86regs[hostx86reg].inuse = 0;
 				}
 			}
-			else if (hostx86reg >= 0)
+			else if (hostx86reg >= 0 && (x86regs[hostx86reg].mode & MODE_WRITE))
 			{
-				RALOG("Copying (for guest reg %d) host GPR %d to XMM %d\n", gprreg, hostx86reg, xmmreg);
-
-				// load lower+upper, replace lower if dirty
-				xMOVDQA(xRegisterSSE(xmmreg), ptr128[&cpuRegs.GPR.r[gprreg].UQ]);
-
-				// if the gpr was written to (dirty), we need to invalidate it
-				if (x86regs[hostx86reg].mode & MODE_WRITE)
-				{
-					RALOG("Moving dirty guest reg %d from GPR %d to XMM %d\n", gprreg, hostx86reg, xmmreg);
-					xPINSR.Q(xRegisterSSE(xmmreg), xRegister64(hostx86reg), 0);
-					_freeX86regWithoutWriteback(hostx86reg);
-					xmmregs[xmmreg].mode |= MODE_WRITE;
-				}
+				const xRegisterSSE dst(xmmreg);
+				xMOVDZX(dst, xRegister64(hostx86reg));
+				xMOVH.PS(dst, ptr64[&cpuRegs.GPR.r[gprreg].UD[1]]);
+				_freeX86regWithoutWriteback(hostx86reg);
+				xmmregs[xmmreg].mode |= MODE_WRITE;
 			}
 			else
 			{
@@ -443,7 +393,7 @@ int _allocFPACCtoXMMreg(int mode)
 
 void _reallocateXMMreg(int xmmreg, int newtype, int newreg, int newmode, bool writeback /*= true*/)
 {
-	pxAssert(xmmreg >= 0 && xmmreg <= static_cast<int>(iREGCNT_XMM));
+	pxAssert(xmmreg >= 0 && xmmreg < static_cast<int>(iREGCNT_XMM));
 	_xmmregs& xr = xmmregs[xmmreg];
 	if (writeback)
 		_freeXMMreg(xmmreg);
@@ -798,6 +748,9 @@ int _allocVFtoXMMreg(int vfreg, int mode)
 			if (xmmregs[i].inuse && xmmregs[i].type == XMMTYPE_VFREG && xmmregs[i].reg == vfreg)
 			{
 				pxAssert(mode == 0 || xmmregs[i].mode != 0);
+				// Protect a cache hit like a new allocation until the current
+				// instruction has finished allocating its other operands.
+				xmmregs[i].needed = true;
 				xmmregs[i].counter = g_xmmAllocCounter++;
 				xmmregs[i].mode |= mode;
 				return i;
@@ -843,7 +796,7 @@ void _flushXMMreg(int xmmreg)
 {
 	if (xmmregs[xmmreg].inuse && xmmregs[xmmreg].mode & MODE_WRITE)
 	{
-		RALOG("Flushing xmm reg %u in _flushXMMregs()\n", i);
+		RALOG("Flushing xmm reg %d in _flushXMMregs()\n", xmmreg);
 		_writebackXMMreg(xmmreg);
 		xmmregs[xmmreg].mode = (xmmregs[xmmreg].mode & ~MODE_WRITE) | MODE_READ;
 	}
@@ -858,18 +811,22 @@ void _flushXMMregs()
 
 int _allocIfUsedGPRtoX86(int gprreg, int mode)
 {
-	const int x86reg = _checkX86reg(X86TYPE_GPR, gprreg, mode);
-	if (x86reg >= 0)
-		return x86reg;
-
-	return EEINST_USEDTEST(gprreg) ? _allocX86reg(X86TYPE_GPR, gprreg, mode) : -1;
+	// A future use requires an allocation even on a miss. Let the allocator
+	// check for a cached value once and handle any vector alias on writes.
+	if (EEINST_USEDTEST(gprreg))
+	{
+		return _allocX86reg(X86TYPE_GPR, gprreg, mode);
+	}
+	return _checkX86reg(X86TYPE_GPR, gprreg, mode);
 }
 
 int _allocIfUsedVItoX86(int vireg, int mode)
 {
 	const int x86reg = _checkX86reg(X86TYPE_VIREG, vireg, mode);
 	if (x86reg >= 0)
+	{
 		return x86reg;
+	}
 
 	// Prefer not to stop on COP2 reserved registers here.
 	return EEINST_VIUSEDTEST(vireg) ? _allocX86reg(X86TYPE_VIREG, vireg, mode | MODE_COP2) : -1;
@@ -877,18 +834,20 @@ int _allocIfUsedVItoX86(int vireg, int mode)
 
 int _allocIfUsedGPRtoXMM(int gprreg, int mode)
 {
-	const int mmreg = _checkXMMreg(XMMTYPE_GPRREG, gprreg, mode);
-	if (mmreg >= 0)
-		return mmreg;
-
-	return EEINST_XMMUSEDTEST(gprreg) ? _allocGPRtoXMMreg(gprreg, mode) : -1;
+	if (EEINST_XMMUSEDTEST(gprreg))
+	{
+		return _allocGPRtoXMMreg(gprreg, mode);
+	}
+	return _checkXMMreg(XMMTYPE_GPRREG, gprreg, mode);
 }
 
 int _allocIfUsedFPUtoXMM(int fpureg, int mode)
 {
 	const int mmreg = _checkXMMreg(XMMTYPE_FPREG, fpureg, mode);
 	if (mmreg >= 0)
+	{
 		return mmreg;
+	}
 
 	return FPUINST_USEDTEST(fpureg) ? _allocFPtoXMMreg(fpureg, mode) : -1;
 }

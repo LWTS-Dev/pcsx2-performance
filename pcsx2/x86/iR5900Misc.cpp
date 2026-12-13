@@ -88,11 +88,8 @@ namespace R5900
 				// zero-extended
 				if (const int mmreg = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rd, MODE_WRITE); mmreg >= 0)
 				{
-					// have to zero out bits 63:32
-					const int temp = _allocTempXMMreg(XMMT_INT);
-					xMOVSSZX(xRegisterSSE(temp), ptr32[&cpuRegs.sa]);
-					xBLEND.PD(xRegisterSSE(mmreg), xRegisterSSE(temp), 1);
-					_freeXMMreg(temp);
+					// Replace lane 0, zero lane 1 and preserve the high 64 bits.
+					xINSERTPS(xRegisterSSE(mmreg), ptr32[&cpuRegs.sa], 0x02);
 				}
 				else if (const int gprreg = _allocIfUsedGPRtoX86(MIPS_Rd, MODE_WRITE); gprreg >= 0)
 				{
@@ -106,66 +103,47 @@ namespace R5900
 				}
 			}
 
-			// SA is 4-bit and contains the amount of bytes to shift
+			// SA is a four-bit byte offset. Mask before storing so the next
+			// QFSRV can consume a single store without a memory read-modify-write.
+			static void EmitShiftAmount(u32 unit_shift, u32 toggle)
+			{
+				const u32 mask = 15u >> unit_shift;
+				toggle &= mask;
+				const bool known = !MIPS_Rs || GPR_IS_CONST1(MIPS_Rs);
+				if (known)
+				{
+					const u32 input = MIPS_Rs ? g_cpuConstRegs[MIPS_Rs].UL[0] : 0;
+					xMOV(ptr32[&cpuRegs.sa], ((input & mask) ^ toggle) << unit_shift);
+					return;
+				}
+				_eeMoveGPRtoR(eax, MIPS_Rs);
+				xAND(eax, mask);
+				if (toggle)
+				{
+					xXOR(eax, toggle);
+				}
+				if (unit_shift)
+				{
+					xSHL(eax, 1);
+				}
+				xMOV(ptr32[&cpuRegs.sa], eax);
+			}
+
 			void recMTSA()
 			{
-				if (GPR_IS_CONST1(MIPS_Rs))
-				{
-					xMOV(ptr32[&cpuRegs.sa], g_cpuConstRegs[MIPS_Rs].UL[0] & 0xfu);
-				}
-				else
-				{
-					const int mmreg = _checkXMMreg(XMMTYPE_GPRREG, MIPS_Rs, MODE_READ);
-
-					if (mmreg >= 0)
-					{
-						xMOVSS(ptr[&cpuRegs.sa], xRegisterSSE(mmreg));
-					}
-					else if (const int x86reg = _checkX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ); x86reg >= 0)
-					{
-						xMOV(ptr[&cpuRegs.sa], xRegister32(x86reg));
-					}
-					else
-					{
-						xMOV(eax, ptr[&cpuRegs.GPR.r[MIPS_Rs].UL[0]]);
-						xMOV(ptr[&cpuRegs.sa], eax);
-					}
-					xAND(ptr32[&cpuRegs.sa], 0xf);
-				}
+				EmitShiftAmount(0, 0);
 			}
 
 			void recMTSAB()
 			{
-				if (GPR_IS_CONST1(MIPS_Rs))
-				{
-					xMOV(ptr32[&cpuRegs.sa], ((g_cpuConstRegs[MIPS_Rs].UL[0] & 0xFu) ^ (static_cast<u32>(MIPS_Imm) & 0xFu)));
-				}
-				else
-				{
-					_eeMoveGPRtoR(eax, MIPS_Rs);
-					xAND(eax, 0xF);
-					xXOR(eax, static_cast<int>(static_cast<u32>(MIPS_Imm) & 0xfu));
-					xMOV(ptr[&cpuRegs.sa], eax);
-				}
+				EmitShiftAmount(0, static_cast<u32>(MIPS_Imm));
 			}
 
 			void recMTSAH()
 			{
-				if (GPR_IS_CONST1(MIPS_Rs))
-				{
-					xMOV(ptr32[&cpuRegs.sa], ((g_cpuConstRegs[MIPS_Rs].UL[0] & 0x7u) ^ (static_cast<u32>(MIPS_Imm) & 0x7u)) << 1u);
-				}
-				else
-				{
-					_eeMoveGPRtoR(eax, MIPS_Rs);
-					xAND(eax, 0x7);
-					xXOR(eax, static_cast<int>(static_cast<u32>(MIPS_Imm) & 0x7u));
-					xSHL(eax, 1);
-					xMOV(ptr[&cpuRegs.sa], eax);
-				}
+				EmitShiftAmount(1, static_cast<u32>(MIPS_Imm));
 			}
 
-			////////////////////////////////////////////////////
 			void recNULL()
 			{
 				Console.Error("EE: Unimplemented op %x", cpuRegs.code);

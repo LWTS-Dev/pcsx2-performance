@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Common.h"
+#include "MemoryTypes.h"
 #include "R5900OpcodeTables.h"
 #include "x86/iR5900.h"
 
@@ -79,121 +80,94 @@ namespace R5900::Dynarec::OpcodeImpl
 *********************************************************/
 
 	////////////////////////////////////////////////////
-	void recJR()
+	// Resolve a known register jump before the delay slot or link write
+	// can change its source. Leave translation and alignment faults dynamic.
+	static u32 DirectJumpTarget()
 	{
-		EE::Profiler.EmitOp(eeOpcode::JR);
+		if (EmuConfig.Gamefixes.GoemonTlbHack)
+		{
+			return 0;
+		}
+		if (!GPR_IS_CONST1(MIPS_Rs))
+		{
+			return 0;
+		}
+		const u32 target = g_cpuConstRegs[MIPS_Rs].UL[0];
+		return (target < Ps2MemSize::ExposedRam && !(target & 3u)) ? target : 0;
+	}
 
-		const bool swap = EmuConfig.Gamefixes.GoemonTlbHack ? false : TrySwapDelaySlot(MIPS_Rs, 0, 0, true);
+	static int SaveJumpTarget()
+	{
+		const int wbreg = _allocX86reg(X86TYPE_PCWRITEBACK, 0, MODE_WRITE | MODE_CALLEESAVED);
+		_eeMoveGPRtoR(xRegister32(wbreg), MIPS_Rs);
+		if (EmuConfig.Gamefixes.GoemonTlbHack)
+		{
+			xMOV(ecx, xRegister32(wbreg));
+			vtlb_DynV2P();
+			xMOV(xRegister32(wbreg), eax);
+		}
+		return wbreg;
+	}
+
+	static void EmitRegisterJump(u32 link)
+	{
+		const u32 newpc = pc + 4;
+		const u32 target = DirectJumpTarget();
+		const bool swap = !target && !EmuConfig.Gamefixes.GoemonTlbHack && link != MIPS_Rs &&
+		                  TrySwapDelaySlot(MIPS_Rs, 0, link, true);
+		const int wbreg = (!target && !swap) ? SaveJumpTarget() : -1;
+
+		if (link)
+		{
+			_deleteEEreg(link, 0);
+			if (EE_CONST_PROP)
+			{
+				GPR_SET_CONST(link);
+				g_cpuConstRegs[link].UD[0] = newpc;
+			}
+			else
+			{
+				xWriteImm64ToMem(&cpuRegs.GPR.r[link].UD[0], rax, newpc);
+			}
+		}
+
+		if (target)
+		{
+			recompileNextInstruction(true, false);
+			SetBranchImm(target);
+			return;
+		}
 		if (!swap)
 		{
-			const int wbreg = _allocX86reg(X86TYPE_PCWRITEBACK, 0, MODE_WRITE | MODE_CALLEESAVED);
-			_eeMoveGPRtoR(xRegister32(wbreg), MIPS_Rs);
-
-			if (EmuConfig.Gamefixes.GoemonTlbHack)
-			{
-				xMOV(ecx, xRegister32(wbreg));
-				vtlb_DynV2P();
-				xMOV(xRegister32(wbreg), eax);
-			}
-
 			recompileNextInstruction(true, false);
-
-			// the next instruction may have flushed the register.. so reload it if so.
+			// A call in the delay slot can spill the saved target.
 			if (x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK)
 			{
-				xMOV(eax, xRegister32(wbreg));
+				xMOV(edx, xRegister32(wbreg));
 				x86regs[wbreg].inuse = 0;
 			}
 			else
 			{
-				xMOV(eax, ptr[&cpuRegs.pcWriteback]);
+				xMOV(edx, ptr[&cpuRegs.pcWriteback]);
 			}
 		}
 		else
 		{
-			if (GPR_IS_DIRTY_CONST(MIPS_Rs) || _hasX86reg(X86TYPE_GPR, MIPS_Rs, 0))
-			{
-				const int x86reg = _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-				xMOV(eax, xRegister32(x86reg));
-			}
-			else
-			{
-				_eeMoveGPRtoR(eax, MIPS_Rs);
-			}
+			_eeMoveGPRtoR(edx, MIPS_Rs, false);
 		}
-
-
-		// Target passed in eax
 		SetBranchReg();
 	}
 
-	////////////////////////////////////////////////////
+	void recJR()
+	{
+		EE::Profiler.EmitOp(eeOpcode::JR);
+		EmitRegisterJump(0);
+	}
+
 	void recJALR()
 	{
 		EE::Profiler.EmitOp(eeOpcode::JALR);
-
-		const u32 newpc = pc + 4;
-		const bool swap = (EmuConfig.Gamefixes.GoemonTlbHack || MIPS_Rd == MIPS_Rs) ? false : TrySwapDelaySlot(MIPS_Rs, 0, MIPS_Rd, true);
-
-
-		int wbreg = -1;
-		if (!swap)
-		{
-			wbreg = _allocX86reg(X86TYPE_PCWRITEBACK, 0, MODE_WRITE | MODE_CALLEESAVED);
-			_eeMoveGPRtoR(xRegister32(wbreg), MIPS_Rs);
-
-			if (EmuConfig.Gamefixes.GoemonTlbHack)
-			{
-				xMOV(ecx, xRegister32(wbreg));
-				vtlb_DynV2P();
-				xMOV(xRegister32(wbreg), eax);
-			}
-		}
-
-		if (MIPS_Rd)
-		{
-			_deleteEEreg(MIPS_Rd, 0);
-			if (EE_CONST_PROP)
-			{
-				GPR_SET_CONST(MIPS_Rd);
-				g_cpuConstRegs[MIPS_Rd].UD[0] = newpc;
-			}
-			else
-			{
-				xWriteImm64ToMem(&cpuRegs.GPR.r[MIPS_Rd].UD[0], rax, newpc);
-			}
-		}
-
-		if (!swap)
-		{
-			recompileNextInstruction(true, false);
-
-			// the next instruction may have flushed the register.. so reload it if so.
-			if (x86regs[wbreg].inuse && x86regs[wbreg].type == X86TYPE_PCWRITEBACK)
-			{
-				xMOV(eax, xRegister32(wbreg));
-				x86regs[wbreg].inuse = 0;
-			}
-			else
-			{
-				xMOV(eax, ptr[&cpuRegs.pcWriteback]);
-			}
-		}
-		else
-		{
-			if (GPR_IS_DIRTY_CONST(MIPS_Rs) || _hasX86reg(X86TYPE_GPR, MIPS_Rs, 0))
-			{
-				const int x86reg = _allocX86reg(X86TYPE_GPR, MIPS_Rs, MODE_READ);
-				xMOV(eax, xRegister32(x86reg));
-			}
-			else
-			{
-				_eeMoveGPRtoR(eax, MIPS_Rs);
-			}
-		}
-
-		// Target passed in eax
-		SetBranchReg();
+		EmitRegisterJump(MIPS_Rd);
 	}
 
 #endif
