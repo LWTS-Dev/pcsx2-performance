@@ -18,6 +18,7 @@
 #include "common/StringUtil.h"
 
 #include <array>
+#include <cstring>
 #include <ctype.h>
 #include <exception>
 #include <memory>
@@ -46,11 +47,8 @@ const CDVD_API* CDVD = nullptr;
 static int diskTypeCached = -1;
 
 // used to bridge the gap between the old getBuffer api and the new getBuffer2 api.
-int lastReadSize;
-u32 lastLSN; // needed for block dumping
-
-// Records last read block length for block dumping
-//static int plsn = 0;
+static int lastReadMode;
+static u32 lastLSN;
 
 static OutputIsoFile blockDumpFile;
 
@@ -363,7 +361,9 @@ bool DoCDVDopen(Error* error)
 
 	int cdtype = DoCDVDdetectDiskType();
 
-	if (!EmuConfig.CdvdDumpBlocks || (cdtype == CDVD_TYPE_NODISC))
+	// Never open a replay as its own block dump destination.
+	const bool replay = StringUtil::compareNoCase(Path::GetExtension(m_SourceFilename[CurrentSourceType]), "dump");
+	if (!EmuConfig.CdvdDumpBlocks || cdtype == CDVD_TYPE_NODISC || replay)
 	{
 		blockDumpFile.Close();
 		return true;
@@ -393,8 +393,13 @@ bool DoCDVDopen(Error* error)
 #endif
 	temp += ".dump";
 
-	cdvdTD td;
-	CDVD->getTD(0, &td);
+	cdvdTD td = {};
+	if (CDVD->getTD(0, &td) != 0 || !td.lsn)
+	{
+		blockDumpFile.Close();
+		Console.Error("Cannot start a block dump without a disc size.");
+		return true;
+	}
 
 	Host::AddKeyedOSDMessage("BlockDumpCreate",
 		fmt::format(TRANSLATE_FS("CDVD", "Saving CDVD block dump to '{}'."), temp), Host::OSD_INFO_DURATION);
@@ -442,51 +447,53 @@ void DoCDVDclose()
 	DoCDVDresetDiskTypeCache();
 }
 
+static void DumpSector(const u8* buffer, u32 lsn, int mode)
+{
+	if (!blockDumpFile.NeedsSector(lsn))
+	{
+		return;
+	}
+
+	const bool raw = blockDumpFile.GetBlockSize() == CD_FRAMESIZE_RAW;
+	if (!raw && mode == CDVD_MODE_2048)
+	{
+		blockDumpFile.WriteSector(buffer, lsn);
+		return;
+	}
+
+	// BDV2 reserves 2448 bytes. The CDVD API supplies 2352 raw bytes at
+	// most, followed in 2368 mode by decoded Q rather than raw P-W data.
+	std::array<u8, CD_FRAMESIZE_RAW> sector;
+	if (raw && (mode == CDVD_MODE_2352 || mode == CDVD_MODE_2368))
+	{
+		std::memcpy(sector.data(), buffer, 2352);
+	}
+	else if (CDVD->readSector(sector.data(), lsn, raw ? CDVD_MODE_2352 : CDVD_MODE_2048) != 0)
+	{
+		return;
+	}
+	if (raw)
+	{
+		std::memset(sector.data() + 2352, 0, sector.size() - 2352);
+	}
+	blockDumpFile.WriteSector(sector.data(), lsn);
+}
+
 s32 DoCDVDreadSector(u8* buffer, u32 lsn, int mode)
 {
 	CheckNullCDVD();
-	int ret = CDVD->readSector(buffer, lsn, mode);
-
+	const int ret = CDVD->readSector(buffer, lsn, mode);
 	if (ret == 0 && blockDumpFile.IsOpened())
 	{
-		if (blockDumpFile.GetBlockSize() == CD_FRAMESIZE_RAW && mode != CDVD_MODE_2352)
-		{
-			u8 blockDumpBuffer[CD_FRAMESIZE_RAW];
-			if (CDVD->readSector(blockDumpBuffer, lsn, CDVD_MODE_2352) == 0)
-				blockDumpFile.WriteSector(blockDumpBuffer, lsn);
-		}
-		else
-		{
-			blockDumpFile.WriteSector(buffer, lsn);
-		}
+		DumpSector(buffer, lsn, mode);
 	}
-
 	return ret;
 }
 
 s32 DoCDVDreadTrack(u32 lsn, int mode)
 {
 	CheckNullCDVD();
-
-	// TODO: The CDVD api only uses the new getBuffer style. Why is this temp?
-	// lastReadSize is needed for block dumps
-	switch (mode)
-	{
-		case CDVD_MODE_2352:
-			lastReadSize = 2352;
-			break;
-		case CDVD_MODE_2340:
-			lastReadSize = 2340;
-			break;
-		case CDVD_MODE_2328:
-			lastReadSize = 2328;
-			break;
-		case CDVD_MODE_2048:
-			lastReadSize = 2048;
-			break;
-	}
-
-	//DevCon.Warning("CDVD readTrack(lsn=%d,mode=%d)",params lsn, lastReadSize);
+	lastReadMode = mode;
 	lastLSN = lsn;
 	return CDVD->readTrack(lsn, mode);
 }
@@ -495,27 +502,10 @@ s32 DoCDVDgetBuffer(u8* buffer)
 {
 	CheckNullCDVD();
 	const int ret = CDVD->getBuffer(buffer);
-
 	if (ret == 0 && blockDumpFile.IsOpened())
 	{
-		cdvdTD td;
-		CDVD->getTD(0, &td);
-
-		if (lastLSN >= td.lsn)
-			return 0;
-
-		if (blockDumpFile.GetBlockSize() == CD_FRAMESIZE_RAW && lastReadSize != 2352)
-		{
-			u8 blockDumpBuffer[CD_FRAMESIZE_RAW];
-			if (CDVD->readSector(blockDumpBuffer, lastLSN, CDVD_MODE_2352) == 0)
-				blockDumpFile.WriteSector(blockDumpBuffer, lastLSN);
-		}
-		else
-		{
-			blockDumpFile.WriteSector(buffer, lastLSN);
-		}
+		DumpSector(buffer, lastLSN, lastReadMode);
 	}
-
 	return ret;
 }
 

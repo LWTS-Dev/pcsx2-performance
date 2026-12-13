@@ -6,6 +6,7 @@
 #include "common/Pcsx2Defs.h"
 
 #include <memory>
+#include <span>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -46,7 +47,7 @@ protected:
 	virtual bool Open2(std::string filename, Error* error) = 0;
 	/// AsyncFileReader precache but ThreadedFileReader needs prep work first
 	virtual bool Precache2(ProgressCallback* progress, Error* error);
-	virtual u64 GetDecodedPrecacheBytes() const { return 0; }
+	virtual std::span<const u8> GetDecodedPrecache() const { return {}; }
 	/// AsyncFileReader close but ThreadedFileReader needs prep work first
 	virtual void Close2() = 0;
 	/// Checks system memory, to ensure that precaching would not exceed a reasonable amount.
@@ -58,7 +59,7 @@ protected:
 	std::atomic_bool m_profile_reads{false};
 
 private:
-	int m_amtRead;
+	int m_amtRead = 0;
 	std::unique_ptr<u8[]> m_imageCache;
 	size_t m_imageCapacity = 0;
 	u64 m_imageSize = 0;

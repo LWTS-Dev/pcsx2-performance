@@ -63,6 +63,14 @@ u32 GetConsoleSampleRate();
 /// Tells SPU2 to forward audio packets to GSCapture.
 void SetAudioCaptureActive(bool active);
 bool IsAudioCaptureActive();
+// Optional save entry. Keep the legacy SPU2.bin layout unchanged.
+struct VoiceBlocksV1
+{
+	u64 active;
+	s16 samples[2][24][28];
+};
+void SaveVoiceBlocks(VoiceBlocksV1& blocks);
+void LoadVoiceBlocks(const VoiceBlocksV1& blocks);
 } // namespace SPU2
 
 void SPU2write(u32 mem, u16 value);

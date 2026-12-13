@@ -87,7 +87,8 @@ namespace SPU2Savestate
 
 	static void wipe_the_cache()
 	{
-		std::memset(pcm_cache_data, 0, sizeof(pcm_cache_data));
+		std::fill_n(pcm_cache_valid, pcm_BlockCount, false);
+		std::memset(pcm_voice_samples, 0, sizeof(pcm_voice_samples));
 	}
 } // namespace SPU2Savestate
 
@@ -148,6 +149,8 @@ s32 SPU2Savestate::FreezeIt(DataBlock& spud)
 	{
 		WriteDmaOffset(spud.Cores[i].DMAPtr, offsets[i].write);
 		WriteDmaOffset(spud.Cores[i].DMARPtr, offsets[i].read);
+		for (V_Voice& voice : spud.Cores[i].Voices)
+			voice.SBuffer = nullptr;
 	}
 
 	spud.OutPos = OutPos;
@@ -223,7 +226,8 @@ s32 SPU2Savestate::ThawIt(DataBlock& spud)
 				Console.Error("Cannot restore SPU2 state: core %zu voice %zu cache index is out of range.", i, v);
 				return -1;
 			}
-			core.Voices[v].SBuffer = pcm_cache_data[cache_index].Sampledata;
+			// Legacy saves resumed with a zeroed block until the next header.
+			core.Voices[v].SBuffer = pcm_voice_samples[i][v];
 		}
 	}
 
@@ -238,6 +242,36 @@ s32 SPU2Savestate::ThawIt(DataBlock& spud)
 	PlayMode = spud.PlayMode;
 	wipe_the_cache();
 	return 0;
+}
+
+void SPU2::SaveVoiceBlocks(VoiceBlocksV1& blocks)
+{
+	static_assert(std::is_same_v<decltype(blocks.samples), decltype(pcm_voice_samples)>);
+	blocks = {};
+	for (size_t i = 0; i < std::size(Cores); ++i)
+	{
+		for (size_t v = 0; v < V_Core::NumVoices; ++v)
+		{
+			if (const s16* samples = Cores[i].Voices[v].SBuffer)
+			{
+				blocks.active |= u64{1} << (i * V_Core::NumVoices + v);
+				std::copy_n(samples, pcm_DecodedSamplesPerBlock, blocks.samples[i][v]);
+			}
+		}
+	}
+}
+
+void SPU2::LoadVoiceBlocks(const VoiceBlocksV1& blocks)
+{
+	std::memcpy(pcm_voice_samples, blocks.samples, sizeof(pcm_voice_samples));
+	for (size_t i = 0; i < std::size(Cores); ++i)
+	{
+		for (size_t v = 0; v < V_Core::NumVoices; ++v)
+		{
+			const u64 bit = u64{1} << (i * V_Core::NumVoices + v);
+			Cores[i].Voices[v].SBuffer = (blocks.active & bit) ? pcm_voice_samples[i][v] : nullptr;
+		}
+	}
 }
 
 s32 SPU2Savestate::SizeIt()

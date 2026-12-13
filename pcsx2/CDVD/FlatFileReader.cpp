@@ -43,6 +43,7 @@ bool FlatFileReader::Precache2(ProgressCallback* progress, Error* error)
 	if (!m_file || !CheckAvailableMemoryForPrecaching(m_file_size, error))
 		return false;
 
+	m_file_position = -1;
 	m_file_cache = std::make_unique_for_overwrite<u8[]>(m_file_size);
 	if (FileSystem::FSeek64(m_file, 0, SEEK_SET) != 0 ||
 		FileSystem::ReadFileWithProgress(
@@ -67,8 +68,8 @@ ThreadedFileReader::Chunk FlatFileReader::ChunkForOffset(u64 offset)
 	else
 	{
 		chunk.chunkID = offset / CHUNK_SIZE;
-		chunk.length = static_cast<u32>(std::min<u64>(m_file_size - offset, CHUNK_SIZE));
 		chunk.offset = static_cast<u64>(chunk.chunkID) * CHUNK_SIZE;
+		chunk.length = static_cast<u32>(std::min<u64>(m_file_size - chunk.offset, CHUNK_SIZE));
 	}
 
 	return chunk;
@@ -80,22 +81,33 @@ int FlatFileReader::ReadChunk(void* dst, s64 blockID)
 		return -1;
 
 	const u64 file_offset = static_cast<u64>(blockID) * CHUNK_SIZE;
+	if (file_offset >= m_file_size)
+	{
+		return -1;
+	}
 	if (m_file_cache)
 	{
-		if (file_offset >= m_file_size)
-			return -1;
-
 		const u64 read_size = std::min<u64>(m_file_size - file_offset, CHUNK_SIZE);
 		std::memcpy(dst, &m_file_cache[file_offset], read_size);
 		return static_cast<int>(read_size);
 	}
 
-	if (FileSystem::FSeek64(m_file, file_offset, SEEK_SET) != 0)
+	// Sequential readahead already leaves the stream at the next chunk.
+	if (m_file_position != static_cast<s64>(file_offset) && FileSystem::FSeek64(m_file, file_offset, SEEK_SET) != 0)
+	{
+		m_file_position = -1;
 		return -1;
+	}
 
 	const u32 read_size = static_cast<u32>(std::min<u64>(m_file_size - file_offset, CHUNK_SIZE));
 
-	return (std::fread(dst, read_size, 1, m_file) == 1) ? static_cast<int>(read_size) : 0;
+	if (std::fread(dst, read_size, 1, m_file) != 1)
+	{
+		m_file_position = -1;
+		return 0;
+	}
+	m_file_position = static_cast<s64>(file_offset + read_size);
+	return static_cast<int>(read_size);
 }
 
 void FlatFileReader::Close2()
@@ -106,10 +118,11 @@ void FlatFileReader::Close2()
 	}
 	m_file = nullptr;
 	m_file_cache.reset();
+	m_file_position = -1;
 	m_file_size = 0;
 }
 
 u32 FlatFileReader::GetBlockCount() const
 {
-	return static_cast<u32>(m_file_size / m_blocksize);
+	return m_file_size > m_dataoffset && m_blocksize ? static_cast<u32>((m_file_size - m_dataoffset) / m_blocksize) : 0;
 }

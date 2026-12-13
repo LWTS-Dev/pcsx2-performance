@@ -46,6 +46,17 @@ size_t ThreadedFileReader::CopyBlocks(void* dst, const void* src, size_t size) c
 	const char* cend = csrc + size;
 	if (m_internalBlockSize)
 	{
+		// CHD probes may request a wider sector than the stored unit.
+		const u32 stride = InternalBlockSize();
+		if (m_blocksize > stride || size % stride != 0)
+		{
+			return 0;
+		}
+		if (m_blocksize == stride)
+		{
+			std::memcpy(dst, src, size);
+			return size;
+		}
 		for (; csrc < cend; csrc += m_internalBlockSize, cdst += m_blocksize)
 		{
 			memcpy(cdst, csrc, m_blocksize);
@@ -104,11 +115,14 @@ void ThreadedFileReader::Loop()
 				continue;
 			}
 
-			m_condition.notify_one();
+			if (ptr)
+			{
+				m_requestPtr.notify_all();
+			}
 			break;
 		}
 
-		if (ok)
+		if (ok && !m_requestCancelled.load(std::memory_order_acquire) && !m_requestPtr.load(std::memory_order_acquire))
 		{
 			// Readahead
 			Chunk chunk = ChunkForOffset(requestOffset + requestSize);
@@ -177,7 +191,12 @@ ThreadedFileReader::Buffer* ThreadedFileReader::GetBlockPtr(const Chunk& block)
 		u32 size = std::max(block.length, MINIMUM_SIZE);
 		if (buf.cap < size)
 		{
-			buf.ptr = realloc(buf.ptr, size);
+			void* const resized = std::realloc(buf.ptr, size);
+			if (!resized)
+			{
+				return nullptr;
+			}
+			buf.ptr = resized;
 			buf.cap = size;
 		}
 		buf.size.store(0, std::memory_order_relaxed);
@@ -204,6 +223,10 @@ bool ThreadedFileReader::Decompress(void* target, u64 begin, u32 size)
 			return false;
 
 		Chunk chunk = ChunkForOffset(off);
+		if (chunk.chunkID < 0 || chunk.length == 0)
+		{
+			return false;
+		}
 		if (m_internalBlockSize || chunk.offset != off || chunk.length > remaining)
 		{
 			Buffer* buf = GetBlockPtr(chunk);
@@ -214,7 +237,12 @@ bool ThreadedFileReader::Decompress(void* target, u64 begin, u32 size)
 			if (bufsize <= bufoff)
 				return false;
 			u32 len = std::min(bufsize - bufoff, remaining);
-			write += CopyBlocks(write, static_cast<char*>(buf->ptr) + bufoff, len);
+			const size_t copied = CopyBlocks(write, static_cast<char*>(buf->ptr) + bufoff, len);
+			if (!copied)
+			{
+				return false;
+			}
+			write += copied;
 			remaining -= len;
 			off += len;
 		}
@@ -244,19 +272,41 @@ bool ThreadedFileReader::TryCachedRead(void*& buffer, u64& offset, u32& size, co
 		return true;
 	}
 
+	// Fully precached flat images already contain decoded bytes. Copy the
+	// requested sectors directly without waking the chunk reader.
+	const std::span<const u8> decoded = GetDecodedPrecache();
+	if (size && offset < decoded.size() && size <= decoded.size() - offset)
+	{
+		m_amtRead = static_cast<int>(CopyBlocks(buffer, decoded.data() + offset, size));
+		size = 0;
+		return true;
+	}
+
 	u64 end = 0;
-	bool allDone = false;
+
 	for (int i = 0; i < static_cast<int>(std::size(m_buffer) * 2); i++)
 	{
 		Buffer& buf = m_buffer[i % std::size(m_buffer)];
 		u32 bufsize = buf.size.load(std::memory_order_acquire);
 		if (!bufsize)
 			continue;
+		if (end)
+		{
+			if (buf.offset == end)
+			{
+				return true;
+			}
+			continue;
+		}
 		if (buf.offset <= offset && buf.offset + bufsize > offset)
 		{
 			u32 off = offset - buf.offset;
 			u32 cpysize = std::min(size, bufsize - off);
 			size_t read = CopyBlocks(buffer, static_cast<char*>(buf.ptr) + off, cpysize);
+			if (!read)
+			{
+				return false;
+			}
 			m_amtRead += read;
 			size -= cpysize;
 			offset += cpysize;
@@ -264,11 +314,8 @@ bool ThreadedFileReader::TryCachedRead(void*& buffer, u64& offset, u32& size, co
 			if (size == 0)
 				end = buf.offset + bufsize;
 		}
-		// Do buffers contain the current and next block?
-		if (end > 0 && buf.offset == end)
-			allDone = true;
 	}
-	return allDone;
+	return false;
 }
 
 bool ThreadedFileReader::IsSectorCached(u32 sector)
@@ -276,7 +323,7 @@ bool ThreadedFileReader::IsSectorCached(u32 sector)
 	const u32 size = InternalBlockSize();
 	const u64 offset = static_cast<u64>(sector) * size + m_dataoffset;
 	std::lock_guard<std::mutex> lock(m_mtx);
-	const u64 resident = std::max(m_warmedBytes, GetDecodedPrecacheBytes());
+	const u64 resident = std::max<u64>(m_warmedBytes, GetDecodedPrecache().size());
 	return size && offset <= resident && size <= resident - offset;
 }
 
@@ -390,11 +437,17 @@ bool ThreadedFileReader::Open(std::string filename, Error* error)
 
 int ThreadedFileReader::ReadSync(void* pBuffer, u32 sector, u32 count)
 {
-	if (m_imageCache && m_requestPtr.load(std::memory_order_acquire))
-		CancelRead();
-	u32 blocksize = InternalBlockSize();
-	u64 offset = (u64)sector * (u64)blocksize + m_dataoffset;
-	u32 size = count * blocksize;
+	// A synchronous probe must not reuse the worker's result counter
+	// while a foreground sector is still being decoded.
+	FinishRead();
+	const u32 blocksize = InternalBlockSize();
+	const u64 bytes = static_cast<u64>(count) * blocksize;
+	if (bytes == 0 || bytes > INT32_MAX)
+	{
+		return bytes == 0 ? 0 : -1;
+	}
+	u64 offset = static_cast<u64>(sector) * blocksize + m_dataoffset;
+	u32 size = static_cast<u32>(bytes);
 	{
 		std::lock_guard<std::mutex> l(m_mtx);
 		if (TryCachedRead(pBuffer, offset, size, l))
@@ -402,6 +455,7 @@ int ThreadedFileReader::ReadSync(void* pBuffer, u32 sector, u32 count)
 
 		if (size > 0 && !m_running)
 		{
+			m_requestCancelled.store(false, std::memory_order_relaxed);
 			// Don't wait for read thread to start back up
 			if (Decompress(pBuffer, offset, size))
 			{
@@ -421,7 +475,7 @@ int ThreadedFileReader::ReadSync(void* pBuffer, u32 sector, u32 count)
 		{
 			m_requestOffset = offset;
 			m_requestSize = size;
-			m_requestPtr.store(pBuffer, std::memory_order_relaxed);
+			m_requestPtr.store(pBuffer, std::memory_order_release);
 		}
 		m_requestCancelled.store(false, std::memory_order_relaxed);
 	}
@@ -448,17 +502,23 @@ void ThreadedFileReader::CancelAndWaitUntilStopped(void)
 	{
 		m_amtRead = 0;
 		m_requestPtr.store(nullptr, std::memory_order_release);
-		m_condition.notify_all();
+		m_requestPtr.notify_all();
 	}
 }
 
 void ThreadedFileReader::BeginRead(void* pBuffer, u32 sector, u32 count)
 {
-	if (m_imageCache && m_requestPtr.load(std::memory_order_acquire))
-		CancelRead();
-	s32 blocksize = InternalBlockSize();
-	u64 offset = (u64)sector * (u64)blocksize + m_dataoffset;
-	u32 size = count * blocksize;
+	// The next request may reuse exactly the same destination pointer.
+	CancelRead();
+	const u32 blocksize = InternalBlockSize();
+	const u64 bytes = static_cast<u64>(count) * blocksize;
+	if (bytes == 0 || bytes > INT32_MAX)
+	{
+		m_amtRead = bytes == 0 ? 0 : -1;
+		return;
+	}
+	u64 offset = static_cast<u64>(sector) * blocksize + m_dataoffset;
+	u32 size = static_cast<u32>(bytes);
 	{
 		std::lock_guard<std::mutex> l(m_mtx);
 		if (TryCachedRead(pBuffer, offset, size, l))
@@ -474,7 +534,7 @@ void ThreadedFileReader::BeginRead(void* pBuffer, u32 sector, u32 count)
 		{
 			m_requestOffset = offset;
 			m_requestSize = size;
-			m_requestPtr.store(pBuffer, std::memory_order_relaxed);
+			m_requestPtr.store(pBuffer, std::memory_order_release);
 		}
 		m_requestCancelled.store(false, std::memory_order_relaxed);
 	}
@@ -483,22 +543,23 @@ void ThreadedFileReader::BeginRead(void* pBuffer, u32 sector, u32 count)
 
 int ThreadedFileReader::FinishRead(void)
 {
-	if (m_requestPtr.load(std::memory_order_acquire) == nullptr)
-		return m_amtRead;
-	std::unique_lock<std::mutex> lock(m_mtx);
-	while (m_requestPtr.load(std::memory_order_acquire))
-		m_condition.wait(lock);
+	// Wait on the completion value itself. The worker publishes the data
+	// before readahead and does not hold the queue mutex when notifying.
+	while (void* pending = m_requestPtr.load(std::memory_order_acquire))
+	{
+		m_requestPtr.wait(pending, std::memory_order_acquire);
+	}
 	return m_amtRead;
 }
 
 void ThreadedFileReader::CancelRead(void)
 {
 	if (m_requestPtr.load(std::memory_order_acquire) == nullptr)
+	{
 		return;
+	}
 	m_requestCancelled.store(true, std::memory_order_release);
-	std::unique_lock<std::mutex> lock(m_mtx);
-	while (m_requestPtr.load(std::memory_order_relaxed))
-		m_condition.wait(lock);
+	FinishRead();
 }
 
 void ThreadedFileReader::Close(void)

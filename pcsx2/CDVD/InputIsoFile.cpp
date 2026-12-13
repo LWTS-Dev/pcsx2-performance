@@ -56,7 +56,23 @@ static std::unique_ptr<ThreadedFileReader> GetFileReader(const std::string& path
 	return std::make_unique<FlatFileReader>();
 }
 
-int InputIsoFile::ReadSync(u8* dst, uint lsn)
+int InputIsoFile::ReadSector(u8* dst, uint lsn, uint mode)
+{
+	// Standard DVD sectors already have the requested payload layout.
+	if (mode == CDVD_MODE_2048 && m_blockofs == 24 && m_blocksize == 2048)
+	{
+		return ReadBlock(dst, lsn) == 2048 ? 0 : -1;
+	}
+
+	u8 block[CD_FRAMESIZE_RAW];
+	if (ReadBlock(block, lsn) < 0)
+	{
+		return -1;
+	}
+	return CopySector(dst, block, lsn, mode);
+}
+
+int InputIsoFile::ReadBlock(u8* dst, uint lsn)
 {
 	if (lsn >= m_blocks)
 	{
@@ -64,7 +80,18 @@ int InputIsoFile::ReadSync(u8* dst, uint lsn)
 		return -1;
 	}
 
-	return m_reader->ReadSync(dst + m_blockofs, lsn, 1);
+	// A synchronous probe shares the reader's byte count with BeginRead2.
+	// Preserve the pending sector's result before issuing a different read.
+	if (m_read_inprogress)
+	{
+		m_read_inprogress = false;
+		if (m_reader->FinishRead() != static_cast<int>(m_blocksize))
+		{
+			m_read_lsn = -1;
+		}
+	}
+	const int bytes = m_reader->ReadSync(dst, lsn, 1);
+	return bytes == static_cast<int>(m_blocksize) ? bytes : -1;
 }
 
 void InputIsoFile::BeginRead2(uint lsn)
@@ -103,63 +130,75 @@ int InputIsoFile::FinishRead3(u8* dst, uint mode)
 		const int ret = m_reader->FinishRead();
 		m_read_inprogress = false;
 
-		if (ret <= 0)
+		if (ret != static_cast<int>(m_blocksize))
 		{
 			m_read_lsn = -1;
 			return -1;
 		}
 	}
 
-	int _offset = 0;
-	int length = 0;
+	if (m_read_lsn != m_current_lsn)
+	{
+		return -1;
+	}
 
+	return CopySector(dst, m_readbuffer, m_current_lsn, mode);
+}
+
+int InputIsoFile::CopySector(u8* dst, const u8* block, uint lsn, uint mode) const
+{
+	u32 offset;
+	u32 length;
 	switch (mode)
 	{
+		case CDVD_MODE_2368:
+			// Raw P-W data is not a decoded Q packet. Leave missing Q bytes empty.
+			std::memset(dst + 2352, 0, 16);
+			[[fallthrough]];
 		case CDVD_MODE_2352:
-			_offset = 0;
+			offset = 0;
 			length = 2352;
 			break;
 		case CDVD_MODE_2340:
-			_offset = 12;
+			offset = 12;
 			length = 2340;
 			break;
 		case CDVD_MODE_2328:
-			_offset = 24;
+			offset = 24;
 			length = 2328;
 			break;
 		case CDVD_MODE_2048:
-			_offset = 24;
+			offset = 24;
 			length = 2048;
 			break;
+		default:
+			return -1;
 	}
 
-	int end1 = m_blockofs + m_blocksize;
-	int end2 = _offset + length;
-	int end = std::min(end1, end2);
-
-	int diff = m_blockofs - _offset;
-	int ndiff = 0;
-	if (diff > 0)
+	const u32 start = static_cast<u32>(m_blockofs);
+	const u32 first = std::max(start, offset);
+	const u32 end = std::min(start + m_blocksize, offset + length);
+	if (end <= first)
 	{
-		std::memset(dst, 0, diff);
-		_offset = m_blockofs;
+		return -1;
 	}
-	else
+	const u32 prefix = first - offset;
+	if (prefix)
 	{
-		ndiff = -diff;
-		diff = 0;
+		std::memset(dst, 0, prefix);
+		// Both cooked 2048 and headerless 2336 sectors omit the MSF
+		// header at raw bytes 12..15, regardless of the payload offset.
+		if (m_type == ISOTYPE_CD && offset <= 12 && first >= 16)
+		{
+			lsn_to_msf(dst + (12 - offset), lsn);
+			dst[15 - offset] = 2;
+		}
 	}
-
-	length = end - _offset;
-
-	std::memcpy(dst + diff, m_readbuffer + ndiff, length);
-
-	if (m_type == ISOTYPE_CD && diff >= 12)
+	std::memcpy(dst + prefix, block + (first - start), end - first);
+	if (end < offset + length)
 	{
-		lsn_to_msf(dst + diff - 12, m_current_lsn);
-		dst[diff - 9] = 2;
+		std::memset(dst + (end - offset), 0, offset + length - end);
 	}
-
 	return 0;
 }
 
@@ -244,7 +283,7 @@ bool InputIsoFile::IsOpened() const
 
 bool InputIsoFile::tryIsoType(u32 size, u32 offset, u32 blockofs)
 {
-	u8 buf[2456];
+	u8 buf[CD_FRAMESIZE_RAW];
 
 	m_blocksize = size;
 	m_offset = offset;
@@ -253,13 +292,13 @@ bool InputIsoFile::tryIsoType(u32 size, u32 offset, u32 blockofs)
 	m_reader->SetDataOffset(offset);
 	m_reader->SetBlockSize(size);
 
-	if (ReadSync(buf, 16) < 0)
+	if (ReadBlock(buf + blockofs, 16) < 0)
 		return false;
 
-	if (strncmp((char*)(buf + 25), "CD001", 5)) // Not ISO 9660 compliant
+	if (std::memcmp(buf + 25, "CD001", 5) != 0) // Not ISO 9660 compliant
 		return false;
 
-	m_type = (*(u16*)(buf + 190) == 2048) ? ISOTYPE_CD : ISOTYPE_DVD;
+	m_type = (buf[190] == 0 && buf[191] == 8) ? ISOTYPE_CD : ISOTYPE_DVD;
 
 	return true; // We can deal with this.
 }

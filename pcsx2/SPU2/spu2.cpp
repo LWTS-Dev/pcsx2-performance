@@ -244,6 +244,7 @@ void SPU2::InternalReset(bool psxmode)
 	if (!s_psxmode)
 	{
 		memset(spu2regs, 0, 0x010000);
+		std::fill_n(pcm_cache_valid, pcm_BlockCount, false);
 		memset(_spu2mem, 0, 0x200000);
 		memset(_spu2mem + 0x2800, 7, 0x10); // from BIOS reversal. Locks the voices so they don't run free.
 		memset(_spu2mem + 0xe870, 7, 0x10); // Loop which gets left over by the BIOS, Megaman X7 relies on it being there.

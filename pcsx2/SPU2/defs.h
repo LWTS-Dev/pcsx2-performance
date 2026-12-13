@@ -260,7 +260,7 @@ struct V_Voice
 	// Last outputted audio value, used for voice modulation.
 	s32 OutX;
 
-	// SBuffer now points directly to an ADPCM cache entry.
+	// A voice owns its decoded block until it consumes the last word.
 	s16* SBuffer;
 
 	// Each voice has a buffer of decoded samples
@@ -595,7 +595,7 @@ namespace SPU2Savestate
 // --------------------------------------------------------------------------------------
 //  the cache data size is determined by taking the number of adpcm blocks
 //  (2MB / 16) and multiplying it by the decoded block size (28 samples).
-//  Thus: pcm_cache_data = 7,340,032 bytes (ouch!)
+//  Decoded samples occupy 7 MiB plus 1 MiB of predictor history.
 //  Expanded: 16 bytes expands to 56 bytes [3.5:1 ratio]
 //    Resulting in 2MB * 3.5.
 
@@ -613,15 +613,18 @@ static constexpr int pcm_BlockCount = 0x100000 / pcm_WordsPerBlock;
 // 28 samples per decoded PCM block (as stored in our cache)
 static constexpr int pcm_DecodedSamplesPerBlock = 28;
 
-struct PcmCacheEntry
+struct alignas(64) PcmCacheEntry
 {
-	bool Validated;
 	s16 Sampledata[pcm_DecodedSamplesPerBlock];
 	s32 Prev1;
 	s32 Prev2;
 };
 
+static_assert(sizeof(PcmCacheEntry) == 64);
 extern PcmCacheEntry pcm_cache_data[pcm_BlockCount];
+// Contiguous flags keep DMA invalidation out of the decoded sample lines.
+extern bool pcm_cache_valid[pcm_BlockCount];
+extern s16 pcm_voice_samples[2][V_Core::NumVoices][pcm_DecodedSamplesPerBlock];
 extern int g_counter_cache_hits;
 extern int g_counter_cache_misses;
 extern int g_counter_cache_ignores;

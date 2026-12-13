@@ -347,11 +347,9 @@ void V_Core::FinishDMAwrite()
 
 	const size_t cacheIdxStart = ActiveTSA / static_cast<u32>(pcm_WordsPerBlock);
 	const size_t cacheIdxEnd = (static_cast<size_t>(buff1end) + pcm_WordsPerBlock - 1u) / pcm_WordsPerBlock;
-	for (size_t cacheIdx = cacheIdxStart; cacheIdx < cacheIdxEnd; cacheIdx++)
-		pcm_cache_data[cacheIdx].Validated = false;
+	std::fill(pcm_cache_valid + cacheIdxStart, pcm_cache_valid + cacheIdxEnd, false);
 	const size_t cacheIdxWrapEnd = (static_cast<size_t>(buff2end) + pcm_WordsPerBlock - 1u) / pcm_WordsPerBlock;
-	for (size_t cacheIdx = 0; cacheIdx < cacheIdxWrapEnd; cacheIdx++)
-		pcm_cache_data[cacheIdx].Validated = false;
+	std::fill(pcm_cache_valid + 0, pcm_cache_valid + cacheIdxWrapEnd, false);
 
 	//ConLog( "* SPU2: Cache Clear Range!  TSA=0x%x, TDA=0x%x (low8=0x%x, high8=0x%x, len=0x%x)\n",
 	//	ActiveTSA, buff1end, flagTSA, flagTDA, clearLen );

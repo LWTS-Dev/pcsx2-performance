@@ -84,7 +84,7 @@ PCSX2_FORCE_INLINE void spu2M_Write(u32 addr, s16 value)
 	if (addr >= SPU2_DYN_MEMLINE)
 	{
 		const int cacheIdx = addr / pcm_WordsPerBlock;
-		pcm_cache_data[cacheIdx].Validated = false;
+		pcm_cache_valid[cacheIdx] = false;
 
 		if (SPU2::MsgToConsole() && SPU2::MsgCache())
 			SPU2::ConLog("* SPU2: PcmCache Block Clear at 0x%x (cacheIdx=0x%x)\n", addr, cacheIdx);
@@ -229,6 +229,8 @@ void V_Voice::Start()
 
 void V_Voice::Stop()
 {
+	// The next voice can still use this sample as its pitch modulator.
+	OutX = 0;
 	ADSR.Value = 0;
 	ADSR.Phase = V_ADSR::PHASE_STOPPED;
 }

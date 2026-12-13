@@ -27,7 +27,9 @@ void V_ADSR::UpdateCache()
 	CachedPhases[PHASE_SUSTAIN].Step = 7 - SustainStep;
 
 	if (CachedPhases[PHASE_SUSTAIN].Decr)
-		CachedPhases[PHASE_SUSTAIN].Step = ~CachedPhases[PHASE_SUSTAIN].Step;
+	{
+		CachedPhases[PHASE_SUSTAIN].Step = -1 - CachedPhases[PHASE_SUSTAIN].Step;
+	}
 
 	CachedPhases[PHASE_SUSTAIN].Target = 0;
 
@@ -42,23 +44,13 @@ bool V_ADSR::Calculate(int voiceidx)
 {
 	pxAssume(Phase != PHASE_STOPPED);
 
-	auto& p = CachedPhases.at(Phase);
+	const CachedADSR& p = CachedPhases.at(Phase);
 
 	// maybe not correct for the "infinite" settings
 	u32 counter_inc = 0x8000 >> std::max(0, p.Shift - 11);
-	s32 level_inc = p.Step << std::max(0, 11 - p.Shift);
-
-	if (p.Exp)
+	if (p.Exp && !p.Decr && Value > 0x6000)
 	{
-		if (!p.Decr && Value > 0x6000)
-		{
-			counter_inc >>= 2;
-		}
-
-		if (p.Decr)
-		{
-			level_inc = (s16)((level_inc * Value) >> 15);
-		}
+		counter_inc >>= 2;
 	}
 
 	counter_inc = std::max<u32>(1, counter_inc);
@@ -67,6 +59,11 @@ bool V_ADSR::Calculate(int voiceidx)
 	if (Counter >= 0x8000)
 	{
 		Counter = 0;
+		s32 level_inc = p.Step * (1 << std::max(0, 11 - p.Shift));
+		if (p.Exp && p.Decr)
+		{
+			level_inc = static_cast<s16>((level_inc * Value) >> 15);
+		}
 		Value = std::clamp<s32>(Value + level_inc, 0, INT16_MAX);
 	}
 
@@ -119,29 +116,14 @@ void V_VolumeSlide::RegSet(u16 src)
 void V_VolumeSlide::Update()
 {
 	if (!Enable)
-		return;
-
-	s32 step_size = 7 - Step;
-
-	if (Decr)
 	{
-		step_size = ~step_size;
+		return;
 	}
 
 	u32 counter_inc = 0x8000 >> std::max(0, Shift - 11);
-	s32 level_inc = step_size << std::max(0, 11 - Shift);
-
-	if (Exp)
+	if (Exp && !Decr && Value > 0x6000)
 	{
-		if (!Decr && Value > 0x6000)
-		{
-			counter_inc >>= 2;
-		}
-
-		if (Decr)
-		{
-			level_inc = (s16)((level_inc * Value) >> 15);
-		}
+		counter_inc >>= 2;
 	}
 
 	// Allow counter_inc to be zero only in when all bits
@@ -152,16 +134,19 @@ void V_VolumeSlide::Update()
 	}
 	Counter += counter_inc;
 
-	// If negative phase "increase" to -0x8000 or "decrease" towards 0
-	// Unless in Exp + Decr modes
-	if (!(Exp && Decr))
-	{
-		level_inc = Phase ? -level_inc : level_inc;
-	}
-
 	if (Counter >= 0x8000)
 	{
 		Counter = 0;
+		const s32 step_size = 7 - Step;
+		s32 level_inc = (Decr ? -1 - step_size : step_size) * (1 << std::max(0, 11 - Shift));
+		if (Exp && Decr)
+		{
+			level_inc = static_cast<s16>((level_inc * Value) >> 15);
+		}
+		else
+		{
+			level_inc = Phase ? -level_inc : level_inc;
+		}
 
 		if (!Decr)
 		{

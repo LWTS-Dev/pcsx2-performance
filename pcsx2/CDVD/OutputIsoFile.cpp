@@ -74,21 +74,37 @@ void OutputIsoFile::WriteHeader(int _blockofs, uint _blocksize, uint _blocks)
 	}
 }
 
+bool OutputIsoFile::NeedsSector(u32 lsn) const
+{
+	if (lsn >= m_blocks)
+	{
+		return false;
+	}
+	const std::unordered_map<u32, u64>::const_iterator it = m_written_sectors.find(lsn >> 6);
+	return it == m_written_sectors.end() || !(it->second & (u64{1} << (lsn & 63)));
+}
+
 void OutputIsoFile::WriteSector(const u8* src, uint lsn)
 {
 	if (m_version == 2)
 	{
-		// Find and ignore blocks that have already been dumped:
-		if (std::any_of(std::begin(m_dtable), std::end(m_dtable), [=](const u32 entry) { return entry == lsn; }))
+		u64& word = m_written_sectors[lsn >> 6];
+		const u64 mask = u64{1} << (lsn & 63);
+		if (word & mask)
+		{
 			return;
-
-		m_dtable.push_back(lsn);
+		}
+		word |= mask;
 
 		WriteValue<u32>(lsn);
+		if (!m_outstream)
+		{
+			return;
+		}
 	}
 	else
 	{
-		const s64 ofs = (s64)lsn * m_blocksize + m_offset;
+		const s64 ofs = static_cast<s64>(lsn) * m_blocksize + m_offset;
 		FileSystem::FSeek64(m_outstream, ofs, SEEK_SET);
 	}
 
@@ -97,7 +113,7 @@ void OutputIsoFile::WriteSector(const u8* src, uint lsn)
 
 void OutputIsoFile::Close()
 {
-	m_dtable.clear();
+	m_written_sectors.clear();
 
 	if (m_outstream)
 	{
@@ -110,6 +126,11 @@ void OutputIsoFile::Close()
 
 void OutputIsoFile::WriteBuffer(const void* src, size_t size)
 {
+	// A preceding header write may already have closed the stream.
+	if (!m_outstream)
+	{
+		return;
+	}
 	if (std::fwrite(src, size, 1, m_outstream) != 1)
 	{
 		Host::ReportErrorAsync("Write Error", fmt::format("errno {} when trying to write {} bytes to block dump file.\n\nClosing file.", errno, size));

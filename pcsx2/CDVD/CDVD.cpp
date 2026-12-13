@@ -1345,9 +1345,11 @@ static void FormatRawDvdSector(u8* mdest)
 	}
 	else if ((dualType == 2) && (lsn >= layer1Start))
 	{
-		// dual layer otp disc
+		// ECMA-267 section 25. Invert the last layer-zero sector once,
+		// then advance the physical sector number along the opposite track.
 		layerNum = 1;
-		lsn = ~(layer1Start + 0x30000 - 1);
+		const u32 first = ~(layer1Start + 0x30000u - 1u) & 0xffffffu;
+		lsn = first + (lsn - layer1Start);
 	}
 	else
 	{
@@ -1398,6 +1400,16 @@ static void FormatDiscSector(std::span<u8> dest)
 	}
 }
 
+// Keep the staging buffer off the common DMA path. Only formatted
+// sectors that straddle the IOP mirror need a contiguous temporary.
+static PCSX2_NOINLINE void WriteWrappedDiscSector(u8* dest, u32 bytes, u32 first)
+{
+	std::array<u8, CddaSubchannelSectorSize> sector;
+	FormatDiscSector(std::span(sector).first(bytes));
+	std::memcpy(dest, sector.data(), first);
+	std::memcpy(iopMem->Main, sector.data() + first, bytes - first);
+}
+
 static void WriteDiscDmaSector(u32 bytes)
 {
 	const u32 ram_size = Ps2MemSize::ExposedIopRam;
@@ -1406,19 +1418,29 @@ static void WriteDiscDmaSector(u32 bytes)
 	u8* const dest = iopMem->Main + offset;
 	if (first == bytes)
 	{
-		FormatDiscSector({dest, bytes});
+		if (bytes == 2048 && (cdvd.decSet & 3u) == 0)
+		{
+			std::memcpy(dest, cdr.Transfer, 2048);
+		}
+		else
+		{
+			FormatDiscSector({dest, bytes});
+		}
 		iopInvalidateDmaRange(offset, bytes);
 		return;
 	}
 
-	// Format once even when a DVD header or the subchannel tail crosses the mirror.
-	std::array<u8, CddaSubchannelSectorSize> sector;
-	FormatDiscSector(std::span(sector).first(bytes));
-	const u32 second = bytes - first;
-	std::memcpy(dest, sector.data(), first);
-	std::memcpy(iopMem->Main, sector.data() + first, second);
+	if (bytes <= sizeof(cdr.Transfer) && bytes != 2064 && (cdvd.decSet & 3u) == 0)
+	{
+		std::memcpy(dest, cdr.Transfer, first);
+		std::memcpy(iopMem->Main, cdr.Transfer + first, bytes - first);
+	}
+	else
+	{
+		WriteWrappedDiscSector(dest, bytes, first);
+	}
 	iopInvalidateDmaRange(offset, first);
-	iopInvalidateDmaRange(0, second);
+	iopInvalidateDmaRange(0, bytes - first);
 }
 
 int cdvdReadSector()

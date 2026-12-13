@@ -9,14 +9,10 @@
 #include "common/FileSystem.h"
 #include "common/Error.h"
 
-#include <cerrno>
+#include <algorithm>
 #include <cstring>
-
-enum isoFlags
-{
-	ISOFLAGS_BLOCKDUMP_V2 = 0x0004,
-	ISOFLAGS_BLOCKDUMP_V3 = 0x0020
-};
+#include <limits>
+#include <new>
 
 static constexpr u32 BlockDumpHeaderSize = 16;
 
@@ -29,118 +25,133 @@ BlockdumpFileReader::~BlockdumpFileReader()
 
 bool BlockdumpFileReader::Open2(std::string filename, Error* error)
 {
-	char signature[4];
-
 	m_filename = std::move(filename);
-	if (!(m_file = FileSystem::OpenCFile(m_filename.c_str(), "rb", error)))
-		return false;
-
-	if (std::fread(signature, sizeof(signature), 1, m_file) != 1 || std::memcmp(signature, "BDV2", sizeof(signature)) != 0)
+	FileSystem::ManagedCFilePtr file = FileSystem::OpenManagedCFile(m_filename.c_str(), "rb", error);
+	if (!file)
 	{
-		Error::SetStringView(error, "Block dump signature is invalid.");
 		return false;
 	}
-
-	//m_flags = ISOFLAGS_BLOCKDUMP_V2;
-	if (std::fread(&m_dblocksize, sizeof(m_dblocksize), 1, m_file) != 1 ||
-		std::fread(&m_blocks, sizeof(m_blocks), 1, m_file) != 1 ||
-		std::fread(&m_blockofs, sizeof(m_blockofs), 1, m_file) != 1)
+	u32 header[4];
+	if (std::fread(header, sizeof(header), 1, file.get()) != 1)
 	{
 		Error::SetStringView(error, "Failed to read block dump information.");
 		return false;
 	}
-
-	m_blocksize = m_dblocksize;
-
-	const s64 flen = FileSystem::FSize64(m_file);
-	const s64 datalen = flen - BlockDumpHeaderSize;
-
-	pxAssert((datalen % (m_dblocksize + 4)) == 0);
-
-	m_dtablesize = datalen / (m_dblocksize + 4);
-	m_dtable = std::make_unique_for_overwrite<u32[]>(m_dtablesize);
-
-	if (FileSystem::FSeek64(m_file, BlockDumpHeaderSize, SEEK_SET) != 0)
+	if (std::memcmp(header, "BDV2", 4) != 0)
 	{
-		Error::SetStringView(error, "Failed to seek to block dump data.");
+		Error::SetStringView(error, "Block dump signature is invalid.");
+		return false;
+	}
+	m_dblocksize = header[1];
+	m_blocks = header[2];
+	m_blockofs = static_cast<s32>(header[3]);
+	if (!BuildIndex(file.get(), error))
+	{
+		return false;
+	}
+	m_file = file.release();
+	m_blocksize = m_dblocksize;
+	m_internalBlockSize = static_cast<int>(m_dblocksize);
+	return true;
+}
+
+bool BlockdumpFileReader::BuildIndex(std::FILE* file, Error* error)
+{
+	const s64 length = FileSystem::FSize64(file);
+	const s64 stride = static_cast<s64>(m_dblocksize) + 4;
+	const bool valid_sector = m_dblocksize >= 2048 && m_dblocksize <= CD_FRAMESIZE_RAW;
+	const bool valid_length = length > BlockDumpHeaderSize && (length - BlockDumpHeaderSize) % stride == 0 &&
+	                          (length - BlockDumpHeaderSize) / stride <= std::numeric_limits<u32>::max();
+	const bool valid = valid_sector && valid_length;
+	if (!valid)
+	{
+		Error::SetStringView(error, "Invalid block dump record size or file length.");
 		return false;
 	}
 
-	u32 bs = 1024 * 1024;
-	u32 off = 0;
-	u32 has = 0;
-	int i = 0;
-
-	std::unique_ptr<u8[]> buffer = std::make_unique<u8[]>(bs);
-	do
+	m_dtablesize = static_cast<u32>((length - BlockDumpHeaderSize) / stride);
+	m_dtable.reset(new (std::nothrow) Record[m_dtablesize]);
+	const u32 batch = static_cast<u32>((1024 * 1024) / stride);
+	const std::unique_ptr<u8[]> buffer(new (std::nothrow) u8[batch * stride]);
+	const bool ready = m_dtable && buffer && FileSystem::FSeek64(file, BlockDumpHeaderSize, SEEK_SET) == 0;
+	if (!ready)
 	{
-		has = static_cast<u32>(std::fread(buffer.get(), 1, bs, m_file));
-		while (i < m_dtablesize && off < has)
+		Error::SetStringView(error, "Failed to prepare block dump index.");
+		return false;
+	}
+
+	// Read whole records so an LSN never straddles two batches.
+	for (u32 first = 0; first < m_dtablesize;)
+	{
+		const u32 count = std::min(batch, m_dtablesize - first);
+		if (std::fread(buffer.get(), stride, count, file) != count)
 		{
-			m_dtable[i++] = *reinterpret_cast<u32*>(buffer.get() + off);
-			off += 4;
-			off += m_dblocksize;
+			Error::SetStringView(error, "Failed to read block dump index.");
+			return false;
 		}
-
-		off -= has;
-
-	} while (has == bs);
-
+		for (u32 i = 0; i < count; ++i)
+		{
+			Record& record = m_dtable[first + i];
+			std::memcpy(&record.sector, buffer.get() + i * stride, sizeof(record.sector));
+			record.index = first + i;
+		}
+		first += count;
+	}
+	if (!std::is_sorted(m_dtable.get(), m_dtable.get() + m_dtablesize))
+	{
+		std::sort(m_dtable.get(), m_dtable.get() + m_dtablesize);
+	}
 	return true;
 }
 
 ThreadedFileReader::Chunk BlockdumpFileReader::ChunkForOffset(u64 offset)
 {
-	Chunk chunk = {};
-	chunk.chunkID = offset / m_dblocksize;
-	chunk.length = m_dblocksize;
-	chunk.offset = chunk.chunkID * m_dblocksize;
-	return chunk;
+	if (offset >= static_cast<u64>(m_blocks) * m_dblocksize)
+	{
+		return {-1, 0, 0};
+	}
+	const u64 sector = offset / m_dblocksize;
+	return {static_cast<s64>(sector), sector * m_dblocksize, m_dblocksize};
 }
 
 int BlockdumpFileReader::ReadChunk(void* dst, s64 blockID)
 {
-	pxAssert(blockID >= 0 && blockID < static_cast<s64>(m_blocks));
-	const u32 lsn = static_cast<u32>(blockID);
-	//	Console.WriteLn("_isoReadBlockD %u, blocksize=%u, blockofs=%u\n", static_cast<u32>(blockID), iso->blocksize, iso->blockofs);
-
-	for (int i = 0; i < m_dtablesize; ++i)
+	if (static_cast<u64>(blockID) >= m_blocks)
 	{
-		if (m_dtable[i] != lsn)
-			continue;
-
-			// We store the LSN (u32) along with each block inside of blockdumps, so the
-			// seek position ends up being based on (m_blocksize + 4) instead of just m_blocksize.
-
-#ifdef PCSX2_DEBUG
-		u32 check_lsn = 0;
-		FileSystem::FSeek64(m_file, BlockDumpHeaderSize + (i * (m_blocksize + 4)), SEEK_SET);
-		std::fread(&check_lsn, sizeof(check_lsn), 1, m_file);
-		pxAssert(check_lsn == lsn);
-#else
-		if (FileSystem::FSeek64(m_file, BlockDumpHeaderSize + (i * (m_blocksize + 4)) + 4, SEEK_SET) != 0)
-			return 0;
-#endif
-
-		if (std::fread(dst, m_blocksize, 1, m_file) != 1)
-			return 0;
-		else
-			return m_blocksize;
+		return -1;
+	}
+	const u32 sector = static_cast<u32>(blockID);
+	const Record* const end = m_dtable.get() + m_dtablesize;
+	const Record* const begin = m_dtable.get();
+	const Record* const record = std::lower_bound(begin, end, sector,
+		[](const Record& entry, u32 value) { return entry.sector < value; });
+	const bool found = record != end && record->sector == sector;
+	if (!found)
+	{
+		return -1;
 	}
 
-	// Either we hit a sector that's not in the dump, and needed, or the threaded reader is just reading ahead.
-	return -1;
+	// Sector probes can change the requested size, never the physical stride.
+	const s64 offset = BlockDumpHeaderSize + static_cast<s64>(record->index) * (m_dblocksize + 4) + 4;
+	if (FileSystem::FSeek64(m_file, offset, SEEK_SET) != 0)
+	{
+		return 0;
+	}
+	return std::fread(dst, m_dblocksize, 1, m_file) == 1 ? static_cast<int>(m_dblocksize) : 0;
 }
 
 void BlockdumpFileReader::Close2()
 {
 	if (!m_file)
+	{
 		return;
+	}
 
 	std::fclose(m_file);
 	m_file = nullptr;
 	m_dtable.reset();
 	m_dtablesize = 0;
+	m_internalBlockSize = 0;
 	m_dblocksize = 0;
 	m_blocks = 0;
 }
