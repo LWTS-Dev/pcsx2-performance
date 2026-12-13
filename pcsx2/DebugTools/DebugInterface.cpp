@@ -461,7 +461,10 @@ u128 R5900DebugInterface::getRegister(int cat, int num)
 			}
 			break;
 		case EECAT_CP0:
+			// Count is accumulated lazily. Inspecting it must not advance the guest clock.
 			result = u128::From32(cpuRegs.CP0.r[num]);
+			if (num == 9)
+				result._u32[0] += static_cast<u32>(cpuRegs.cycle - cpuRegs.lastCOP0Cycle);
 			break;
 		case EECAT_FPR:
 			result = u128::From32(fpuRegs.fpr[num].UL);
@@ -560,6 +563,8 @@ void R5900DebugInterface::setRegister(int cat, int num, u128 newValue)
 			break;
 		case EECAT_CP0:
 			cpuRegs.CP0.r[num] = newValue._u32[0];
+			if (num == 9)
+				cpuRegs.lastCOP0Cycle = cpuRegs.cycle;
 			break;
 		case EECAT_FPR:
 			fpuRegs.fpr[num].UL = newValue._u32[0];
