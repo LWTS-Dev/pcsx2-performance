@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <algorithm>
 #include <chrono>
 #include <vector>
 #include <cmath>
@@ -144,11 +145,24 @@ namespace PerformanceMetrics
 		s_last_capture_time = GSCapture::IsCapturing() ? GSCapture::GetEncoderThreadHandle().GetCPUTime() : 0;
 
 		for (GSSWThreadStats& stat : s_gs_sw_threads)
+		{
 			stat.last_cpu_time = stat.handle.GetCPUTime();
+		}
+	}
+
+	static u64 ThreadTimeDelta(u64 current, u64& previous)
+	{
+		// Optional threads can stop or restart between sampling windows.
+		const u64 baseline = std::exchange(previous, current);
+		return current >= baseline ? current - baseline : 0;
 	}
 
 	static double GetCPUTimeToPCTFactor(u64 ticks_delta)
 	{
+		if (ticks_delta == 0)
+		{
+			return 0.0;
+		}
 		return 100.0 * static_cast<double>(GetTickFrequency()) /
 		       (static_cast<double>(ticks_delta) * static_cast<double>(Threading::GetThreadTicksPerSecond()));
 	}
@@ -156,6 +170,102 @@ namespace PerformanceMetrics
 	static double GetCPUTimeToMSFactor(u64 frames)
 	{
 		return 1000.0 / static_cast<double>(Threading::GetThreadTicksPerSecond()) / static_cast<double>(frames);
+	}
+
+	static float UpdateFrameMetrics(float time)
+	{
+		s_minimum_frame_time = std::exchange(s_minimum_frame_time_accumulator, 0.0f);
+		const u32 rendered = s_unskipped_frames_since_last_update;
+		const float frame_ms = std::exchange(s_average_frame_time_accumulator, 0.0f);
+		s_average_frame_time = rendered ? frame_ms / static_cast<float>(rendered) : 0.0f;
+		s_maximum_frame_time = std::exchange(s_maximum_frame_time_accumulator, 0.0f);
+		s_fps = static_cast<float>(s_frames_since_last_update) / time;
+		s_avg_vps.UpdateAvgFPS(s_fps);
+		const float interval_gpu_ms = std::exchange(s_accumulated_gpu_time, 0.0f);
+		s_average_gpu_time = rendered ? interval_gpu_ms / static_cast<float>(rendered) : 0.0f;
+		s_average_gpu_vs_invocations = rendered ? static_cast<double>(s_accumulated_gpu_vs_invocations) / static_cast<double>(rendered) : 0.0;
+		s_average_gpu_ps_invocations = rendered ? static_cast<double>(s_accumulated_gpu_ps_invocations) / static_cast<double>(rendered) : 0.0;
+		s_gpu_usage = interval_gpu_ms / (time * 10.0f);
+		s_accumulated_gpu_vs_invocations = 0;
+		s_accumulated_gpu_ps_invocations = 0;
+
+		// prefer privileged register write based framerate detection, it's less likely to have false positives
+		if (s_gs_privileged_register_writes_since_last_update > 0 && !EmuConfig.Gamefixes.BlitInternalFPSHack)
+		{
+			s_internal_fps = static_cast<float>(s_gs_privileged_register_writes_since_last_update) / time;
+			s_internal_fps_method = InternalFPSMethod::GSPrivilegedRegister;
+		}
+		else if (s_gs_framebuffer_blits_since_last_update > 0)
+		{
+			s_internal_fps = static_cast<float>(s_gs_framebuffer_blits_since_last_update) / time;
+			s_internal_fps_method = InternalFPSMethod::DISPFBBlit;
+		}
+		else
+		{
+			s_internal_fps = 0;
+			s_internal_fps_method = InternalFPSMethod::None;
+		}
+
+		s_gs_privileged_register_writes_since_last_update = 0;
+		s_gs_framebuffer_blits_since_last_update = 0;
+		return interval_gpu_ms;
+	}
+
+	static void UpdateThreadMetrics()
+	{
+		const u64 ticks = GetCPUTicks();
+		const u64 ticks_delta = ticks - s_last_ticks;
+		s_last_ticks = ticks;
+
+		const double pct_divider = GetCPUTimeToPCTFactor(ticks_delta);
+		const double time_divider = GetCPUTimeToMSFactor(s_frames_since_last_update);
+
+		const u64 cpu_time = s_cpu_thread_handle.GetCPUTime();
+		const u64 gs_time = MTGS::GetThreadHandle().GetCPUTime();
+		const u64 vu_time = THREAD_VU1 ? vu1Thread.GetThreadHandle().GetCPUTime() : 0;
+		const u64 capture_time = GSCapture::IsCapturing() ? GSCapture::GetEncoderThreadHandle().GetCPUTime() : 0;
+
+		const u64 cpu_delta = ThreadTimeDelta(cpu_time, s_last_cpu_time);
+		const u64 gs_delta = ThreadTimeDelta(gs_time, s_last_gs_time);
+		const u64 vu_delta = ThreadTimeDelta(vu_time, s_last_vu_time);
+		const u64 capture_delta = ThreadTimeDelta(capture_time, s_last_capture_time);
+
+		s_cpu_thread_usage = static_cast<double>(cpu_delta) * pct_divider;
+		s_gs_thread_usage = static_cast<double>(gs_delta) * pct_divider;
+		s_vu_thread_usage = static_cast<double>(vu_delta) * pct_divider;
+		s_capture_thread_usage = static_cast<double>(capture_delta) * pct_divider;
+		s_cpu_thread_time = static_cast<double>(cpu_delta) * time_divider;
+		s_gs_thread_time = static_cast<double>(gs_delta) * time_divider;
+		s_vu_thread_time = static_cast<double>(vu_delta) * time_divider;
+		s_capture_thread_time = static_cast<double>(capture_delta) * time_divider;
+
+		for (GSSWThreadStats& thread : s_gs_sw_threads)
+		{
+			const u64 time = thread.handle.GetCPUTime();
+			const u64 delta = ThreadTimeDelta(time, thread.last_cpu_time);
+			thread.usage = static_cast<double>(delta) * pct_divider;
+			thread.time = static_cast<double>(delta) * time_divider;
+		}
+	}
+
+	static float SampleValue(float value, bool square)
+	{
+		return square ? value * value : value;
+	}
+
+	static void AccumulateMetrics(SavedMetrics& metrics, float time, bool square)
+	{
+		metrics.num_samples += 1.0f;
+		metrics.frames += static_cast<float>(s_frames_since_last_update);
+		metrics.time += time;
+		metrics.fps += SampleValue(s_fps, square);
+		metrics.internal_fps += SampleValue(s_internal_fps, square);
+		metrics.cpu_thread_usage += SampleValue(static_cast<float>(s_cpu_thread_usage), square);
+		metrics.cpu_thread_time += SampleValue(static_cast<float>(s_cpu_thread_time), square);
+		metrics.gs_thread_usage += SampleValue(static_cast<float>(s_gs_thread_usage), square);
+		metrics.gs_thread_time += SampleValue(static_cast<float>(s_gs_thread_time), square);
+		metrics.gpu_time += SampleValue(s_average_gpu_time, square);
+		metrics.gpu_usage += SampleValue(s_gpu_usage, square);
 	}
 
 	void Update(bool gs_register_write, bool fb_blit, bool is_skipping_present)
@@ -180,103 +290,20 @@ namespace PerformanceMetrics
 		const Common::Timer::Value ticks_diff = now_ticks - s_last_update_time.GetStartValue();
 		const float time = Common::Timer::ConvertValueToSeconds(ticks_diff);
 		if (time < UPDATE_INTERVAL)
+		{
 			return;
+		}
 
 		s_last_update_time.ResetTo(now_ticks);
-		s_minimum_frame_time = std::exchange(s_minimum_frame_time_accumulator, 0.0f);
-		s_average_frame_time = std::exchange(s_average_frame_time_accumulator, 0.0f) / static_cast<float>(s_unskipped_frames_since_last_update);
-		s_maximum_frame_time = std::exchange(s_maximum_frame_time_accumulator, 0.0f);
-		s_fps = static_cast<float>(s_frames_since_last_update) / time;
-		s_avg_vps.UpdateAvgFPS(s_fps);
-		const float interval_gpu_ms = std::exchange(s_accumulated_gpu_time, 0.0f);
-		s_average_gpu_time = interval_gpu_ms / static_cast<float>(s_unskipped_frames_since_last_update);
-		s_average_gpu_vs_invocations = static_cast<double>(s_accumulated_gpu_vs_invocations) / static_cast<double>(s_unskipped_frames_since_last_update);
-		s_average_gpu_ps_invocations = static_cast<double>(s_accumulated_gpu_ps_invocations) / static_cast<double>(s_unskipped_frames_since_last_update);
-		s_gpu_usage = interval_gpu_ms / (time * 10.0f);
-		s_accumulated_gpu_vs_invocations = 0;
-		s_accumulated_gpu_ps_invocations = 0;
-
-		// prefer privileged register write based framerate detection, it's less likely to have false positives
-		if (s_gs_privileged_register_writes_since_last_update > 0 && !EmuConfig.Gamefixes.BlitInternalFPSHack)
-		{
-			s_internal_fps = static_cast<float>(s_gs_privileged_register_writes_since_last_update) / time;
-			s_internal_fps_method = InternalFPSMethod::GSPrivilegedRegister;
-		}
-		else if (s_gs_framebuffer_blits_since_last_update > 0)
-		{
-			s_internal_fps = static_cast<float>(s_gs_framebuffer_blits_since_last_update) / time;
-			s_internal_fps_method = InternalFPSMethod::DISPFBBlit;
-		}
-		else
-		{
-			s_internal_fps = 0;
-			s_internal_fps_method = InternalFPSMethod::None;
-		}
-
-		s_gs_privileged_register_writes_since_last_update = 0;
-		s_gs_framebuffer_blits_since_last_update = 0;
-
-		const u64 ticks = GetCPUTicks();
-		const u64 ticks_delta = ticks - s_last_ticks;
-		s_last_ticks = ticks;
-
-		const double pct_divider = GetCPUTimeToPCTFactor(ticks_delta);
-		const double time_divider = GetCPUTimeToMSFactor(s_frames_since_last_update);
-
-		const u64 cpu_time = s_cpu_thread_handle.GetCPUTime();
-		const u64 gs_time = MTGS::GetThreadHandle().GetCPUTime();
-		const u64 vu_time = THREAD_VU1 ? vu1Thread.GetThreadHandle().GetCPUTime() : 0;
-		const u64 capture_time = GSCapture::IsCapturing() ? GSCapture::GetEncoderThreadHandle().GetCPUTime() : 0;
-
-		const u64 cpu_delta = cpu_time - s_last_cpu_time;
-		const u64 gs_delta = gs_time - s_last_gs_time;
-		const u64 vu_delta = vu_time - s_last_vu_time;
-		const u64 capture_delta = capture_time - s_last_capture_time;
-		s_last_cpu_time = cpu_time;
-		s_last_gs_time = gs_time;
-		s_last_vu_time = vu_time;
-		s_last_capture_time = capture_time;
-
-		s_cpu_thread_usage = static_cast<double>(cpu_delta) * pct_divider;
-		s_gs_thread_usage = static_cast<double>(gs_delta) * pct_divider;
-		s_vu_thread_usage = static_cast<double>(vu_delta) * pct_divider;
-		s_capture_thread_usage = static_cast<double>(capture_delta) * pct_divider;
-		s_cpu_thread_time = static_cast<double>(cpu_delta) * time_divider;
-		s_gs_thread_time = static_cast<double>(gs_delta) * time_divider;
-		s_vu_thread_time = static_cast<double>(vu_delta) * time_divider;
-		s_capture_thread_time = static_cast<double>(capture_delta) * time_divider;
-
-		for (GSSWThreadStats& thread : s_gs_sw_threads)
-		{
-			const u64 time = thread.handle.GetCPUTime();
-			const u64 delta = time - thread.last_cpu_time;
-			thread.last_cpu_time = time;
-			thread.usage = static_cast<double>(delta) * pct_divider;
-			thread.time = static_cast<double>(delta) * time_divider;
-		}
+		const float interval_gpu_ms = UpdateFrameMetrics(time);
+		UpdateThreadMetrics();
 
 		if (s_saved_metrics_remaining_seconds > 0.0f)
 		{
-			auto UpdateSavedMetrics = [&](SavedMetrics& metrics, bool square) {
-				auto Transform = [square](float f) { return square ? f * f : f; };
-
-				metrics.num_samples += 1.0f;
-				metrics.frames += static_cast<float>(s_frames_since_last_update);
-				metrics.time += time;
-				metrics.fps += Transform(s_fps);
-				metrics.internal_fps += Transform(s_internal_fps);
-				metrics.cpu_thread_usage += Transform(s_cpu_thread_usage);
-				metrics.cpu_thread_time += Transform(s_cpu_thread_time);
-				metrics.gs_thread_usage += Transform(s_gs_thread_usage);
-				metrics.gs_thread_time += Transform(s_gs_thread_time);
-				metrics.gpu_time += Transform(s_average_gpu_time);
-				metrics.gpu_usage += Transform(s_gpu_usage);
-			};
-
 			s_saved_metrics.total_gpu_ms += interval_gpu_ms;
 			s_saved_metrics.rendered_frames += s_unskipped_frames_since_last_update;
-			UpdateSavedMetrics(s_saved_metrics, false);
-			UpdateSavedMetrics(s_saved_metrics_std, true);
+			AccumulateMetrics(s_saved_metrics, time, false);
+			AccumulateMetrics(s_saved_metrics_std, time, true);
 
 			s_saved_metrics_remaining_seconds -= std::min(s_saved_metrics_remaining_seconds, time);
 
@@ -463,6 +490,13 @@ namespace PerformanceMetrics
 		return s_saved_metrics_remaining_seconds > 0.0f;
 	}
 
+	static void FinalizeSample(float& sum, float& sum_of_squares, float samples)
+	{
+		sum /= samples;
+		// Roundoff can put the second moment just below the squared mean.
+		sum_of_squares = std::sqrt(std::max(sum_of_squares / samples - sum * sum, 0.0f));
+	}
+
 	void DumpSavedMetrics()
 	{
 		s_saved_metrics_remaining_seconds = 0.0f;
@@ -474,26 +508,14 @@ namespace PerformanceMetrics
 
 		if (num_samples > 0.0f)
 		{
-			const auto Square = [](float f) { return f * f; };
-			const auto Average = [num_samples](float f) { return f / num_samples; };
-
-			metrics.fps = Average(metrics.fps);
-			metrics.internal_fps = Average(metrics.internal_fps);
-			metrics.cpu_thread_usage = Average(metrics.cpu_thread_usage);
-			metrics.cpu_thread_time = Average(metrics.cpu_thread_time);
-			metrics.gs_thread_usage = Average(metrics.gs_thread_usage);
-			metrics.gs_thread_time = Average(metrics.gs_thread_time);
-			metrics.gpu_time = Average(metrics.gpu_time);
-			metrics.gpu_usage = Average(metrics.gpu_usage);
-
-			metrics_std.fps = std::sqrt((Average(metrics_std.fps) - Square(metrics.fps)));
-			metrics_std.internal_fps = std::sqrt((Average(metrics_std.internal_fps) - Square(metrics.internal_fps)));
-			metrics_std.cpu_thread_usage = std::sqrt((Average(metrics_std.cpu_thread_usage) - Square(metrics.cpu_thread_usage)));
-			metrics_std.cpu_thread_time = std::sqrt((Average(metrics_std.cpu_thread_time) - Square(metrics.cpu_thread_time)));
-			metrics_std.gs_thread_usage = std::sqrt((Average(metrics_std.gs_thread_usage) - Square(metrics.gs_thread_usage)));
-			metrics_std.gs_thread_time = std::sqrt((Average(metrics_std.gs_thread_time) - Square(metrics.gs_thread_time)));
-			metrics_std.gpu_time = std::sqrt((Average(metrics_std.gpu_time) - Square(metrics.gpu_time)));
-			metrics_std.gpu_usage = std::sqrt((Average(metrics_std.gpu_usage) - Square(metrics.gpu_usage)));
+			FinalizeSample(metrics.fps, metrics_std.fps, num_samples);
+			FinalizeSample(metrics.internal_fps, metrics_std.internal_fps, num_samples);
+			FinalizeSample(metrics.cpu_thread_usage, metrics_std.cpu_thread_usage, num_samples);
+			FinalizeSample(metrics.cpu_thread_time, metrics_std.cpu_thread_time, num_samples);
+			FinalizeSample(metrics.gs_thread_usage, metrics_std.gs_thread_usage, num_samples);
+			FinalizeSample(metrics.gs_thread_time, metrics_std.gs_thread_time, num_samples);
+			FinalizeSample(metrics.gpu_time, metrics_std.gpu_time, num_samples);
+			FinalizeSample(metrics.gpu_usage, metrics_std.gpu_usage, num_samples);
 
 			Console.WriteLnFmt("@HWSTAT@ Frames: {} ({} samples)", metrics.frames, metrics.num_samples);
 			Console.WriteLnFmt("@HWSTAT@ Time: {:.3f} sec", metrics.time);

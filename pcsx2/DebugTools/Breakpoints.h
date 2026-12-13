@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <vector>
 
@@ -176,6 +177,11 @@ public:
 
 	static void Update(BreakPointCpu cpu = BREAKPOINT_IOP_AND_EE, u32 addr = 0);
 
+	// Updated when the corresponding CPU's compiled blocks are invalidated.
+	// Temporary breakpoints count too.
+	static bool HasEEDebugChecks() { return eeDebugChecks_.load(std::memory_order_relaxed); }
+	static bool HasIOPDebugChecks() { return iopDebugChecks_.load(std::memory_order_relaxed); }
+
 	static void SetBreakpointTriggered(bool triggered, BreakPointCpu cpu = BreakPointCpu::BREAKPOINT_IOP_AND_EE)
 	{
 		breakpointTriggered_ = triggered;
@@ -192,7 +198,11 @@ private:
 	// Finds exactly, not using a range check.
 	static size_t FindMemCheck(BreakPointCpu cpu, u32 start, u32 end);
 
+	static void RefreshDebugChecks();
+
 	static std::vector<BreakPoint> breakPoints_;
+	static std::atomic<bool> eeDebugChecks_;
+	static std::atomic<bool> iopDebugChecks_;
 	static u32 breakSkipFirstAtEE_;
 	static bool pendingClearSkipFirstAtEE_;
 	static u32 breakSkipFirstAtIop_;

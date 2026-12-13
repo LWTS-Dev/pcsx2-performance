@@ -512,7 +512,7 @@ bool GameDatabaseSchema::isUserHackHWFix(GSHWFixId id)
 	}
 }
 
-void GameDatabaseSchema::GameEntry::applyGameFixes(Pcsx2Config& config, bool applyAuto) const
+void GameDatabaseSchema::GameEntry::applyGameFixes(Pcsx2Config& config, bool applyAuto, bool override_mtvu) const
 {
 	// Only apply core game fixes if the user has enabled them.
 	if (!applyAuto)
@@ -647,6 +647,11 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(Pcsx2Config& config, bool app
 	// TODO - config - this could be simplified with maps instead of bitfields and enums
 	for (const std::pair<SpeedHack, int>& it : speedHacks)
 	{
+		if (override_mtvu && it.first == SpeedHack::MTVU)
+		{
+			Console.WriteLn("GameDB: Using per-game MTVU setting [mode=%d]", static_cast<int>(config.Speedhacks.vuThread));
+			continue;
+		}
 		if (!applyAuto)
 		{
 			Console.Warning("GameDB: Skipping setting Speedhack '%s' to [mode=%d]",

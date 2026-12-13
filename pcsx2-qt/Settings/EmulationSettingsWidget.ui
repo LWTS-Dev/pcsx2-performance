@@ -91,6 +91,13 @@
       </item>
       <item row="2" column="0" colspan="2">
        <layout class="QGridLayout" name="systemSettingsLayout">
+        <item row="3" column="0" colspan="2">
+         <widget class="QCheckBox" name="overrideGameMTVU">
+          <property name="text">
+           <string>Override Game Database MTVU Setting (Experimental)</string>
+          </property>
+         </widget>
+        </item>
         <item row="1" column="0">
          <widget class="QCheckBox" name="cheats">
           <property name="text">
@@ -266,6 +273,7 @@
   <tabstop>slowMotionSpeed</tabstop>
   <tabstop>eeCycleSkipping</tabstop>
   <tabstop>MTVU</tabstop>
+  <tabstop>overrideGameMTVU</tabstop>
   <tabstop>threadPinning</tabstop>
   <tabstop>cheats</tabstop>
   <tabstop>hostFilesystem</tabstop>

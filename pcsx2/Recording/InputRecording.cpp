@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "Counters.h"
+#include "DebugTools/Debug.h"
 #include "MTGS.h"
 #include "SaveState.h"
 
@@ -164,6 +165,12 @@ void InputRecording::stop()
 
 void InputRecording::handleControllerDataUpdate()
 {
+	const bool log_inputs = ConsoleLogging.controlInfo.IsActive();
+	if (!m_is_active && !log_inputs)
+	{
+		return;
+	}
+
 	// TODO - multi-tap support with new file format, for now just controller 0 and 1
 	for (int i = 0; i < 2; i++)
 	{
@@ -177,15 +184,17 @@ void InputRecording::handleControllerDataUpdate()
 			}
 			else if (m_controls.isReplaying())
 			{
-				const auto& modifiedFrameData = updateControllerData(i, 0);
+				const std::optional<PadData> modifiedFrameData = updateControllerData(i, 0);
 				if (modifiedFrameData)
 				{
 					frameData = modifiedFrameData.value();
 				}
 			}
 		}
-		// Log the data we have gathered, useful for debugging our use-case
-		frameData.LogPadData();
+		if (log_inputs)
+		{
+			frameData.LogPadData();
+		}
 	}
 }
 

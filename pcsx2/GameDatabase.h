@@ -118,7 +118,7 @@ namespace GameDatabaseSchema
 		const char* compatAsString() const;
 
 		/// Applies Core game fixes to an existing config.
-		void applyGameFixes(Pcsx2Config& config, bool applyAuto) const;
+		void applyGameFixes(Pcsx2Config& config, bool applyAuto, bool override_mtvu) const;
 
 		/// Applies GS hardware fixes to an existing config.
 		void applyGSHardwareFixes(Pcsx2Config::GSOptions& config) const;

@@ -666,7 +666,9 @@ static void ResolveGuestHardware()
 		EmuConfig.Speedhacks.VU0ClockRate, EmuConfig.Speedhacks.VU1ClockRate, EmuConfig.Speedhacks.FastGraphicsDMA,
 		EmuConfig.Speedhacks.DiscReadRate, EmuConfig.Speedhacks.DiscSeekRate};
 	if (s_state_hardware)
+	{
 		ApplyGuestHardware(*s_state_hardware);
+	}
 }
 
 std::optional<VMManager::Internal::GuestHardwareSettings> VMManager::Internal::ExchangeStateHardware(
@@ -679,7 +681,9 @@ std::optional<VMManager::Internal::GuestHardwareSettings> VMManager::Internal::E
 		const bool old_texture_port = EmuConfig.GS.GuestTexturePort;
 		ApplyGuestHardware(hardware.value_or(s_configured_hardware));
 		if (old_texture_port != EmuConfig.GS.GuestTexturePort && MTGS::IsOpen())
+		{
 			MTGS::ApplySettings();
+		}
 		static constexpr const char* disc_rates[] = {"1x", "2x", "4x", "8x", "cached", "16x", "32x", "128x", "uncapped"};
 		Console.WriteLn("Guest hardware from %s: extended RAM %s, EE cycle rate %d, cycle skip %u, VU0/VU1/IOP rate selectors %u/%u/%u, graphics DMA %ux, optical read/seek %s/%s.",
 			hardware ? "save state" : "configured settings", EmuConfig.Cpu.ExtraMemory ? "on" : "off",
@@ -846,7 +850,9 @@ void VMManager::ApplyGameFixes()
 		return;
 	}
 
-	game->applyGameFixes(EmuConfig, EmuConfig.EnableGameFixes);
+	const bool override_mtvu = s_game_settings_interface &&
+	                           s_game_settings_interface->GetBoolValue("EmuCore/Speedhacks", "OverrideGameMTVU", false);
+	game->applyGameFixes(EmuConfig, EmuConfig.EnableGameFixes, override_mtvu);
 	game->applyGSHardwareFixes(EmuConfig.GS);
 
 	// Re-remove upscaling fixes, make sure they don't apply at native res.
@@ -1658,7 +1664,9 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	UpdateDiscDetails(true);
 	CDVDSetImageReadProfiling(EmuConfig.CdvdVerboseReads);
 	if (EmuConfig.CdvdBackgroundPrecache && !EmuConfig.CdvdPrecache)
+	{
 		CDVDStartBackgroundPrecache();
+	}
 
 	ScopedGuard close_memcards(&FileMcd_EmuClose);
 
@@ -2666,7 +2674,9 @@ bool VMManager::ChangeDisc(CDVD_SourceType source, std::string path)
 	UpdateDiscDetails(false);
 	CDVDSetImageReadProfiling(EmuConfig.CdvdVerboseReads);
 	if (EmuConfig.CdvdBackgroundPrecache)
+	{
 		CDVDStartBackgroundPrecache();
+	}
 	return result;
 }
 
@@ -3286,8 +3296,17 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	}
 
 	Console.WriteLn("Updating CPU configuration...");
+#ifdef _M_X86
+	const bool had_mtvu = old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread;
+	if (had_mtvu != THREAD_VU1 && vu1Thread.IsOpen())
+	{
+		vu1Thread.SyncVifMasks(THREAD_VU1);
+	}
+#endif
 	if (old_config.Speedhacks.IOPClockRate != EmuConfig.Speedhacks.IOPClockRate)
+	{
 		iopClockPhase = 0;
+	}
 	FPControlRegister::SetCurrent(EmuConfig.Cpu.FPUFPCR);
 	Internal::ClearCPUExecutionCaches();
 	memBindConditionalHandlers();
@@ -3351,6 +3370,7 @@ void VMManager::CheckForPatchConfigChanges(const Pcsx2Config& old_config)
 	if (EmuConfig.EnableCheats == old_config.EnableCheats &&
 		EmuConfig.EnableWideScreenPatches == old_config.EnableWideScreenPatches &&
 		EmuConfig.EnableNoInterlacingPatches == old_config.EnableNoInterlacingPatches &&
+		EmuConfig.Prefer480p == old_config.Prefer480p &&
 		EmuConfig.EnablePatches == old_config.EnablePatches)
 	{
 		return;

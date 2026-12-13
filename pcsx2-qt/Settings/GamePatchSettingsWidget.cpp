@@ -34,6 +34,10 @@ GamePatchDetailsWidget::GamePatchDetailsWidget(const Patch::PatchInfo& info, boo
 
 	pxAssert(dialog->getSettingsInterface());
 	m_ui.enabled->setTristate(tristate);
+	if (tristate)
+	{
+		m_ui.enabled->setToolTip(tr("A dash uses the Graphics setting. Check to force this patch on, or uncheck to disable it for this game."));
+	}
 	m_ui.enabled->setCheckState(checkState);
 	connect(m_ui.enabled, &QCheckBox::checkStateChanged, this, &GamePatchDetailsWidget::onEnabledStateChanged);
 }
@@ -165,7 +169,7 @@ void GamePatchSettingsWidget::reloadList()
 			}
 			else
 			{
-				// WS/NI patches
+				// Patches with a global Graphics setting.
 				if (is_on_disable_list)
 				{
 					check_state = Qt::CheckState::Unchecked;

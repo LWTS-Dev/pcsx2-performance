@@ -755,6 +755,7 @@ void FullscreenUI::Shutdown(const bool clear_state)
 		s_enabled_game_cheat_cache = {};
 		s_game_cheats_list = {};
 		s_enabled_game_patch_cache = {};
+		s_disabled_game_patch_cache = {};
 		s_game_patch_list = {};
 		s_graphics_adapter_list_cache = {};
 		s_current_game_title = {};

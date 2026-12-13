@@ -13,6 +13,8 @@
 #include "common/Console.h"
 
 std::vector<BreakPoint> CBreakPoints::breakPoints_;
+std::atomic<bool> CBreakPoints::eeDebugChecks_{false};
+std::atomic<bool> CBreakPoints::iopDebugChecks_{false};
 u32 CBreakPoints::breakSkipFirstAtEE_ = 0;
 u32 CBreakPoints::breakSkipFirstAtIop_ = 0;
 bool CBreakPoints::pendingClearSkipFirstAtEE_ = false;
@@ -401,6 +403,8 @@ void CBreakPoints::ClearTemporaryBreakPoints()
 			breakPoints_.erase(breakPoints_.begin() + i);
 		}
 	}
+	// Update ran before each erase. Refresh once the temporary ones are gone.
+	RefreshDebugChecks();
 }
 
 void CBreakPoints::ChangeBreakPointAddCond(BreakPointCpu cpu, u32 addr, const BreakPointCond& cond)
@@ -764,8 +768,28 @@ const std::vector<BreakPoint> CBreakPoints::GetBreakpoints(BreakPointCpu cpu, bo
 	return breakPoints;
 }
 
+void CBreakPoints::RefreshDebugChecks()
+{
+	u32 active = 0;
+	for (const BreakPoint& bp : breakPoints_)
+	{
+		if (bp.enabled)
+		{
+			active |= static_cast<u32>(bp.cpu);
+		}
+	}
+	for (const MemCheck& check : memChecks_)
+	{
+		active |= static_cast<u32>(check.cpu);
+	}
+	eeDebugChecks_.store((active & BREAKPOINT_EE) != 0, std::memory_order_relaxed);
+	iopDebugChecks_.store((active & BREAKPOINT_IOP) != 0, std::memory_order_relaxed);
+}
+
 void CBreakPoints::Update(BreakPointCpu cpu, u32 addr)
 {
+	RefreshDebugChecks();
+
 	bool resume = false;
 	if (!r5900Debug.isCpuPaused())
 	{

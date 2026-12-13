@@ -562,6 +562,7 @@ namespace FullscreenUI
 	inline std::vector<GSAdapterInfo> s_graphics_adapter_list_cache;
 	inline std::vector<Patch::PatchInfo> s_game_patch_list;
 	inline std::vector<std::string> s_enabled_game_patch_cache;
+	inline std::vector<std::string> s_disabled_game_patch_cache;
 	inline std::vector<Patch::PatchInfo> s_game_cheats_list;
 	inline std::vector<std::string> s_enabled_game_cheat_cache;
 	inline u32 s_game_cheat_unlabelled_count = 0;

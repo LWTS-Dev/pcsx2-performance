@@ -118,6 +118,7 @@ namespace Patch
 		// This is only populated if all the patch lines in a given group have
 		// the same place value.
 		std::optional<patch_place_type> place;
+		bool bundled = false;
 
 		std::string_view GetNamePart() const;
 		std::string_view GetNameParentPart() const;
@@ -144,6 +145,7 @@ namespace Patch
 
 	/// Functions for Dynamic EE patching.
 	extern void LoadDynamicPatches(const std::vector<DynamicPatch>& patches);
+	extern bool HasDynamicPatches();
 	extern void ApplyDynamicPatches(u32 pc);
 
 	/// Apply all loaded patches that should be applied when the entry point is

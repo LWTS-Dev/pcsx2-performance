@@ -385,7 +385,14 @@ PCSX2_RELEASE_INLINE void ImGuiManager::DrawPerformanceOverlay(float& position_y
 				int iwidth, iheight;
 				GSgetInternalResolution(&iwidth, &iheight);
 
-				s_resolution_line.format("{}x{} {} {}", iwidth, iheight, ReportVideoMode(), ReportInterlaceMode());
+				if (const char* scanout = GSget480pScanoutLabel())
+				{
+					s_resolution_line.format("{}x{} {}", iwidth, iheight, scanout);
+				}
+				else
+				{
+					s_resolution_line.format("{}x{} {} {}", iwidth, iheight, ReportVideoMode(), ReportInterlaceMode());
+				}
 				DRAW_LINE(osd_font, font_size, s_resolution_line.c_str(), white_color);
 			}
 

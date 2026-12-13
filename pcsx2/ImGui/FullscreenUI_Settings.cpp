@@ -1743,6 +1743,7 @@ void FullscreenUI::SwitchToSettings()
 	s_game_settings_interface.reset();
 	s_game_patch_list = {};
 	s_enabled_game_patch_cache = {};
+	s_disabled_game_patch_cache = {};
 	s_game_cheats_list = {};
 	s_enabled_game_cheat_cache = {};
 	PopulateGraphicsAdapterList();
@@ -1821,6 +1822,7 @@ void FullscreenUI::PopulatePatchesAndCheatsList(const std::string_view serial, u
 
 	pxAssert(s_game_settings_interface);
 	s_enabled_game_patch_cache = s_game_settings_interface->GetStringList(Patch::PATCHES_CONFIG_SECTION, Patch::PATCH_ENABLE_CONFIG_KEY);
+	s_disabled_game_patch_cache = s_game_settings_interface->GetStringList(Patch::PATCHES_CONFIG_SECTION, Patch::PATCH_DISABLE_CONFIG_KEY);
 	s_enabled_game_cheat_cache = s_game_settings_interface->GetStringList(Patch::CHEATS_CONFIG_SECTION, Patch::PATCH_ENABLE_CONFIG_KEY);
 }
 
@@ -2683,6 +2685,12 @@ void FullscreenUI::DrawEmulationSettingsPage()
 		ee_cycle_skip_settings, std::size(ee_cycle_skip_settings), true);
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_USERS, "Enable Multithreaded VU1 (MTVU)"),
 		FSUI_CSTR("Generally a speedup on CPUs with 4 or more cores. Safe for most games, but a few are incompatible and may hang."), "EmuCore/Speedhacks", "vuThread", false);
+	if (IsEditingGameSettings(bsi))
+	{
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_USERS, "Override Game Database MTVU Setting (Experimental)"),
+			FSUI_CSTR("Use the MTVU setting above and keep other game fixes. Incompatible games may hang."),
+			"EmuCore/Speedhacks", "OverrideGameMTVU", false);
+	}
 	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LOCATION_PIN_LOCK, "Enable Thread Pinning"),
 		FSUI_CSTR("Pins emulation threads to CPU cores to potentially improve performance/frame time variance."),
 		"EmuCore",
@@ -3128,6 +3136,9 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 			FSUI_CSTR("Automatically loads and applies no-interlacing patches on game start. Can cause issues."), "EmuCore", "EnableNoInterlacingPatches", false);
 	}
 
+	DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_TV, "Prefer 480p Progressive Scan"),
+		FSUI_CSTR("Prefers a bundled 480p patch when game patches are enabled. Manual video modes take priority. Restart the game to apply."), "EmuCore", "Prefer480p", true);
+
 	DrawIntListSetting(bsi, FSUI_ICONSTR(ICON_FA_TABLE_CELLS, "Bilinear Filtering"), FSUI_CSTR("Smooths out the image when upscaling the console to the screen."),
 		"EmuCore/GS", "linear_present_mode", static_cast<int>(GSPostBilinearMode::BilinearSharp), s_bilinear_present_options,
 		std::size(s_bilinear_present_options), true);
@@ -3172,6 +3183,9 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LAYER_GROUP, "Direct Display Fields"),
 			FSUI_CSTR("Writes eligible interlaced display fields directly into motion-adaptive deinterlacing history on Vulkan."),
 			"EmuCore/GS", "HWDirectDisplayField", false, effective_renderer == GSRendererType::VK);
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LAYER_GROUP, "Early Vulkan Submission (Experimental)"),
+			FSUI_CSTR("Start GPU work earlier during repeated graphics memory reads. Can reduce frame time but increase EE time."),
+			"EmuCore/GS", "HWEarlyReadbackSubmit", false, effective_renderer == GSRendererType::VK);
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_MEMORY, "Adaptive Texture Cache"),
 			FSUI_CSTR("Keeps reused textures longer when the GPU has memory available. Releases idle textures under memory pressure."),
 			"EmuCore/GS", "HWAdaptiveTextureCache", false,
@@ -6000,21 +6014,52 @@ void FullscreenUI::DrawPatchesOrCheatsSettingsPage(bool cheats)
 		const auto enable_it = std::find(enable_list.begin(), enable_list.end(), pi.name);
 
 		bool state = (enable_it != enable_list.end());
-		if (ToggleButton(pi.name.c_str(), pi.description.c_str(), &state, master_enable))
+		if (!cheats && Patch::IsGloballyToggleablePatch(pi))
 		{
-			if (state)
+			const auto disabled = std::find(s_disabled_game_patch_cache.begin(), s_disabled_game_patch_cache.end(), pi.name);
+			std::optional<bool> override_state;
+			if (disabled != s_disabled_game_patch_cache.end())
 			{
-				bsi->AddToStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY, pi.name.c_str());
-				enable_list.push_back(pi.name);
+				override_state = false;
 			}
-			else
+			else if (state)
 			{
-				bsi->RemoveFromStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY, pi.name.c_str());
-				enable_list.erase(enable_it);
+				override_state = true;
 			}
 
-			SetSettingsChanged(bsi);
+			if (!ThreeWayToggleButton(pi.name.c_str(), pi.description.c_str(), &override_state))
+			{
+				continue;
+			}
+
+			if (override_state == false && disabled == s_disabled_game_patch_cache.end())
+			{
+				bsi->AddToStringList(section, Patch::PATCH_DISABLE_CONFIG_KEY, pi.name.c_str());
+				s_disabled_game_patch_cache.push_back(pi.name);
+			}
+			else if (override_state != false && disabled != s_disabled_game_patch_cache.end())
+			{
+				bsi->RemoveFromStringList(section, Patch::PATCH_DISABLE_CONFIG_KEY, pi.name.c_str());
+				s_disabled_game_patch_cache.erase(disabled);
+			}
+			state = override_state.value_or(false);
 		}
+		else if (!ToggleButton(pi.name.c_str(), pi.description.c_str(), &state, master_enable))
+		{
+			continue;
+		}
+
+		if (state && enable_it == enable_list.end())
+		{
+			bsi->AddToStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY, pi.name.c_str());
+			enable_list.push_back(pi.name);
+		}
+		else if (!state && enable_it != enable_list.end())
+		{
+			bsi->RemoveFromStringList(section, Patch::PATCH_ENABLE_CONFIG_KEY, pi.name.c_str());
+			enable_list.erase(enable_it);
+		}
+		SetSettingsChanged(bsi);
 	}
 
 	if (cheats && s_game_cheat_unlabelled_count > 0)

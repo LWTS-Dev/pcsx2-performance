@@ -49,6 +49,8 @@ namespace Patch
 		std::string name;
 		std::optional<float> override_aspect_ratio;
 		std::optional<GSInterlaceMode> override_interlace_mode;
+		bool selects_480p = false;
+		bool manual_video_mode = false;
 		std::vector<PatchCommand> patches;
 		std::vector<DynamicPatch> dpatches;
 	};
@@ -98,6 +100,7 @@ namespace Patch
 
 	static bool PatchStringHasUnlabelledPatch(const std::string& pnach_data);
 	static void ExtractPatchInfo(std::vector<PatchInfo>* dst, const std::string& pnach_data, u32* num_unlabelled_patches);
+	static void ApplyVideoPatchPreferences(const std::vector<std::string>& disabled);
 	static void ReloadEnabledLists();
 	static u32 EnablePatches(const std::vector<PatchGroup>* patches, const std::vector<std::string>& enable_list, const std::vector<std::string>* enable_immediately_list);
 
@@ -116,6 +119,22 @@ namespace Patch
 	// Name of patches which will be auto-enabled based on global options.
 	static constexpr std::string_view WS_PATCH_NAME = "Widescreen 16:9";
 	static constexpr std::string_view NI_PATCH_NAME = "No-Interlacing";
+	// Only explicit 480p output modes qualify. Some "Progressive Scan"
+	// groups merely show a prompt or select 240p.
+	static constexpr std::string_view PROGRESSIVE_PATCH_NAMES[] = {
+		"480p Mode", "Mode 480p", "Autoboot in 480p", "480p"};
+
+	static bool Is480pPatch(std::string_view name)
+	{
+		return std::ranges::find(PROGRESSIVE_PATCH_NAMES, name) != std::end(PROGRESSIVE_PATCH_NAMES);
+	}
+	// Bundled modes that warn about FMV shake require a renderer choice.
+	// Keep them selectable without silently applying them at startup.
+	static bool RequiresVideoSetup(std::string_view description)
+	{
+		return description.find("Software renderer for FMVs") != std::string_view::npos;
+	}
+
 	static constexpr std::string_view PATCHES_ZIP_NAME = "patches.zip";
 
 	const char* PATCHES_CONFIG_SECTION = "Patches";
@@ -126,6 +145,7 @@ namespace Patch
 	static zip_t* s_patches_zip;
 	static std::vector<PatchGroup> s_gamedb_patches;
 	static std::vector<PatchGroup> s_game_patches;
+	static std::string_view s_bundled_480p;
 	static std::vector<PatchGroup> s_cheat_patches;
 
 	static u32 s_gamedb_counts = 0;
@@ -208,6 +228,24 @@ void Patch::LoadPatchLine(PatchGroup* group, const std::string_view line)
 	const std::string_view& key = assignment->key;
 	const std::string_view& value = assignment->value;
 
+	if (key == "description" && Is480pPatch(group->name))
+	{
+		group->manual_video_mode = RequiresVideoSetup(value);
+	}
+	if (key == "description" && group->name == NI_PATCH_NAME)
+	{
+		// Some bundled groups use the legacy No-Interlacing label for a
+		// native output selector. Never infer 480p from that label alone.
+		static constexpr std::string_view modes[] = {
+			"Forces 480p display mode",
+			"Autoboot in 480p",
+			"480p enable progressive scan mode v1",
+			"Autoboot in progressive scan video mode and 640x480 pixels-lines",
+			"Forces progressive scan mode 480p at startup.",
+			"Switches the game to 480p progressive output with the full 448-line picture, "
+			"which removes the interlacing jitter without halving vertical resolution."};
+		group->selects_480p = std::ranges::find(modes, value) != std::end(modes);
+	}
 	PatchTableExecute(group, key, value, s_patch_commands);
 }
 
@@ -316,13 +354,14 @@ bool Patch::OpenPatchesZip()
 
 	const std::string filename = Path::Combine(EmuFolders::Resources, PATCHES_ZIP_NAME);
 
-	zip_error ze = {};
+	zip_error ze;
+	zip_error_init(&ze);
 	zip_source_t* zs = zip_source_file_create(filename.c_str(), 0, 0, &ze);
 	if (zs)
 	{
 		s_patches_zip = zip_open_from_source(zs, ZIP_RDONLY, &ze);
 	}
-	if (zs && !s_patches_zip)
+	if (!s_patches_zip)
 	{
 		static bool warning_shown = false;
 		if (!warning_shown)
@@ -334,12 +373,16 @@ bool Patch::OpenPatchesZip()
 			warning_shown = true;
 		}
 
-		// have to clean up source
 		Console.Error("Failed to open %s: %s", filename.c_str(), zip_error_strerror(&ze));
-		zip_source_free(zs);
+		if (zs)
+		{
+			zip_source_free(zs);
+		}
+		zip_error_fini(&ze);
 		return false;
 	}
 
+	zip_error_fini(&ze);
 	std::atexit([]() { zip_close(s_patches_zip); });
 	return true;
 }
@@ -421,7 +464,7 @@ void Patch::EnumeratePnachFiles(const std::string_view serial, u32 crc, bool che
 					Console.WriteLn(fmt::format("Patch: Disabling any bundled '{}' patches due to unlabeled patch being loaded. (To avoid conflicts)", PATCHES_ZIP_NAME));
 				}
 
-				f(std::move(file), std::move(contents.value()));
+				f(file, contents.value(), false);
 			}
 		}
 	}
@@ -442,7 +485,7 @@ void Patch::EnumeratePnachFiles(const std::string_view serial, u32 crc, bool che
 	}
 	if (pnach_data.has_value())
 	{
-		f(std::move(zip_filename), std::move(pnach_data.value()));
+		f(zip_filename, pnach_data.value(), true);
 	}
 }
 
@@ -636,8 +679,13 @@ std::vector<Patch::PatchInfo> Patch::GetPatchInfo(const std::string_view serial,
 	}
 
 	EnumeratePnachFiles(serial, crc, cheats, showAllCRCS,
-		[&ret, num_unlabelled_patches](const std::string& filename, const std::string& pnach_data) {
+		[&ret, num_unlabelled_patches](const std::string&, const std::string& pnach_data, bool bundled) {
+			const size_t first = ret.size();
 			ExtractPatchInfo(&ret, pnach_data, num_unlabelled_patches);
+			for (size_t i = first; i < ret.size(); ++i)
+			{
+				ret[i].bundled = bundled;
+			}
 		});
 
 	return ret;
@@ -646,6 +694,45 @@ std::vector<Patch::PatchInfo> Patch::GetPatchInfo(const std::string_view serial,
 std::string Patch::GetPnachFilename(const std::string_view serial, u32 crc, bool cheats)
 {
 	return Path::Combine(cheats ? EmuFolders::Cheats : EmuFolders::Patches, GetPnachTemplate(serial, crc, true, false, false));
+}
+
+void Patch::ApplyVideoPatchPreferences(const std::vector<std::string>& disabled)
+{
+	const auto is_disabled = [&disabled](std::string_view name) {
+		return std::find(disabled.begin(), disabled.end(), name) != disabled.end();
+	};
+	std::erase_if(s_enabled_patches, is_disabled);
+	const auto selected = [](std::string_view name) {
+		return std::find(s_enabled_patches.begin(), s_enabled_patches.end(), name) != s_enabled_patches.end();
+	};
+	if (EmuConfig.EnableWideScreenPatches && !selected(WS_PATCH_NAME) && !is_disabled(WS_PATCH_NAME))
+	{
+		s_enabled_patches.emplace_back(WS_PATCH_NAME);
+	}
+
+	// Do not stack a default video mode on a manual choice.
+	static constexpr std::string_view manual_modes[] = {
+		NI_PATCH_NAME, "No-interlacing", "Video Mode", "NTSC Mode", "1080i Mode", "Progressive Scan", "Native 480p / Full Frame Mode",
+		"Force Progressive Scan", "240p Progressive Scan", "240p Progressive Output",
+		"Start in Progressive Mode", "Auto Boot into Progressive Scan", "NTSC/480p Mode"};
+	if (std::ranges::any_of(s_enabled_patches, Is480pPatch))
+	{
+		return;
+	}
+	if (std::ranges::any_of(manual_modes, selected))
+	{
+		return;
+	}
+	// Never opt a local patch into execution solely by its name.
+	if (EmuConfig.EnablePatches && EmuConfig.Prefer480p && !s_bundled_480p.empty() && !is_disabled(s_bundled_480p))
+	{
+		s_enabled_patches.emplace_back(s_bundled_480p);
+		return;
+	}
+	if (EmuConfig.EnableNoInterlacingPatches && !is_disabled(NI_PATCH_NAME))
+	{
+		s_enabled_patches.emplace_back(NI_PATCH_NAME);
+	}
 }
 
 void Patch::ReloadEnabledLists()
@@ -663,35 +750,7 @@ void Patch::ReloadEnabledLists()
 	const std::vector<std::string> prev_enabled_patches = std::exchange(s_enabled_patches, Host::GetStringListSetting(PATCHES_CONFIG_SECTION, PATCH_ENABLE_CONFIG_KEY));
 	const std::vector<std::string> disabled_patches = Host::GetStringListSetting(PATCHES_CONFIG_SECTION, PATCH_DISABLE_CONFIG_KEY);
 
-	// Name based matching for widescreen/NI settings.
-	if (EmuConfig.EnableWideScreenPatches)
-	{
-		if (std::none_of(s_enabled_patches.begin(), s_enabled_patches.end(),
-				[](const std::string& it) { return (it == WS_PATCH_NAME); }))
-		{
-			s_enabled_patches.emplace_back(WS_PATCH_NAME);
-		}
-	}
-	if (EmuConfig.EnableNoInterlacingPatches)
-	{
-		if (std::none_of(s_enabled_patches.begin(), s_enabled_patches.end(),
-				[](const std::string& it) { return (it == NI_PATCH_NAME); }))
-		{
-			s_enabled_patches.emplace_back(NI_PATCH_NAME);
-		}
-	}
-
-	for (auto it = s_enabled_patches.begin(); it != s_enabled_patches.end();)
-	{
-		if (std::find(disabled_patches.begin(), disabled_patches.end(), *it) != disabled_patches.end())
-		{
-			it = s_enabled_patches.erase(it);
-		}
-		else
-		{
-			++it;
-		}
-	}
+	ApplyVideoPatchPreferences(disabled_patches);
 
 	s_just_enabled_cheats.clear();
 	s_just_enabled_patches.clear();
@@ -805,6 +864,9 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 	if (reload_files)
 	{
 		s_gamedb_patches.clear();
+		// Reload replaces the dynamic patterns too, including a switch to
+		// an ELF with no GameDB entry. Never append stale matches.
+		s_active_gamedb_dynamic_patches.clear();
 
 		const GameDatabaseSchema::GameEntry* game = GameDatabase::findGame(serial);
 		if (game)
@@ -822,19 +884,44 @@ void Patch::ReloadPatches(const std::string& serial, u32 crc, bool reload_files,
 			LoadDynamicPatches(game->dynaPatches);
 		}
 
+		const std::string_view previous_480p = s_bundled_480p;
 		s_game_patches.clear();
+		s_bundled_480p = {};
 		EnumeratePnachFiles(
-			serial, s_patches_crc, false, false, [](const std::string& filename, const std::string& pnach_data) {
+			serial, s_patches_crc, false, false, [](const std::string& filename, const std::string& pnach_data, bool bundled) {
+				const size_t first = s_game_patches.size();
 				const u32 patch_count = LoadPatchesFromString(&s_game_patches, pnach_data);
+				if (bundled)
+				{
+					// Only consider groups just added from the archive. A local
+					// override with the same name must remain opt-in.
+					const auto begin = s_game_patches.begin() + first;
+					if (std::any_of(begin, s_game_patches.end(), [](const PatchGroup& group) { return group.selects_480p; }))
+					{
+						s_bundled_480p = NI_PATCH_NAME;
+					}
+					for (const std::string_view name : PROGRESSIVE_PATCH_NAMES)
+					{
+						if (std::any_of(begin, s_game_patches.end(),
+								[name](const PatchGroup& group) { return group.name == name && !group.manual_video_mode; }))
+						{
+							s_bundled_480p = name;
+							break;
+						}
+					}
+				}
 				if (patch_count > 0)
 				{
 					Console.WriteLn(Color_Green, fmt::format("Found {} game patches in {}.", patch_count, filename));
 				}
 			});
 
+		// ELF changes can refresh the files without reloading the settings.
+		reload_enabled_list |= previous_480p != s_bundled_480p;
+
 		s_cheat_patches.clear();
 		EnumeratePnachFiles(
-			serial, s_patches_crc, true, false, [](const std::string& filename, const std::string& pnach_data) {
+			serial, s_patches_crc, true, false, [](const std::string& filename, const std::string& pnach_data, bool) {
 				const u32 patch_count = LoadPatchesFromString(&s_cheat_patches, pnach_data);
 				if (patch_count > 0)
 				{
@@ -911,7 +998,7 @@ void Patch::UpdateActivePatches(bool reload_enabled_list, bool verbose, bool ver
 		}
 	}
 
-	if ((!s_active_gamedb_dynamic_patches.empty() || !s_active_pnach_dynamic_patches.empty()) && Cpu)
+	if (Patch::HasDynamicPatches() && Cpu)
 	{
 		Cpu->Reset();
 	}
@@ -973,6 +1060,7 @@ void Patch::UnloadPatches()
 	s_override_interlace_mode = {};
 	s_override_aspect_ratio = {};
 	s_patches_crc = 0;
+	s_bundled_480p = {};
 	s_active_patches = {};
 	s_active_pnach_dynamic_patches = {};
 	s_active_gamedb_dynamic_patches = {};
@@ -1287,7 +1375,13 @@ u32 Patch::GetAllActivePatchesCount()
 
 bool Patch::IsGloballyToggleablePatch(const PatchInfo& patch_info)
 {
-	return patch_info.name == WS_PATCH_NAME || patch_info.name == NI_PATCH_NAME;
+	return patch_info.name == WS_PATCH_NAME || patch_info.name == NI_PATCH_NAME ||
+	       (patch_info.bundled && Is480pPatch(patch_info.name) && !RequiresVideoSetup(patch_info.description));
+}
+
+bool Patch::HasDynamicPatches()
+{
+	return !s_active_pnach_dynamic_patches.empty() || !s_active_gamedb_dynamic_patches.empty();
 }
 
 void Patch::ApplyDynamicPatches(u32 pc)

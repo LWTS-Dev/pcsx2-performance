@@ -39,6 +39,13 @@ EmulationSettingsWidget::EmulationSettingsWidget(SettingsWindow* settings_dialog
 	SettingWidgetBinder::BindWidgetToIntSetting(sif, m_ui.eeCycleSkipping, "EmuCore/Speedhacks", "EECycleSkip", DEFAULT_EE_CYCLE_SKIP);
 
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.MTVU, "EmuCore/Speedhacks", "vuThread", false);
+	m_ui.overrideGameMTVU->setVisible(dialog()->isPerGameSettings());
+	if (dialog()->isPerGameSettings())
+	{
+		SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.overrideGameMTVU, "EmuCore/Speedhacks", "OverrideGameMTVU", false);
+		dialog()->registerWidgetHelp(m_ui.overrideGameMTVU, tr("Override Game Database MTVU Setting"), tr("Unchecked"),
+			tr("Use the MTVU setting above even when the game database specifies a different value. Other game fixes stay active. Incompatible games may hang."));
+	}
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.threadPinning, "EmuCore", "EnableThreadPinning", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_ui.fastCDVD, "EmuCore/Speedhacks", "fastCDVD", false);
 
