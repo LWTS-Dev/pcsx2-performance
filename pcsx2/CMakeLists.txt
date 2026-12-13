@@ -8,6 +8,18 @@ else()
 	add_library(PCSX2)
 endif()
 target_link_libraries(PCSX2 PRIVATE PCSX2_FLAGS)
+if(WIN32 AND MSVC)
+	set(XESS_SDK_DIR "" CACHE PATH "Optional Intel XeSS 3.0.2 SDK root")
+	if(XESS_SDK_DIR)
+		foreach(header IN ITEMS xess_fg/xefg_swapchain_d3d12.h xell/xell_d3d12.h)
+			if(NOT EXISTS "${XESS_SDK_DIR}/inc/${header}")
+				message(FATAL_ERROR "Missing XeSS SDK header: ${header}")
+			endif()
+		endforeach()
+		set_source_files_properties(GS/Renderers/DX12/GSDevice12FrameGen.cpp PROPERTIES
+			COMPILE_DEFINITIONS ENABLE_XEFG INCLUDE_DIRECTORIES "${XESS_SDK_DIR}/inc")
+	endif()
+endif()
 
 target_compile_features(PCSX2_FLAGS INTERFACE cxx_std_17)
 target_compile_definitions(PCSX2_FLAGS INTERFACE "${PCSX2_DEFS}")
@@ -514,6 +526,7 @@ set(pcsx2GSSources
 	GS/Renderers/Common/GSDirtyRect.cpp
 	GS/Renderers/Common/GSFunctionMap.cpp
 	GS/Renderers/Common/GSRenderer.cpp
+	GS/GSMotionVectors.cpp
 	GS/Renderers/Common/GSTexture.cpp
 	GS/Renderers/Common/GSVertexTrace.cpp
 	GS/Renderers/Null/GSRendererNull.cpp
@@ -701,6 +714,7 @@ if(WIN32)
 		GS/Renderers/DX12/D3D12ShaderCache.cpp
 		GS/Renderers/DX12/D3D12StreamBuffer.cpp
 		GS/Renderers/DX12/GSDevice12.cpp
+		GS/Renderers/DX12/GSDevice12FrameGen.cpp
 		GS/Renderers/DX12/GSTexture12.cpp
 	)
 	list(APPEND pcsx2GSHeaders

@@ -376,6 +376,32 @@ public:
 
 private:
 	ComPtr<IDXGIFactory5> m_dxgi_factory;
+	struct XeFGState; // opaque, only defined when built with the XeSS SDK
+	XeFGState* m_xefg = nullptr;
+	std::array<ComPtr<ID3D12PipelineState>, 2> m_fg_motion_pipelines{}; // [depth_test]
+	ComPtr<ID3D12PipelineState> m_fg_depth_copy_pipeline;
+	std::unique_ptr<GSTexture> m_fg_motion_tex; // RGBA16F: xy = motion (px), z = coverage
+	// Hole filling (push-pull) of the motion: pipelines [down0, down, pull, apply] and the pyramid levels.
+	std::array<ComPtr<ID3D12PipelineState>, 4> m_fg_fill_pipelines{};
+	std::vector<std::unique_ptr<GSTexture>> m_fg_fill_levels;
+	void FillMotionHoles(GSTexture12* motion, const GSVector4& game_rect);
+	// Per-pixel camera motion (ps_camera): the motion pass rasterizes into m_fg_motion_raw, then this resolves it.
+	ComPtr<ID3D12PipelineState> m_fg_camera_pipeline;
+	std::unique_ptr<GSTexture> m_fg_motion_raw;
+	std::unique_ptr<GSTexture> m_fg_depth_ds;   // D32S8 used for the motion vector pass
+	std::unique_ptr<GSTexture> m_fg_depth_tex;  // R32F copy of the depth for XeFG / debug view
+	bool CompileFrameGenPipelines();
+	void DestroyFrameGenResources();
+	bool EnsureFrameGenTextures(int width, int height);
+	bool TryCreateXeFG(HWND window, const DXGI_SWAP_CHAIN_DESC1& desc);
+	void DestroyXeFG();
+	void XeFGTagHudless(GSTexture12* buffer);
+	void XeFGTagFrame(ID3D12Resource* motion, ID3D12Resource* depth, const GSVector4i& area, bool reset);
+	void XeFGBeforePresent();
+	void XeFGAfterPresent();
+	bool m_fg_ready = false;
+	bool m_fg_light_textures = false;
+	float m_generated_interval = 0.0f;
 	ComPtr<IDXGISwapChain1> m_swap_chain;
 	std::vector<std::unique_ptr<GSTexture12>> m_swap_chain_buffers;
 	u32 m_current_swap_chain_buffer = 0;
@@ -531,6 +557,10 @@ public:
 
 	PresentResult BeginPresent(bool frame_skip) override;
 	void EndPresent() override;
+	bool IsXeFGActive() const override { return m_xefg && m_fg_ready; }
+	void SetFrameGenInputs(const GSMotionVectors::Output& mv, const GSVector4& draw_rect) override;
+	void ResetFrameGeneration() override;
+	float GetGeneratedInterval() const override { return m_generated_interval; }
 
 	bool SetGPUTimingEnabled(bool enabled) override;
 	void StartGPUTiming();

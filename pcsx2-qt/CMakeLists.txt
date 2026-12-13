@@ -6,6 +6,24 @@ set(CMAKE_AUTOUIC ON)
 
 add_executable(pcsx2-qt)
 
+if(WIN32 AND MSVC AND XESS_SDK_DIR)
+	option(BUNDLE_XEFG_RUNTIME "Stage the unmodified Intel XeFG runtime and notices" OFF)
+	if(BUNDLE_XEFG_RUNTIME)
+		foreach(file IN ITEMS bin/libxell.dll bin/libxess_fg.dll LICENSE.txt third-party-programs.txt)
+			if(NOT EXISTS "${XESS_SDK_DIR}/${file}")
+				message(FATAL_ERROR "Missing Intel runtime distribution file: ${file}")
+			endif()
+		endforeach()
+		add_custom_command(TARGET pcsx2-qt POST_BUILD
+			COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:pcsx2-qt>/licenses/XeSS"
+			COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+				"${XESS_SDK_DIR}/bin/libxell.dll" "${XESS_SDK_DIR}/bin/libxess_fg.dll" "$<TARGET_FILE_DIR:pcsx2-qt>"
+			COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+				"${XESS_SDK_DIR}/LICENSE.txt" "${XESS_SDK_DIR}/third-party-programs.txt" "$<TARGET_FILE_DIR:pcsx2-qt>/licenses/XeSS"
+			VERBATIM)
+	endif()
+endif()
+
 target_sources(pcsx2-qt PRIVATE
 	AboutDialog.cpp
 	AboutDialog.h

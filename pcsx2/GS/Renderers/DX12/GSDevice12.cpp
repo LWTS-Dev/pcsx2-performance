@@ -1156,6 +1156,9 @@ bool GSDevice12::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 		return false;
 	}
 
+	if (m_xefg)
+		m_fg_ready = CompileFrameGenPipelines();
+
 	if (!CompileCASPipelines())
 	{
 		return false;
@@ -1184,6 +1187,7 @@ void GSDevice12::Destroy()
 	}
 
 	DestroySwapChain();
+	DestroyFrameGenResources();
 	DestroyResources();
 }
 
@@ -1313,14 +1317,22 @@ bool GSDevice12::CreateSwapChain()
 	if (!m_is_exclusive_fullscreen)
 	{
 		Console.WriteLn("D3D12: Creating a %dx%d windowed swap chain", swap_chain_desc.Width, swap_chain_desc.Height);
-		hr = m_dxgi_factory->CreateSwapChainForHwnd(
-			m_command_queue.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+		if (!GSConfig.FrameGeneration || !TryCreateXeFG(window_hwnd, swap_chain_desc))
+			hr = m_dxgi_factory->CreateSwapChainForHwnd(
+				m_command_queue.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+		else
+			hr = S_OK;
 
 		if (FAILED(hr))
 		{
 			Console.Warning("D3D12: Failed to create windowed swap chain.");
+			return false;
 		}
 	}
+
+	// A surfaceless boot may acquire its first swap chain after pipeline creation.
+	if (m_xefg && m_utility_root_signature && !m_fg_ready)
+		m_fg_ready = CompileFrameGenPipelines();
 
 	// MWA needs to be called on the correct factory.
 	wil::com_ptr_nothrow<IDXGIFactory> swap_chain_factory;
@@ -1437,6 +1449,7 @@ void GSDevice12::DestroySwapChain()
 	}
 
 	m_swap_chain.reset();
+	DestroyXeFG();
 	m_is_exclusive_fullscreen = false;
 }
 
@@ -1521,6 +1534,13 @@ void GSDevice12::ResizeWindow(u32 new_window_width, u32 new_window_height, float
 
 	DestroySwapChainRTVs();
 
+	if (m_xefg)
+	{
+		DestroySwapChain();
+		if (!CreateSwapChain())
+			m_device_lost = true;
+		return;
+	}
 	HRESULT hr = m_swap_chain->ResizeBuffers(
 		0, 0, 0, DXGI_FORMAT_UNKNOWN, m_using_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
 	if (FAILED(hr))
@@ -1595,9 +1615,10 @@ GSDevice::PresentResult GSDevice12::BeginPresent(bool frame_skip)
 
 void GSDevice12::EndPresent()
 {
-	RenderImGui();
-
 	GSTexture12* swap_chain_buf = m_swap_chain_buffers[m_current_swap_chain_buffer].get();
+	if (m_xefg)
+		XeFGTagHudless(swap_chain_buf);
+	RenderImGui();
 	m_current_swap_chain_buffer = ((m_current_swap_chain_buffer + 1) % static_cast<u32>(m_swap_chain_buffers.size()));
 
 	swap_chain_buf->TransitionToState(GSTexture12::ResourceState::Present);
@@ -1610,7 +1631,13 @@ void GSDevice12::EndPresent()
 
 	const UINT sync_interval = static_cast<UINT>(m_vsync_mode == GSVSyncMode::FIFO);
 	const UINT flags = (m_vsync_mode == GSVSyncMode::Disabled && m_using_allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-	m_swap_chain->Present(sync_interval, flags);
+	if (m_xefg)
+		XeFGBeforePresent();
+	const HRESULT result = m_swap_chain->Present(sync_interval, flags);
+	if (m_xefg)
+		XeFGAfterPresent();
+	if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
+		m_device_lost = true;
 
 	InvalidateCachedState();
 }

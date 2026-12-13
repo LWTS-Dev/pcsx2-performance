@@ -1410,6 +1410,8 @@ static inline u32 GetVertexAlignment(GSHWDrawConfig::VSExpand expand)
 	}
 }
 
+namespace GSMotionVectors { struct Output; }
+
 class GSDevice : public GSAlignedClass<32>
 {
 public:
@@ -1740,6 +1742,10 @@ public:
 
 	/// Presents the frame to the display.
 	virtual void EndPresent() = 0;
+	virtual bool IsXeFGActive() const { return false; }
+	virtual void SetFrameGenInputs(const GSMotionVectors::Output&, const GSVector4&) {}
+	virtual void ResetFrameGeneration() {}
+	virtual float GetGeneratedInterval() const { return 0.0f; }
 
 	/// Changes vsync mode for this display.
 	virtual void SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle) = 0;
