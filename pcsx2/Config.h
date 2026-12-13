@@ -847,7 +847,8 @@ struct Pcsx2Config
 					OrganizeVideoCaptureByGame : 1,
 					HWOrderedAlphaTest : 1,
 					HWAdaptiveTextureCache : 1,
-					HWDirectDisplayField : 1;
+					HWDirectDisplayField : 1,
+					HWEarlyReadbackSubmit : 1;
 			};
 		};
 
@@ -1386,6 +1387,7 @@ struct Pcsx2Config
 		EnablePINE : 1, // enables inter-process communication
 		EnableWideScreenPatches : 1,
 		EnableNoInterlacingPatches : 1,
+		Prefer480p : 1,
 		EnableFastBoot : 1,
 		EnableFastBootFastForward : 1,
 		EnableThreadPinning : 1,

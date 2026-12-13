@@ -8,6 +8,7 @@
 #include "common/StringUtil.h"
 
 #include <array>
+#include <bit>
 
 #ifdef ENABLE_VULKAN
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
@@ -220,6 +221,27 @@ const char* GSUtil::GetPerfMonCounterName(GSPerfMon::counter_t counter, bool hw)
 const u32* GSUtil::HasSharedBitsPtr(u32 dpsm)
 {
 	return s_maps.SharedBitsField[dpsm];
+}
+
+// An invalidation has one writer and potentially many cached formats.
+// Transpose the exclusion bits once at compile time so the inner loops
+// need only a register bit test for each candidate.
+u64 GSUtil::SharedFormatMask(u32 spsm)
+{
+	static constexpr std::array<u64, 64> excluded = [] {
+		std::array<u64, 64> result{};
+		for (u32 dest = 0; dest < 64; ++dest)
+		{
+			const u32* const row = s_maps.SharedBitsField[dest];
+			const u64 mask = row[0] | (static_cast<u64>(row[1]) << 32);
+			for (u64 bits = mask; bits; bits &= bits - 1)
+			{
+				result[std::countr_zero(bits)] |= u64{1} << dest;
+			}
+		}
+		return result;
+	}();
+	return ~excluded[spsm];
 }
 
 bool GSUtil::HasSharedBits(u32 spsm, const u32* RESTRICT ptr)

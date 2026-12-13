@@ -83,6 +83,7 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* settings_dialog, 
 		sif, m_display.bilinearFiltering, "EmuCore/GS", "linear_present_mode", static_cast<int>(GSPostBilinearMode::BilinearSmooth));
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.widescreenPatches, "EmuCore", "EnableWideScreenPatches", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.noInterlacingPatches, "EmuCore", "EnableNoInterlacingPatches", false);
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.prefer480p, "EmuCore", "Prefer480p", true);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.integerScaling, "EmuCore/GS", "IntegerScaling", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.PCRTCOffsets, "EmuCore/GS", "pcrtc_offsets", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_display.PCRTCOverscan, "EmuCore/GS", "pcrtc_overscan", false);
@@ -116,6 +117,7 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* settings_dialog, 
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.rov, "EmuCore/GS", "HWROV", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.adaptiveTextureCache, "EmuCore/GS", "HWAdaptiveTextureCache", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.directDisplayField, "EmuCore/GS", "HWDirectDisplayField", false);
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.earlyReadbackSubmit, "EmuCore/GS", "HWEarlyReadbackSubmit", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.orderedAlphaTest, "EmuCore/GS", "HWOrderedAlphaTest", false);
 	SettingWidgetBinder::BindWidgetToIntSetting(
 		sif, m_hw.blending, "EmuCore/GS", "accurate_blending_unit", static_cast<int>(AccBlendLevel::Basic));
@@ -428,6 +430,9 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* settings_dialog, 
 
 		dialog()->registerWidgetHelp(m_display.noInterlacingPatches, tr("Apply No-Interlacing Patches"), tr("Unchecked"),
 			tr("Automatically loads and applies no-interlacing patches on game start. Can cause issues."));
+
+		dialog()->registerWidgetHelp(m_display.prefer480p, tr("Prefer 480p Progressive Scan"), tr("Checked"),
+			tr("Prefers a bundled 480p patch when game patches are enabled. Manual video modes take priority. Games without a matching patch keep their own video mode. Restart the game to apply."));
 
 		dialog()->registerWidgetHelp(m_display.disableInterlaceOffset, tr("Disable Interlace Offset"), tr("Unchecked"),
 			tr("Disables interlacing offset which may reduce blurring in some situations."));
@@ -1120,6 +1125,7 @@ void GraphicsSettingsWidget::updateRendererDependentOptions()
 
 	m_hw.adaptiveTextureCache->setEnabled(is_auto || is_vk || type == GSRendererType::DX12);
 	m_hw.directDisplayField->setEnabled(is_auto || is_vk);
+	m_hw.earlyReadbackSubmit->setEnabled(is_auto || is_vk);
 
 	if (m_hw.orderedAlphaTest)
 	{

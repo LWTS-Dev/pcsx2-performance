@@ -3395,18 +3395,15 @@ void GSDeviceVK::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture*
 void GSDeviceVK::DrawMultiStretchRects(
 	const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader)
 {
-	GSTexture* last_tex = rects[0].src;
-	Filter last_filter = rects[0].filter;
-	u8 last_wmask = rects[0].wmask.wrgba;
-
-	u32 first = 0;
-	u32 count = 1;
-
 	// Make sure all textures are in shader read only layout, so we don't need to break
 	// the render pass to transition.
 	for (u32 i = 0; i < num_rects; i++)
 	{
 		GSTextureVK* const stex = static_cast<GSTextureVK*>(rects[i].src);
+		if (i && stex == rects[i - 1].src)
+		{
+			continue;
+		}
 		stex->CommitClear();
 		if (stex->GetLayout() != GSTextureVK::Layout::ShaderReadOnly)
 		{
@@ -3415,28 +3412,37 @@ void GSDeviceVK::DrawMultiStretchRects(
 		}
 	}
 
-	for (u32 i = 1; i < num_rects; i++)
+	for (u32 first = 0; first < num_rects;)
 	{
-		if (rects[i].src == last_tex && rects[i].filter == last_filter && rects[i].wmask.wrgba == last_wmask)
-		{
-			count++;
-			continue;
-		}
-
-		DoMultiStretchRects(rects + first, count, static_cast<GSTextureVK*>(dTex), shader);
-		last_tex = rects[i].src;
-		last_filter = rects[i].filter;
-		last_wmask = rects[i].wmask.wrgba;
+		const u32 count = StretchBatchLength(rects + first, num_rects - first);
+		DoMultiStretchRects(rects + first, count, static_cast<GSTextureVK*>(dTex), shader.SetFilter(rects[first].filter));
 		first += count;
-		count = 1;
 	}
-
-	DoMultiStretchRects(rects + first, count, static_cast<GSTextureVK*>(dTex), shader);
 }
 
 void GSDeviceVK::DoMultiStretchRects(
 	const MultiStretchRect* rects, u32 num_rects, GSTextureVK* dTex, ShaderConvertSelector shader)
 {
+	const auto prepare = [this, dTex, rects, shader]() {
+		const GSVector4i rc(dTex->GetRect());
+		OMSetRenderTargets(dTex->IsRenderTarget() ? dTex : nullptr, dTex->IsDepthStencil() ? dTex : nullptr, rc);
+		if (!InRenderPass())
+		{
+			BeginRenderPassForStretchRect(dTex, rc, rc, false);
+		}
+		SetUtilityTexture(rects[0].src, rects[0].filter == Biln ? m_linear_sampler : m_point_sampler);
+
+		SetPipeline(GetConvertPipeline(shader.SetMask(rects[0].wmask.wrgba)));
+	};
+	if (num_rects == 1)
+	{
+		// Keep the full target scissor, including fractional destination
+		// edges. One strip needs no indices or degenerate triangles.
+		prepare();
+		DrawStretchRect(rects->src_rect, rects->dst_rect, dTex->GetSize());
+		return;
+	}
+
 	g_perfmon.Put(GSPerfMon::TextureCopies, 1);
 
 	// Set up vertices first.
@@ -3499,17 +3505,8 @@ void GSDeviceVK::DoMultiStretchRects(
 	m_index_stream_buffer.CommitMemory(icount * sizeof(u16));
 	SetIndexBuffer(m_index_stream_buffer.GetBuffer());
 
-	// Even though we're batching, a cmdbuffer submit could've messed this up.
-	const GSVector4i rc(dTex->GetRect());
-	OMSetRenderTargets(dTex->IsRenderTarget() ? dTex : nullptr, dTex->IsDepthStencil() ? dTex : nullptr, rc);
-	if (!InRenderPass())
-	{
-		BeginRenderPassForStretchRect(dTex, rc, rc, false);
-	}
-	SetUtilityTexture(rects[0].src, rects[0].filter == Biln ? m_linear_sampler : m_point_sampler);
-
-	SetPipeline(GetConvertPipeline(shader.SetMask(rects[0].wmask.wrgba)));
-
+	// Reserving stream space may have submitted the command buffer.
+	prepare();
 	if (ApplyUtilityState())
 	{
 		DrawIndexedPrimitive();
@@ -3787,12 +3784,20 @@ void GSDeviceVK::DoMerge(GSTexture* sTex[3], GSVector4* sRect, GSTexture* dTex, 
 		// Note: value outside of dRect must contains the background color (c)
 		if (sTex[1]->GetState() == GSTexture::State::Dirty)
 		{
-			static_cast<GSTextureVK*>(sTex[1])->TransitionToLayout(GSTextureVK::Layout::ShaderReadOnly);
 			OMSetRenderTargets(dTex, nullptr, darea);
 			SetUtilityTexture(sTex[1], sampler);
-			BeginClearRenderPass(m_utility_color_render_pass_clear, darea, c);
+			const GSVector4& output = PMODE.SLBG ? dRect[2] : dRect[1];
+			// COPY writes every channel. Only margins need the background clear.
+			if ((output == GSVector4(darea)).alltrue())
+			{
+				BeginRenderPass(m_utility_color_render_pass_discard, darea);
+			}
+			else
+			{
+				BeginClearRenderPass(m_utility_color_render_pass_clear, darea, c);
+			}
 			SetPipeline(GetConvertPipeline(ShaderConvert::COPY));
-			DrawStretchRect(sRect[1], PMODE.SLBG ? dRect[2] : dRect[1], dsize);
+			DrawStretchRect(sRect[1], output, dsize);
 			dTex->SetState(GSTexture::State::Dirty);
 			dcleared = true;
 		}
@@ -5339,10 +5344,7 @@ void GSDeviceVK::DestroyResources()
 		FreePersistentDescriptorSet(m_tfx_ubo_descriptor_set);
 	}
 
-	for (auto& it : m_tfx_pipelines)
-	{
-		vkDestroyPipeline(m_device, it.second, nullptr);
-	}
+	m_tfx_pipelines.Clear([this](VkPipeline pipeline) { vkDestroyPipeline(m_device, pipeline, nullptr); });
 	for (const auto& shaders : m_tfx_fragment_shaders)
 	{
 		for (const auto& it : shaders)
@@ -5791,15 +5793,7 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
 
 VkPipeline GSDeviceVK::GetTFXPipeline(const PipelineSelector& p)
 {
-	const auto it = m_tfx_pipelines.find(p);
-	if (it != m_tfx_pipelines.end())
-	{
-		return it->second;
-	}
-
-	VkPipeline pipeline = CreateTFXPipeline(p);
-	m_tfx_pipelines.emplace(p, pipeline);
-	return pipeline;
+	return m_tfx_pipelines.Lookup(p, [this, &p]() { return CreateTFXPipeline(p); });
 }
 
 bool GSDeviceVK::BindDrawPipeline(const PipelineSelector& p)
@@ -5962,6 +5956,11 @@ void GSDeviceVK::ExecuteCommandBufferAndRestartPresent(bool wait_for_completion,
 
 void GSDeviceVK::ExecuteCommandBufferForReadback()
 {
+	const u32 frame = static_cast<u32>(g_perfmon.GetFrame());
+	const u32 draws = std::exchange(m_draws_since_readback, 0u);
+	const bool consecutive = GSConfig.HWEarlyReadbackSubmit && frame - m_readback_frame == 1u;
+	m_readback_frame = frame;
+	m_early_submit_draw = consecutive && draws >= 1024u ? draws / 2u : 0u;
 	ExecuteCommandBuffer(true);
 	if (m_spinning_supported && GSConfig.HWSpinGPUForReadbacks)
 	{
@@ -6498,14 +6497,15 @@ PCSX2_RELEASE_INLINE void GSDeviceVK::ApplyBaseState(u32 flags, VkCommandBuffer 
 
 bool GSDeviceVK::ApplyTFXState(bool already_execed)
 {
-	if (m_current_pipeline_layout == PipelineLayout::TFX && m_dirty_flags == 0)
+	constexpr u32 relevant = DIRTY_TFX_STATE | DIRTY_CONSTANT_BUFFER_STATE | DIRTY_FLAG_TFX_UBO;
+	if (m_current_pipeline_layout == PipelineLayout::TFX && !(m_dirty_flags & relevant))
 	{
 		return true;
 	}
 
 	const VkCommandBuffer cmdbuf = GetCurrentCommandBuffer();
 	u32 flags = m_dirty_flags;
-	m_dirty_flags &= ~(DIRTY_TFX_STATE | DIRTY_CONSTANT_BUFFER_STATE | DIRTY_FLAG_TFX_UBO);
+	m_dirty_flags &= ~relevant;
 
 	// do cbuffer first, because it's the most likely to cause an exec
 	if (flags & DIRTY_FLAG_VS_CONSTANT_BUFFER)
@@ -6550,7 +6550,6 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 		flags |= DIRTY_FLAG_TFX_UBO;
 	}
 
-	Vulkan::DescriptorSetUpdateBuilder dsub;
 	if (m_current_pipeline_layout != PipelineLayout::TFX)
 	{
 		m_current_pipeline_layout = PipelineLayout::TFX;
@@ -6583,6 +6582,7 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 
 	if (flags & DIRTY_FLAG_TFX_TEXTURES)
 	{
+		Vulkan::DescriptorSetUpdateBuilder dsub;
 		if (flags & DIRTY_FLAG_TFX_TEXTURE_TEX)
 		{
 			dsub.AddCombinedImageSamplerDescriptorWrite(VK_NULL_HANDLE, TFX_TEXTURE_TEXTURE,
@@ -6636,7 +6636,7 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 				m_tfx_textures[TFX_TEXTURE_DEPTH_ROV]->GetVkLayout(), true);
 		}
 
-		dsub.PushUpdate(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_tfx_pipeline_layout, TFX_DESCRIPTOR_SET_TEXTURES);
+		dsub.PushUpdate(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, m_tfx_pipeline_layout, TFX_DESCRIPTOR_SET_TEXTURES, false);
 	}
 
 	ApplyBaseState(flags, cmdbuf);
@@ -6645,7 +6645,7 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 
 bool GSDeviceVK::ApplyUtilityState(bool already_execed)
 {
-	if (m_current_pipeline_layout == PipelineLayout::Utility && m_dirty_flags == 0)
+	if (m_current_pipeline_layout == PipelineLayout::Utility && !(m_dirty_flags & DIRTY_UTILITY_STATE))
 	{
 		return true;
 	}
@@ -6825,6 +6825,17 @@ GSTextureVK* GSDeviceVK::SetupPrimitiveTrackingDATE(GSHWDrawConfig& config)
 
 void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
 {
+	// Start the GPU before a recurring FIFO read. Split at most once, before
+	// binding resources for this draw. The actual read still waits for its fence.
+	if (GSConfig.HWEarlyReadbackSubmit && ++m_draws_since_readback == m_early_submit_draw && m_early_submit_draw != 0)
+	{
+		m_early_submit_draw = 0;
+		if (static_cast<u32>(g_perfmon.GetFrame()) - m_readback_frame <= 1u && m_command_buffer_render_passes != 0)
+		{
+			ExecuteCommandBuffer(false);
+		}
+	}
+
 	const GSVector2i rtsize(config.rt ? config.rt->GetSize() : config.ds->GetSize());
 	GSTextureVK* draw_rt = config.ps.HasColorROV() ? nullptr : static_cast<GSTextureVK*>(config.rt);
 	GSTextureVK* draw_ds = config.ps.HasDepthROV() ? nullptr : static_cast<GSTextureVK*>(config.ds);

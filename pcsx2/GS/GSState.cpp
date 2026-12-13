@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <span>
@@ -867,7 +868,7 @@ GSVideoMode GSState::GetVideoMode()
 				return GSVideoMode::HDTV_1080I;
 			else if (!isinterlaced() && PLL_Divider == 22)
 				return GSVideoMode::HDTV_720P;
-			else if (!isinterlaced() && PLL_Divider == 32)
+			else if (PLL_Divider == 32 && (!isinterlaced() || m_regs->SYNCV.VDP == 480))
 				return GSVideoMode::SDTV_480P; // TODO: 576P will also be reported as 480P, find some way to differeniate.
 			else
 				return GSVideoMode::VESA;
@@ -1412,21 +1413,27 @@ void GSState::GIFPackedRegHandlerRGBA(const GIFPackedReg* RESTRICT r)
 	m_v.RGBAQ.Q = m_q;
 }
 
+// Single-register and batched GIF paths must produce the same Q.
+static PCSX2_FORCE_INLINE GSVector4i PackedTextureQ(const GIFPackedReg& reg)
+{
+	GSVector4i q = GSVector4i::loadl(&reg.U64[1]);
+	// Vexx uses zero for shadows. Suikoden 4 can supply NaN.
+	q = q.blend8(GSVector4i::cast(GSVector4(FLT_MIN)), q == GSVector4i::zero());
+	return GSVector4i::cast(GSVector4::cast(q).replace_nan(GSVector4::m_max));
+}
+
+static PCSX2_FORCE_INLINE GSVector4i PackedTextureColor(const GIFPackedReg& texture, const GIFPackedReg& color)
+{
+	const GSVector4i st = GSVector4i::loadl(&texture.U64[0]);
+	const GSVector4i rgba = GSVector4i::load<false>(&color).shuffle8(GSVector4i::load(0x0c080400));
+	return st.upl64(rgba.upl32(PackedTextureQ(texture)));
+}
+
 void GSState::GIFPackedRegHandlerSTQ(const GIFPackedReg* RESTRICT r)
 {
 	const GSVector4i st = GSVector4i::loadl(&r->U64[0]);
-
-	GSVector4i q = GSVector4i::loadl(&r->U64[1]);
+	const GSVector4i q = PackedTextureQ(*r);
 	GSVector4i::storel(&m_v.ST, st);
-
-	// Vexx (character shadow)
-	// q = 0 (st also 0 on the first 16 vertices), setting it to 1.0f to avoid div by zero later
-	q = q.blend8(GSVector4i::cast(GSVector4(FLT_MIN)), q == GSVector4i::zero());
-
-	// Suikoden 4
-	// creates some nan for Q. Let's avoid undefined behavior (See GIFRegHandlerRGBAQ)
-	q = GSVector4i::cast(GSVector4::cast(q).replace_nan(GSVector4::m_max));
-
 	GSVector4::store(&m_q, GSVector4::cast(q));
 
 	// hide behind a define for now to avoid spam in the above cases for users
@@ -1452,6 +1459,22 @@ void GSState::GIFPackedRegHandlerUV_Hack(const GIFPackedReg* RESTRICT r)
 	m_isPackedUV_HackFlag = true;
 }
 
+// XYZ preserves UV and fog. XYZF replaces fog and narrows Z to 24 bits.
+// Read one complete GIF word, including when it is not naturally aligned.
+template <bool fog>
+static PCSX2_FORCE_INLINE GSVector4i PackedPosition(const GIFPackedReg& reg, const GSVector4i& uvf)
+{
+	const GSVector4i data = GSVector4i::load<false>(&reg);
+	if constexpr (fog)
+	{
+		const GSVector4i xy = data.shuffle8(GSVector4i::load(0x05040100));
+		const GSVector4i zf = data.srl32<4>().shuffle8(
+			GSVector4i(8, 9, 10, -1, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+		return xy.upl32(uvf).upl32(zf);
+	}
+	return data.shuffle8(GSVector4i(0x05040100, 0x0b0a0908, 0, 0)).upl64(uvf);
+}
+
 template <u32 prim, u32 adc, bool auto_flush>
 void GSState::GIFPackedRegHandlerXYZF2(const GIFPackedReg* RESTRICT r)
 {
@@ -1460,13 +1483,7 @@ void GSState::GIFPackedRegHandlerXYZF2(const GIFPackedReg* RESTRICT r)
 	if (!skip || GSUtil::GetPrimClass(m_prev_env.PRIM.PRIM) != GSUtil::GetPrimClass(m_env.PRIM.PRIM) || (m_dirty_gs_regs & (1 << DIRTY_REG_XYOFFSET)))
 		CheckFlushes();
 
-	GSVector4i xy = GSVector4i::loadnt(r);
-	GSVector4i zf = xy.zwzw();
-
-	xy = xy.upl16(xy.srl<4>()).upl32(GSVector4i::load((int)m_v.UV));
-	zf = zf.srl32<4>() & GSVector4i::x00ffffff().upl32(GSVector4i::x000000ff());
-
-	m_v.m[1] = xy.upl32(zf);
+	m_v.m[1] = PackedPosition<true>(*r, GSVector4i::loadl(&m_v.UV));
 
 	VertexKick<prim, auto_flush>(skip);
 }
@@ -1479,11 +1496,7 @@ void GSState::GIFPackedRegHandlerXYZ2(const GIFPackedReg* RESTRICT r)
 	if (!skip || GSUtil::GetPrimClass(m_prev_env.PRIM.PRIM) != GSUtil::GetPrimClass(m_env.PRIM.PRIM) || (m_dirty_gs_regs & (1 << DIRTY_REG_XYOFFSET)))
 		CheckFlushes();
 
-	const GSVector4i xy = GSVector4i::loadnt(r);
-	const GSVector4i z = xy.zzzz();
-	const GSVector4i xyz = xy.upl16(xy.srl<4>()).upl32(z);
-
-	m_v.m[1] = xyz.upl64(GSVector4i::loadl(&m_v.UV));
+	m_v.m[1] = PackedPosition<false>(*r, GSVector4i::loadl(&m_v.UV));
 
 	VertexKick<prim, auto_flush>(skip);
 }
@@ -1509,31 +1522,20 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZF2(const GIFPackedReg* RESTRICT r, u3
 
 	CheckFlushes();
 
+	const GSVector4i uvf = GSVector4i::loadl(&m_v.UV);
 	const GIFPackedReg* RESTRICT r_end = r + size;
 
 	while (r < r_end)
 	{
-		const GSVector4i st = GSVector4i::loadl(&r[0].U64[0]);
-		GSVector4i q = GSVector4i::loadl(&r[0].U64[1]);
-		const GSVector4i rgba = (GSVector4i::load<false>(&r[1]) & GSVector4i::x000000ff()).ps32().pu16();
-
-		q = q.blend8(GSVector4i::cast(GSVector4(FLT_MIN)), q == GSVector4i::zero()); // see GIFPackedRegHandlerSTQ
-
-		m_v.m[0] = st.upl64(rgba.upl32(q)); // TODO: only store the last one
-
-		GSVector4i xy = GSVector4i::loadl(&r[2].U64[0]);
-		GSVector4i zf = GSVector4i::loadl(&r[2].U64[1]);
-		xy = xy.upl16(xy.srl<4>()).upl32(GSVector4i::load((int)m_v.UV));
-		zf = zf.srl32<4>() & GSVector4i::x00ffffff().upl32(GSVector4i::x000000ff());
-
-		m_v.m[1] = xy.upl32(zf); // TODO: only store the last one
+		m_v.m[0] = PackedTextureColor(r[0], r[1]);
+		m_v.m[1] = PackedPosition<true>(r[2], uvf);
 
 		VertexKick<prim, auto_flush>(r[2].XYZF2.Skip());
 
 		r += 3;
 	}
 
-	m_q = r[-3].STQ.Q; // remember the last one, STQ outputs this to the temp Q each time
+	m_q = m_v.RGBAQ.Q;
 }
 
 template <u32 prim, bool auto_flush>
@@ -1543,30 +1545,20 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZ2(const GIFPackedReg* RESTRICT r, u32
 
 	CheckFlushes();
 
+	const GSVector4i uvf = GSVector4i::loadl(&m_v.UV);
 	const GIFPackedReg* RESTRICT r_end = r + size;
 
 	while (r < r_end)
 	{
-		const GSVector4i st = GSVector4i::loadl(&r[0].U64[0]);
-		GSVector4i q = GSVector4i::loadl(&r[0].U64[1]);
-		const GSVector4i rgba = (GSVector4i::load<false>(&r[1]) & GSVector4i::x000000ff()).ps32().pu16();
-
-		q = q.blend8(GSVector4i::cast(GSVector4(FLT_MIN)), q == GSVector4i::zero()); // see GIFPackedRegHandlerSTQ
-
-		m_v.m[0] = st.upl64(rgba.upl32(q)); // TODO: only store the last one
-
-		const GSVector4i xy = GSVector4i::loadl(&r[2].U64[0]);
-		const GSVector4i z = GSVector4i::loadl(&r[2].U64[1]);
-		const GSVector4i xyz = xy.upl16(xy.srl<4>()).upl32(z);
-
-		m_v.m[1] = xyz.upl64(GSVector4i::loadl(&m_v.UV)); // TODO: only store the last one
+		m_v.m[0] = PackedTextureColor(r[0], r[1]);
+		m_v.m[1] = PackedPosition<false>(r[2], uvf);
 
 		VertexKick<prim, auto_flush>(r[2].XYZ2.Skip());
 
 		r += 3;
 	}
 
-	m_q = r[-3].STQ.Q; // remember the last one, STQ outputs this to the temp Q each time
+	m_q = m_v.RGBAQ.Q;
 }
 
 void GSState::GIFPackedRegHandlerNOP(const GIFPackedReg* RESTRICT r, u32 size)
@@ -1694,7 +1686,7 @@ void GSState::ApplyTEX0(GIFRegTEX0& TEX0)
 	{
 		m_mem.m_clut.ClearDrawInvalidity();
 		m_mem.m_clut.SetNextCLUTTEX0(TEX0.U64);
-		CheckCLUTValidity(m_prev_env.PRIM.PRIM);
+		CheckCLUTValidity();
 	}
 
 	// Even if TEX0 did not change, a new palette may have been uploaded and will overwrite the currently queued for drawing.
@@ -2445,7 +2437,7 @@ void GSState::FlushDraw(GSFlushReason reason)
 		m_state_flush_reason = reason;
 
 		// Used to prompt the current draw that it's modifying its own CLUT.
-		CheckCLUTValidity(m_prev_env.PRIM.PRIM);
+		CheckCLUTValidity();
 
 		m_draw_env = &m_prev_env;
 		PRIM = &m_prev_env.PRIM;
@@ -2829,11 +2821,23 @@ GSVector4i GSState::GetTEX0Rect(const GSDrawingContext& prev_ctx)
 
 void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 {
+	const bool no_draws = m_used_buffers_idx == 0 || (m_used_buffers_idx == 1 && m_index_buffers[0].tail == 0);
+	if (no_draws && (!req_write || m_mem.m_clut.IsInvalid()))
+	{
+		return;
+	}
+
 	const int w = m_env.TRXREG.RRW;
 	const int h = m_env.TRXREG.RRH;
 	const GIFRegBITBLTBUF& blit = m_env.BITBLTBUF;
 
-	const GSVector4i write_rect = GSVector4i(m_env.TRXPOS.DSAX, m_env.TRXPOS.DSAY, m_env.TRXPOS.DSAX + w, m_env.TRXPOS.DSAY + h);
+	// All queued draws and mip levels refer to the same transfer.
+	const GSVector4i write_rect(m_env.TRXPOS.DSAX, m_env.TRXPOS.DSAY, m_env.TRXPOS.DSAX + w, m_env.TRXPOS.DSAY + h);
+	const GSVector4i read_rect(m_env.TRXPOS.SSAX, m_env.TRXPOS.SSAY, m_env.TRXPOS.SSAX + w, m_env.TRXPOS.SSAY + h);
+	const GSLocalMemory::TransferRange write_pages = req_write ?
+		GSLocalMemory::GetTransferRange(blit.DBP, blit.DBW, blit.DPSM, write_rect) : GSLocalMemory::TransferRange{};
+	const GSLocalMemory::TransferRange read_pages = req_read && m_used_buffers_idx > 0 ?
+		GSLocalMemory::GetTransferRange(blit.SBP, blit.SBW, blit.SPSM, read_rect) : GSLocalMemory::TransferRange{};
 
 	for (int i = 0; i < m_used_buffers_idx; i++)
 	{
@@ -2846,7 +2850,7 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 		{
 			if (req_write && prev_env.PRIM.TME)
 			{
-				GSVector4i tex_rect = prev_env.PRIM.TME ? GetTEX0Rect(prev_ctx) : GSVector4i::zero();
+				GSVector4i tex_rect = GetTEX0Rect(prev_ctx);
 				// Tex rect could be invalid showing 1024x1024 when it isn't. If the frame is only 1 page wide, it's either a big strip or a single page draw.
 				// This large texture causes misdetection of overlapping writes, causing our heuristics in the hardware renderer for future draws to be missing.
 				// Either way if we check the queued up coordinates, it should give us a fair idea. (Cabela's Trophy Bucks)
@@ -2857,7 +2861,7 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 					{
 						const GSVertex* v = &cur_vertex_buff->buff[cur_index_buff->buff[i]];
 						GSVector2i tex_coord;
-						if (PRIM->FST)
+						if (prev_env.PRIM.FST)
 						{
 							tex_coord.x = v->U >> 4;
 							tex_coord.y = v->V >> 4;
@@ -2890,7 +2894,7 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 					tex_rect = tex_rect.rintersect(tex_draw_rect);
 				}
 
-				if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.TEX0.TBP0, prev_ctx.TEX0.TBW, prev_ctx.TEX0.PSM, tex_rect))
+				if (write_pages.Overlaps(prev_ctx.TEX0.TBP0, prev_ctx.TEX0.TBW, prev_ctx.TEX0.PSM, tex_rect))
 				{
 					Flush(GSFlushReason::UPLOADDIRTYTEX);
 					continue;
@@ -2900,42 +2904,42 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 					switch (prev_ctx.TEX1.MXL)
 					{
 						case 6:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP2.TBP6, prev_ctx.MIPTBP2.TBW6, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 6, tex_rect.y >> 6, tex_rect.z >> 6, tex_rect.w >> 6)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP2.TBP6, prev_ctx.MIPTBP2.TBW6, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 6, tex_rect.y >> 6, tex_rect.z >> 6, tex_rect.w >> 6)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
 							}
 							[[fallthrough]];
 						case 5:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP2.TBP5, prev_ctx.MIPTBP2.TBW5, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 5, tex_rect.y >> 5, tex_rect.z >> 5, tex_rect.w >> 5)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP2.TBP5, prev_ctx.MIPTBP2.TBW5, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 5, tex_rect.y >> 5, tex_rect.z >> 5, tex_rect.w >> 5)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
 							}
 							[[fallthrough]];
 						case 4:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP2.TBP4, prev_ctx.MIPTBP2.TBW4, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 4, tex_rect.y >> 4, tex_rect.z >> 4, tex_rect.w >> 4)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP2.TBP4, prev_ctx.MIPTBP2.TBW4, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 4, tex_rect.y >> 4, tex_rect.z >> 4, tex_rect.w >> 4)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
 							}
 							[[fallthrough]];
 						case 3:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP1.TBP3, prev_ctx.MIPTBP1.TBW3, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 3, tex_rect.y >> 3, tex_rect.z >> 3, tex_rect.w >> 3)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP1.TBP3, prev_ctx.MIPTBP1.TBW3, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 3, tex_rect.y >> 3, tex_rect.z >> 3, tex_rect.w >> 3)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
 							}
 							[[fallthrough]];
 						case 2:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP1.TBP2, prev_ctx.MIPTBP1.TBW2, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 2, tex_rect.y >> 2, tex_rect.z >> 2, tex_rect.w >> 2)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP1.TBP2, prev_ctx.MIPTBP1.TBW2, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 2, tex_rect.y >> 2, tex_rect.z >> 2, tex_rect.w >> 2)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
 							}
 							[[fallthrough]];
 						case 1:
-							if (GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.MIPTBP1.TBP1, prev_ctx.MIPTBP1.TBW1, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 1, tex_rect.y >> 1, tex_rect.z >> 1, tex_rect.w >> 1)))
+							if (write_pages.Overlaps(prev_ctx.MIPTBP1.TBP1, prev_ctx.MIPTBP1.TBW1, prev_ctx.TEX0.PSM, GSVector4i(tex_rect.x >> 1, tex_rect.y >> 1, tex_rect.z >> 1, tex_rect.w >> 1)))
 							{
 								Flush(GSFlushReason::UPLOADDIRTYTEX);
 								continue;
@@ -2949,16 +2953,24 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 			// Check Fast & Furious (Hardare mode) and Assault Suits Valken (either renderer) and Tomb Raider - Angel of Darkness menu (TBP != DBP but overlaps).
 			// Cartoon Network overwrites its own Z buffer in the middle of a draw.
 			// Alias wraps its transfers, so be careful
-			const GSVector4i read_rect = GSVector4i(m_env.TRXPOS.SSAX, m_env.TRXPOS.SSAY, m_env.TRXPOS.SSAX + w, m_env.TRXPOS.SSAY + h);
 			const u32 frame_mask = GSLocalMemory::m_psm[prev_ctx.FRAME.PSM].fmsk;
 			const bool frame_required = (!(prev_ctx.TEST.ATE && prev_ctx.TEST.ATST == 0 && (prev_ctx.TEST.AFAIL == 2 || prev_ctx.TEST.AFAIL == 0)) && ((prev_ctx.FRAME.FBMSK & frame_mask) != frame_mask)) || prev_ctx.TEST.DATE;
 			const GSVector4i draw_rect = (m_current_buffer_idx == i) ? temp_draw_rect : m_env_buffers[i].draw_rect;
+			const auto overlaps_target = [&](u32 bp, u32 psm) {
+				if ((req_write && blit.DBP == bp) || (req_read && blit.SBP == bp))
+				{
+					return true;
+				}
+
+				const auto target = GSLocalMemory::GetTransferRange(bp, prev_ctx.FRAME.FBW, psm, draw_rect);
+				return (req_write && write_pages.Overlaps(target)) || (req_read && read_pages.Overlaps(target));
+			};
+
 			if (frame_required)
 			{
 				const GSFlushReason reason = req_write ? (req_read ? GSFlushReason::LOCALTOLOCALMOVE : GSFlushReason::UPLOADDIRTYFRAME) : GSFlushReason::DOWNLOADFIFO;
 
-				if ((req_write && (blit.DBP == prev_ctx.FRAME.Block() || GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.FRAME.Block(), prev_ctx.FRAME.FBW, prev_ctx.FRAME.PSM, draw_rect))) ||
-					(req_read && (blit.DBP == prev_ctx.FRAME.Block() || GSLocalMemory::HasOverlap(blit.SBP, blit.SBW, blit.SPSM, read_rect, prev_ctx.FRAME.Block(), prev_ctx.FRAME.FBW, prev_ctx.FRAME.PSM, draw_rect))))
+				if (overlaps_target(prev_ctx.FRAME.Block(), prev_ctx.FRAME.PSM))
 				{
 					Flush(reason);
 					continue;
@@ -2970,8 +2982,7 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 			{
 				const GSFlushReason reason = req_write ? (req_read ? GSFlushReason::LOCALTOLOCALMOVE : GSFlushReason::UPLOADDIRTYZBUF) : GSFlushReason::DOWNLOADFIFO;
 
-				if ((req_write && (blit.DBP == prev_ctx.ZBUF.Block() || GSLocalMemory::HasOverlap(blit.DBP, blit.DBW, blit.DPSM, write_rect, prev_ctx.ZBUF.Block(), prev_ctx.FRAME.FBW, prev_ctx.ZBUF.PSM, draw_rect))) ||
-					(req_read && (blit.DBP == prev_ctx.ZBUF.Block() || GSLocalMemory::HasOverlap(blit.SBP, blit.SBW, blit.SPSM, read_rect, prev_ctx.ZBUF.Block(), prev_ctx.FRAME.FBW, prev_ctx.ZBUF.PSM, draw_rect))))
+				if (overlaps_target(prev_ctx.ZBUF.Block(), prev_ctx.ZBUF.PSM))
 				{
 					Flush(reason);
 					continue;
@@ -2982,12 +2993,27 @@ void GSState::CheckWriteOverlap(bool req_write, bool req_read)
 
 	if (req_write)
 	{
-		const u32 write_start_bp = GSLocalMemory::GetStartBlockAddress(blit.DBP, blit.DBW, blit.DPSM, write_rect);
-		const u32 write_end_bp = ((GSLocalMemory::GetEndBlockAddress(blit.DBP, blit.DBW, blit.DPSM, write_rect) + 1) + (GS_BLOCKS_PER_PAGE - 1)) & ~(GS_BLOCKS_PER_PAGE - 1);
-
-		// Invalid the CLUT if it crosses paths.
-		m_mem.m_clut.InvalidateRange(write_start_bp, write_end_bp);
+		// The CLUT uses wrapped end addresses, with the exact VRAM end still exclusive.
+		const u32 end = write_pages.end_page_block;
+		m_mem.m_clut.InvalidateRange(write_pages.first_block, end > GS_MAX_BLOCKS ? end - GS_MAX_BLOCKS : end);
 	}
+}
+
+void GSState::RecordUpload(const GIFRegBITBLTBUF& blit, const GSVector4i& rect, EEGS_TransferType type)
+{
+	s_last_transfer_draw_n = s_n;
+	if (!m_draw_transfers.empty())
+	{
+		GSUploadQueue& last = m_draw_transfers.back();
+		if (last.blit.DBP == blit.DBP && last.transfer_type == type)
+		{
+			last.rect = last.rect.runion(rect);
+			last.draw = s_n;
+			last.was_hardware_only = false;
+			return;
+		}
+	}
+	m_draw_transfers.push_back({blit, s_n, rect, type, false});
 }
 
 void GSState::Write(const u8* mem, int len)
@@ -3008,27 +3034,8 @@ void GSState::Write(const u8* mem, int len)
 
 	if (m_tr.end == 0)
 	{
-		GSVector4i r;
-
-		r = m_tr.rect;
-
-		s_last_transfer_draw_n = s_n;
-		// Store the transfer for preloading new RT's.
-		if ((m_draw_transfers.size() > 0 && blit.DBP == m_draw_transfers.back().blit.DBP && m_draw_transfers.back().transfer_type == EEGS_TransferType::EE_to_GS))
-		{
-			// Same BP, let's update the rect.
-			GSUploadQueue transfer = m_draw_transfers.back();
-			m_draw_transfers.pop_back();
-			transfer.rect = transfer.rect.runion(r);
-			transfer.draw = s_n;
-			transfer.was_hardware_only = false;
-			m_draw_transfers.push_back(transfer);
-		}
-		else
-		{
-			const GSUploadQueue new_transfer = {blit, s_n, r, EEGS_TransferType::EE_to_GS, false};
-			m_draw_transfers.push_back(new_transfer);
-		}
+		const GSVector4i r = m_tr.rect;
+		RecordUpload(blit, r, EEGS_TransferType::EE_to_GS);
 
 		GL_CACHE("Write! %u ...  => 0x%x W:%d F:%s (DIR %d%d), dPos(%d %d) size(%d %d) draw %lld", s_transfer_n,
 			blit.DBP, blit.DBW, GSUtil::GetPSMName(blit.DPSM),
@@ -3059,34 +3066,21 @@ void GSState::Write(const u8* mem, int len)
 		FlushWrite();
 }
 
-void GSState::InitReadFIFO(u8* mem, int len)
+void GSState::ReadFifoImage(u8* destination)
 {
-	// No size or already a transfer in progress.
-	if (len <= 0 || m_tr.total != 0)
-		return;
-
-	if (m_env.TRXDIR.XDIR == 3)
-		return;
-
 	const int w = m_env.TRXREG.RRW;
 	const int h = m_env.TRXREG.RRH;
-
-	const u16 bpp = GSLocalMemory::m_psm[m_env.BITBLTBUF.SPSM].trbpp;
-
-	CheckWriteOverlap(false, true);
-
-	if (!m_tr.Update(w, h, bpp, len))
-		return;
-
 	const int sx = m_env.TRXPOS.SSAX;
 	const int sy = m_env.TRXPOS.SSAY;
 	const GSVector4i r(sx, sy, sx + w, sy + h);
 
 	if (m_tr.x == sx && m_tr.y == sy)
+	{
 		InvalidateLocalMem(m_env.BITBLTBUF, r);
+	}
 
 	// Read the image all in one go.
-	m_mem.ReadImageX(m_tr.x, m_tr.y, m_tr.buff, m_tr.total, m_env.BITBLTBUF, m_env.TRXPOS, m_env.TRXREG);
+	m_mem.ReadImageX(m_tr.x, m_tr.y, destination, m_tr.total, m_env.BITBLTBUF, m_env.TRXPOS, m_env.TRXREG);
 
 	if (GSConfig.SaveTransferImages && GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -3099,47 +3093,161 @@ void GSState::InitReadFIFO(u8* mem, int len)
 	}
 }
 
-// NOTE: called from outside MTGS
 void GSState::Read(u8* mem, int len)
 {
-	if (len <= 0 || m_tr.total == 0)
+	if (len <= 0 || m_env.TRXDIR.XDIR == 3)
+	{
 		return;
+	}
 
-	if (m_env.TRXDIR.XDIR == 3)
+	const bool first = m_tr.total == 0;
+	if (static_cast<u32>(m_tr.total) > GSLocalMemory::m_vmsize || static_cast<u32>(m_tr.end) > static_cast<u32>(m_tr.total))
+	{
 		return;
-
-	const int w = m_env.TRXREG.RRW;
-	const int h = m_env.TRXREG.RRH;
-	const u16 bpp = GSLocalMemory::m_psm[m_env.BITBLTBUF.SPSM].trbpp;
+	}
 
 	CheckWriteOverlap(false, true);
-
-	if (!m_tr.Update(w, h, bpp, len))
+	const u16 bpp = GSLocalMemory::m_psm[m_env.BITBLTBUF.SPSM].trbpp;
+	if (!m_tr.Update(m_env.TRXREG.RRW, m_env.TRXREG.RRH, bpp, len))
+	{
 		return;
-
-	const u64 draw = s_n;
-
-	if (draw != s_n)
-		DevCon.Warning("Warning! Possible incorrect data download");
-
-	// If it wraps memory, we need to break it up so we don't read out of bounds.
-	if ((m_tr.end + len) > m_mem.m_vmsize)
-	{
-		const int first_transfer = m_mem.m_vmsize - m_tr.end;
-		const int second_transfer = len - first_transfer;
-		memcpy(mem, &m_tr.buff[m_tr.end], first_transfer);
-		m_tr.end = 0;
-		memcpy(&mem[first_transfer], m_tr.buff, second_transfer);
-		m_tr.end = second_transfer;
-	}
-	else
-	{
-		memcpy(mem, &m_tr.buff[m_tr.end], len);
-		m_tr.end += len;
 	}
 
-	if (m_tr.end >= m_tr.total)
+	// A complete local-to-host transfer can unpack straight into the DMA
+	// destination. Split reads must keep one snapshot across FIFO requests.
+	const bool direct = first && len == m_tr.total && m_env.TRXDIR.XDIR == 1;
+	if (first)
+	{
+		ReadFifoImage(direct ? mem : m_tr.buff);
+	}
+	if (!direct)
+	{
+		std::memcpy(mem, m_tr.buff + m_tr.end, len);
+	}
+
+	m_tr.end += len;
+	if (m_tr.end == m_tr.total)
+	{
 		m_env.TRXDIR.XDIR = 3;
+	}
+}
+
+// Disjoint spans always start at block boundaries. High indexed formats
+// share storage with RGB, and 24-bit transfers leave the high byte alone.
+static void CopyVramSpan(u8* to, const u8* from, u32 bytes, u32 write_mask)
+{
+	if (write_mask == 0xffffffffu)
+	{
+		std::memcpy(to, from, bytes);
+		return;
+	}
+
+	const GSVector4i mask(static_cast<s32>(write_mask));
+	for (u32 offset = 0; offset < bytes; offset += 16)
+	{
+		const GSVector4i source = GSVector4i::load<true>(from + offset);
+		const GSVector4i dest = GSVector4i::load<true>(to + offset);
+		GSVector4i::store<true>(to + offset, dest.blend(source, mask));
+	}
+}
+
+// Equal layouts can move whole swizzled blocks without translating every pixel.
+// Use page-aligned bases so depth XOR stays inside each physical page.
+static bool CopyDisjointBlocks(GSLocalMemory& memory, const GSOffset& src, const GSOffset& dst,
+	const GIFRegTRXPOS& pos, int width, int height)
+{
+	if (src.psm() != dst.psm() || ((src.bp() | dst.bp()) & (GS_BLOCKS_PER_PAGE - 1u)))
+	{
+		return false;
+	}
+	u32 write_mask = 0xffffffffu;
+	switch (src.psm())
+	{
+		case PSMCT24:
+		case PSMZ24:
+		case PSMT8H:
+		case PSMT4HL:
+		case PSMT4HH:
+			write_mask = GSLocalMemory::m_psm[src.psm()].fmsk;
+			break;
+		case PSMCT32:
+		case PSMCT16:
+		case PSMCT16S:
+		case PSMZ32:
+		case PSMZ16:
+		case PSMZ16S:
+		case PSMT8:
+		case PSMT4:
+			break;
+		default:
+			return false;
+	}
+	const GSLocalMemory::psm_t& format = GSLocalMemory::m_psm[src.psm()];
+	if (width <= 0 || height <= 0)
+	{
+		return false;
+	}
+	const int sx = pos.SSAX;
+	const int sy = pos.SSAY;
+	const int dx = pos.DSAX;
+	const int dy = pos.DSAY;
+	const int xs = sx | dx | width;
+	const int ys = sy | dy | height;
+	if ((xs & (format.bs.x - 1)) || (ys & (format.bs.y - 1)))
+	{
+		return false;
+	}
+	if (std::max(sx, dx) + width > 2048 || std::max(sy, dy) + height > 2048)
+	{
+		return false;
+	}
+
+	// A short pitch can alias consecutive rows. Keep raster order there,
+	// and for any wrap or potential overlap between the two spans.
+	const u32 page_shift = format.info.pageShiftX();
+	const u32 src_pitch = (src.bw() * 64u) >> page_shift;
+	const u32 dst_pitch = (dst.bw() * 64u) >> page_shift;
+	const u32 columns = static_cast<u32>((dx & (format.pgs.x - 1)) + width + format.pgs.x - 1) >> page_shift;
+	if (columns > dst_pitch)
+	{
+		return false;
+	}
+	constexpr u32 page_mask = ~(GS_BLOCKS_PER_PAGE - 1u);
+	const u32 src_start = src.bnNoWrap(sx, sy) & page_mask;
+	const u32 dst_start = dst.bnNoWrap(dx, dy) & page_mask;
+	const u32 src_last = src.bnNoWrap(sx + width - 1, sy + height - 1) & page_mask;
+	const u32 dst_last = dst.bnNoWrap(dx + width - 1, dy + height - 1) & page_mask;
+	if (std::max(src_last, dst_last) >= GS_MAX_BLOCKS || (src_start <= dst_last && dst_start <= src_last))
+	{
+		return false;
+	}
+
+	if (!(xs & (format.pgs.x - 1)) && !(ys & (format.pgs.y - 1)))
+	{
+		const u32 rows = static_cast<u32>(height) >> format.info.pageShiftY();
+		const u8* const from = memory.BlockPtr(src_start);
+		u8* const to = memory.BlockPtr(dst_start);
+		if (columns == src_pitch && columns == dst_pitch)
+		{
+			CopyVramSpan(to, from, rows * columns * GS_PAGE_SIZE, write_mask);
+			return true;
+		}
+		for (u32 row = 0; row < rows; row++)
+		{
+			CopyVramSpan(to + row * dst_pitch * GS_PAGE_SIZE, from + row * src_pitch * GS_PAGE_SIZE, columns * GS_PAGE_SIZE, write_mask);
+		}
+		return true;
+	}
+
+	for (int y = 0; y < height; y += format.bs.y)
+	{
+		for (int x = 0; x < width; x += format.bs.x)
+		{
+			CopyVramSpan(memory.BlockPtr(dst.bnNoWrap(dx + x, dy + y)),
+				memory.BlockPtr(src.bnNoWrap(sx + x, sy + y)), GS_BLOCK_SIZE, write_mask);
+		}
+	}
+	return true;
 }
 
 void GSState::Move()
@@ -3212,22 +3320,11 @@ void GSState::Move()
 	r.right = r.left + m_env.TRXREG.RRW;
 	r.bottom = r.top + m_env.TRXREG.RRH;
 
-	s_last_transfer_draw_n = s_n;
-	// Store the transfer for preloading new RT's.
-	if ((m_draw_transfers.size() > 0 && m_env.BITBLTBUF.DBP == m_draw_transfers.back().blit.DBP && m_draw_transfers.back().transfer_type == EEGS_TransferType::GS_to_GS))
+	RecordUpload(m_env.BITBLTBUF, r, EEGS_TransferType::GS_to_GS);
+	if (CopyDisjointBlocks(m_mem, spo, dpo, m_env.TRXPOS, w, h))
 	{
-		// Same BP, let's update the rect.
-		GSUploadQueue transfer = m_draw_transfers.back();
-		m_draw_transfers.pop_back();
-		transfer.rect = transfer.rect.runion(r);
-		transfer.draw = s_n;
-		transfer.was_hardware_only = false;
-		m_draw_transfers.push_back(transfer);
-	}
-	else
-	{
-		const GSUploadQueue new_transfer = {m_env.BITBLTBUF, s_n, r, EEGS_TransferType::GS_to_GS, false};
-		m_draw_transfers.push_back(new_transfer);
+		m_env.TRXDIR.XDIR = 3;
+		return;
 	}
 
 	auto copy = [this, sbp, dbp, sx, sy, dx, dy, w, h, yinc, xinc, intersect](const GSOffset& dpo, const GSOffset& spo, auto&& pxCopyFn) {
@@ -3382,41 +3479,49 @@ void GSState::ReadFIFO(u8* mem, int size)
 		m_dump->ReadFIFO(size / 16);
 }
 
-void GSState::ReadLocalMemoryUnsync(u8* mem, int qwc, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG)
+void GSState::ReadLocalMemoryUnsync(u8* mem, u32 qwc, u32 remaining_qwc, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG)
 {
-	const int w = TRXREG.RRW;
-	const int h = TRXREG.RRH;
-
-	const u16 bpp = GSLocalMemory::m_psm[BITBLTBUF.SPSM].trbpp;
-
-	GSTransferBuffer tb;
-
-	if (m_tr.end >= m_tr.total || m_tr.write == true)
-		tb.Init(TRXPOS, TRXREG, BITBLTBUF, false);
-
-	int len = qwc * 16;
-	if (!tb.Update(w, h, bpp, len))
+	// Runs on the EE. Only the GS thread owns m_tr and its staging buffer.
+	// The VIF count includes this request and excludes trailing partial qwords.
+	const u32 width = TRXREG.RRW;
+	const u32 bpp = GSLocalMemory::m_psm[BITBLTBUF.SPSM].trbpp;
+	const u32 total_qwc = (width * TRXREG.RRH * bpp) / 128u;
+	if (remaining_qwc > total_qwc)
+	{
 		return;
-
-	if (m_tr.start == 0)
-	{
-		m_mem.ReadImageX(tb.x, tb.y, m_tr.buff, m_tr.total, BITBLTBUF, TRXPOS, TRXREG);
-		m_tr.start += m_tr.total;
 	}
 
-	if ((m_tr.end + len) > m_mem.m_vmsize)
+	const u32 bytes = std::min(qwc, remaining_qwc) * 16u;
+	if (bytes == 0)
 	{
-		const int masked_end = m_tr.end & 0x3FFFFF; // 4mb.
-		const int first_transfer = m_mem.m_vmsize - masked_end;
-		const int second_transfer = len - first_transfer;
-		memcpy(mem, &m_tr.buff[masked_end], first_transfer);
-		memcpy(&mem[first_transfer], m_tr.buff, second_transfer);
-		m_tr.end += len;
+		return;
 	}
-	else
+
+	const u32 offset = (total_qwc - remaining_qwc) * 16u;
+	const u32 pixel = (offset * 8u) / bpp;
+	int x = static_cast<int>(TRXPOS.SSAX + pixel % width);
+	int y = static_cast<int>(TRXPOS.SSAY + pixel / width);
+	if (bpp != 24)
 	{
-		memcpy(mem, &m_tr.buff[m_tr.end], len);
-		m_tr.end += len;
+		m_mem.ReadImageX(x, y, mem, static_cast<int>(bytes), BITBLTBUF, TRXPOS, TRXREG);
+		return;
+	}
+
+	// A 16-byte boundary can split a 24-bit pixel. Only stage the two edges.
+	u8 edge[3] = {};
+	const u32 skip = offset % 3u;
+	const u32 head = skip ? 3u - skip : 0u;
+	if (head != 0)
+	{
+		m_mem.ReadImageX(x, y, edge, 3, BITBLTBUF, TRXPOS, TRXREG);
+		std::memcpy(mem, edge + skip, head);
+	}
+	const u32 tail = (bytes - head) % 3u;
+	m_mem.ReadImageX(x, y, mem + head, static_cast<int>(bytes - head - tail), BITBLTBUF, TRXPOS, TRXREG);
+	if (tail != 0)
+	{
+		m_mem.ReadImageX(x, y, edge, 3, BITBLTBUF, TRXPOS, TRXREG);
+		std::memcpy(mem + bytes - tail, edge, tail);
 	}
 }
 
@@ -3426,6 +3531,82 @@ void GSState::PurgeTextureCache(bool sources, bool targets, bool hash_cache)
 
 void GSState::ReadbackTextureCache()
 {
+}
+
+// Process only complete rows that end in a vertex kick. The original
+// position handler still controls ADC, draw boundaries and auto-flush.
+bool GSState::TransferVertexRows(const GIFPath& path, const GIFPackedReg* vertex, u32 rows)
+{
+	if (path.nreg == 1)
+	{
+		return path.GetReg(0) == GIF_REG_NOP;
+	}
+	if (path.nreg < 2 || path.nreg > 16)
+	{
+		return false;
+	}
+	const u32 padding = static_cast<u32>(path.regs.eq8(GSVector4i(0x0f0f0f0f)).mask());
+	const u32 active = ((1u << path.nreg) - 1u) & ~padding;
+	if (!active)
+	{
+		return true;
+	}
+	const int count = std::popcount(active);
+	if (count != 2 && count != 3)
+	{
+		return false;
+	}
+	const u32 first = std::countr_zero(active);
+	const u32 second = std::countr_zero(active & (active - 1u));
+	const u32 xyz = std::bit_width(active) - 1u;
+	const u32 position = path.GetReg(xyz);
+	if (position != GIF_REG_XYZF2 && position != GIF_REG_XYZ2)
+	{
+		return false;
+	}
+
+	const u32 a = path.GetReg(first);
+	const u32 b = count == 3 ? path.GetReg(second) : GIF_REG_NOP;
+	if (a == GIF_REG_STQ && b == GIF_REG_RGBA)
+	{
+		for (u32 i = 0; i < rows; ++i, vertex += path.nreg)
+		{
+#if defined(PCSX2_DEVBUILD) || defined(_DEBUG)
+			GIFPackedRegHandlerSTQ(&vertex[first]);
+			GIFPackedRegHandlerRGBA(&vertex[second]);
+#else
+			m_v.m[0] = PackedTextureColor(vertex[first], vertex[second]);
+			m_q = m_v.RGBAQ.Q;
+#endif
+			(this->*m_fpGIFPackedRegHandlers[position])(&vertex[xyz]);
+		}
+		return true;
+	}
+
+	// UV and RGBA write disjoint fields and neither changes Q. Defer
+	// uncommon layouts and the sprite alignment override to normal dispatch.
+	const bool uv = a == GIF_REG_UV || b == GIF_REG_UV;
+	const bool color = a == GIF_REG_RGBA || b == GIF_REG_RGBA;
+	const bool supported = static_cast<int>(uv) + static_cast<int>(color) == count - 1;
+	if (!supported || (uv && m_fpGIFPackedRegHandlers[GIF_REG_UV] != &GSState::GIFPackedRegHandlerUV))
+	{
+		return false;
+	}
+	const u32 uv_slot = a == GIF_REG_UV ? first : second;
+	const u32 rgba_slot = a == GIF_REG_RGBA ? first : second;
+	for (u32 i = 0; i < rows; ++i, vertex += path.nreg)
+	{
+		if (uv)
+		{
+			GIFPackedRegHandlerUV(&vertex[uv_slot]);
+		}
+		if (color)
+		{
+			GIFPackedRegHandlerRGBA(&vertex[rgba_slot]);
+		}
+		(this->*m_fpGIFPackedRegHandlers[position])(&vertex[xyz]);
+	}
+	return true;
 }
 
 template void GSState::Transfer<0>(const u8* mem, u32 size);
@@ -3478,20 +3659,38 @@ void GSState::Transfer(const u8* mem, u32 size)
 							mem += sizeof(GIFPackedReg);
 							size--;
 						} while (path.StepReg() && size > 0 && path.reg != 0);
+
+						// A split packet can end here, or consume the entire input
+						// before reaching the next register list.
+						if (path.nloop == 0 || size == 0)
+						{
+							break;
+						}
 					}
 
-					// all data available? usually is
-
+					// A split DMA packet can still contain many complete rows.
+					// Keep the specialized handlers for those rows and step only
+					// the trailing registers on the next pass.
 					total = path.nloop * path.nreg;
-
-					if (size >= total)
+					if (size >= path.nreg)
 					{
+						u32 rows = path.nloop;
+						if (size < total)
+						{
+							rows = path.nreg == 3 ? size / 3u : size / path.nreg;
+							total = rows * path.nreg;
+						}
 						size -= total;
 
 						switch (path.type)
 						{
 							case GIFPath::TYPE_UNKNOWN:
 							{
+								if (TransferVertexRows(path, reinterpret_cast<const GIFPackedReg*>(mem), rows))
+								{
+									mem += total * sizeof(GIFPackedReg);
+									break;
+								}
 								u32 reg = 0;
 
 								do
@@ -3529,7 +3728,7 @@ void GSState::Transfer(const u8* mem, u32 size)
 								ASSUME(0);
 						}
 
-						path.nloop = 0;
+						path.nloop -= rows;
 					}
 					else
 					{
@@ -3544,24 +3743,46 @@ void GSState::Transfer(const u8* mem, u32 size)
 
 					break;
 				case GIF_FLG_REGLIST:
-					// TODO: do it similar to packed operation
-
-					size *= 2;
-
-					do
+				{
+					// Two 64-bit entries per quadword. Only the end of the tag
+					// is padded, even when an odd-width row spans two packets.
+					const u32 width = path.nreg;
+					const u32 remaining = width * path.nloop - path.reg;
+					const u32 count = (remaining + 1u) / 2u <= size ? remaining : size * 2u;
+					const GIFReg* const entries = reinterpret_cast<const GIFReg*>(mem);
+					u32 row = path.reg;
+					u32 loops = path.nloop;
+					for (u32 i = 0; i < count; ++i)
 					{
-						(this->*m_fpGIFRegHandlers[path.GetReg() & 0x7F])((GIFReg*)mem);
+						const u32 id = path.GetReg(row);
+						// PRIM can replace XYZ handlers within this row. Keep
+						// the live dispatch table for all state-dependent writes.
+						if (id == GIF_A_D_REG_ST)
+						{
+							GIFRegHandlerST(entries + i);
+						}
+						else if (id == GIF_A_D_REG_RGBAQ)
+						{
+							GIFRegHandlerRGBAQ(entries + i);
+						}
+						else if (id != GIF_A_D_REG_NOP)
+						{
+							(this->*m_fpGIFRegHandlers[id])(entries + i);
+						}
 
-						mem += sizeof(GIFReg);
-						size--;
-					} while (path.StepReg() && size > 0);
-
-					if (size & 1)
-						mem += sizeof(GIFReg);
-
-					size /= 2;
-
+						if (++row == width)
+						{
+							row = 0;
+							--loops;
+						}
+					}
+					path.nloop = loops;
+					path.reg = row;
+					const u32 consumed = (count + 1u) / 2u;
+					mem += consumed * sizeof(GIFPackedReg);
+					size -= consumed;
 					break;
+				}
 				case GIF_FLG_IMAGE2:
 					// hmmm
 					// Fall through here fixes a crash in Wallace and Gromit Project Zoo
@@ -3634,10 +3855,71 @@ static void ReadState(T* const dst, const u8*& src, const size_t len = sizeof(T)
 	src += len;
 }
 
-int GSState::Freeze(freezeData* fd, bool sizeonly)
+// Optional suffix after the versioned GS payload and any private texture.
+// Ordinary states retain their existing size and layout.
+static constexpr u32 fifo_state_tag = 0x4f464946u; // FIFO
+static constexpr int fifo_header_size = 2 * sizeof(u32);
+
+int GSState::PendingFifoBytes() const
+{
+	if (m_tr.write || m_env.TRXDIR.XDIR != 1 || m_tr.end <= 0 || m_tr.end >= m_tr.total)
+	{
+		return 0;
+	}
+	return m_tr.total - m_tr.end;
+}
+
+bool GSState::RestoreFifo(const u8* tail, size_t available)
+{
+	const int pending = PendingFifoBytes();
+	if (!pending)
+	{
+		return true;
+	}
+	if (available >= fifo_header_size)
+	{
+		u32 marker;
+		ReadState(&marker, tail);
+		if (marker == fifo_state_tag)
+		{
+			u32 length;
+			ReadState(&length, tail);
+			if (length != static_cast<u32>(pending) || length > available - fifo_header_size)
+			{
+				return false;
+			}
+			ReadState(m_tr.buff + m_tr.end, tail, length);
+			return true;
+		}
+	}
+
+	// Older saves only stored the cursor. Rebuild from restored VRAM,
+	// never from the staging buffer left by the previous session.
+	const u32 width = m_tr.m_reg.RRW;
+	const u32 height = m_tr.m_reg.RRH;
+	const u32 bpp = GSLocalMemory::m_psm[m_tr.m_blit.SPSM].trbpp;
+	const u32 bytes = (width * height * bpp + 7u) / 8u;
+	if (bytes < static_cast<u32>(m_tr.total))
+	{
+		return false;
+	}
+	int x = m_tr.m_pos.SSAX;
+	int y = m_tr.m_pos.SSAY;
+	m_mem.ReadImageX(x, y, m_tr.buff, m_tr.total, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
+	return true;
+}
+
+void GSState::CopySnapshotVRAM(u8* destination)
+{
+	std::memcpy(destination, m_mem.m_vm8, m_mem.m_vmsize);
+}
+
+int GSState::Freeze(freezeData* fd, bool sizeonly, bool snapshot)
 {
 	const u32 version = m_private_texture ? (m_private_texture->full_view ? STATE_VERSION : 10) : 9;
-	const int state_size = GetSaveStateSize(version) + static_cast<int>(m_private_texture ? m_private_texture->written : 0);
+	const int pending = PendingFifoBytes();
+	const int state_size = GetSaveStateSize(version) + static_cast<int>(m_private_texture ? m_private_texture->written : 0) +
+	                       (pending ? fifo_header_size + pending : 0);
 	if (sizeonly)
 	{
 		fd->size = state_size;
@@ -3692,7 +3974,9 @@ int GSState::Freeze(freezeData* fd, bool sizeonly)
 	WriteState(data, &m_v.UV);
 	WriteState(data, &m_v.FOG);
 	WriteState(data, &m_v.XYZ);
-	data += sizeof(GIFReg); // obsolite
+	// Keep the legacy register slot deterministic without exposing stale bytes.
+	std::memset(data, 0, sizeof(GIFReg));
+	data += sizeof(GIFReg);
 	WriteState(data, &m_tr.x);
 	WriteState(data, &m_tr.y);
 	// Version 9 up.
@@ -3707,20 +3991,29 @@ int GSState::Freeze(freezeData* fd, bool sizeonly)
 	WriteState(data, &m_tr.end);
 	WriteState(data, &m_tr.write);
 	// End of version 9 changes.
-	WriteState(data, m_mem.m_vm8, m_mem.m_vmsize);
-
-	for (GIFPath& path : m_path)
+	if (snapshot && !GSConfig.UserHacks_ReadTCOnClose)
 	{
-		path.tag.NREG = path.nreg;
-		path.tag.NLOOP = path.nloop;
-		path.tag.REGS = 0;
+		CopySnapshotVRAM(data);
+		data += m_mem.m_vmsize;
+	}
+	else
+	{
+		WriteState(data, m_mem.m_vm8, m_mem.m_vmsize);
+	}
+
+	for (const GIFPath& path : m_path)
+	{
+		GIFTag tag = path.tag;
+		tag.NREG = path.nreg;
+		tag.NLOOP = path.nloop;
+		tag.REGS = 0;
 
 		for (size_t j = 0; j < std::size(path.regs.U8); j++)
 		{
-			path.tag.U32[2 + (j >> 3)] |= path.regs.U8[j] << ((j & 7) << 2);
+			tag.U32[2 + (j >> 3)] |= static_cast<u32>(path.regs.U8[j]) << ((j & 7) << 2);
 		}
 
-		WriteState(data, &path.tag);
+		WriteState(data, &tag);
 		WriteState(data, &path.reg);
 	}
 
@@ -3730,6 +4023,13 @@ int GSState::Freeze(freezeData* fd, bool sizeonly)
 		WriteState(data, &m_private_texture->written);
 		WriteState(data, &m_private_texture->contexts);
 		WriteState(data, m_private_texture->indices.data(), m_private_texture->written);
+	}
+	if (pending)
+	{
+		const u32 length = static_cast<u32>(pending);
+		WriteState(data, &fifo_state_tag);
+		WriteState(data, &length);
+		WriteState(data, m_tr.buff + m_tr.end, length);
 	}
 
 	return 0;
@@ -3873,6 +4173,14 @@ int GSState::Defrost(const freezeData* const fd)
 		ReadState(&m_tr.start, data);
 		ReadState(&m_tr.end, data);
 		ReadState(&m_tr.write, data);
+		if (static_cast<u32>(m_tr.total) > GSLocalMemory::m_vmsize ||
+			static_cast<u32>(m_tr.end) > static_cast<u32>(m_tr.total) ||
+			static_cast<u32>(m_tr.start) > static_cast<u32>(m_tr.end))
+		{
+			m_tr.start = m_tr.end = m_tr.total = 0;
+			Console.Error("GS: Invalid transfer cursor in save state.");
+			return -1;
+		}
 	}
 	else
 	{
@@ -3893,13 +4201,39 @@ int GSState::Defrost(const freezeData* const fd)
 
 	for (GIFPath& path : m_path)
 	{
-		ReadState(&path.tag, data);
-		ReadState(&path.reg, data);
+		GIFTag tag;
+		u32 cursor;
+		ReadState(&tag, data);
+		ReadState(&cursor, data);
 
-		path.SetTag(&path.tag); // expand regs
+		// SetTag resets the cursor and can fold repeated triplets. Restore
+		// the saved position in the expanded stream after decoding the tag.
+		path.SetTag(&tag);
+		if (path.nloop)
+		{
+			const u32 width = tag.NREG ? tag.NREG : 16u;
+			if (cursor >= width)
+			{
+				Console.Error("GS: Invalid GIF register position in save state.");
+				return -1;
+			}
+			if (width != path.nreg)
+			{
+				path.nloop -= cursor / path.nreg;
+				cursor %= path.nreg;
+			}
+			path.reg = cursor;
+		}
 	}
 
 	ReadState(&m_q, data);
+
+	const size_t tail_offset = static_cast<size_t>(required_state_bytes) + (m_private_texture ? m_private_texture->written : 0);
+	if (!RestoreFifo(fd->data + tail_offset, static_cast<size_t>(fd->size) - tail_offset))
+	{
+		Console.Error("GS: Invalid FIFO snapshot in save state.");
+		return -1;
+	}
 
 	m_prev_env = m_env;
 	PRIM = &m_env.PRIM;
@@ -5541,34 +5875,45 @@ PCSX2_FORCE_INLINE bool GSState::IsAutoFlushDraw(u32 prim, int& tex_layer)
 	return false;
 }
 
-PCSX2_FORCE_INLINE void GSState::CheckCLUTValidity(u32 prim)
+PCSX2_FORCE_INLINE void GSState::CheckCLUTValidity()
 {
 	if (m_mem.m_clut.IsInvalid() & 2)
+	{
 		return;
+	}
 
-	u32 n = NumIndicesForPrim(prim);
-
+	const int clut_bpp = GSLocalMemory::m_psm[m_mem.m_clut.GetCLUTCPSM()].bpp;
 	for (int i = 0; i < m_used_buffers_idx; i++)
 	{
-		GSDrawingEnvironment& buffered_env = (m_current_buffer_idx == i) ? m_prev_env : m_env_buffers[i].m_env;
-		const GSDrawingContext& ctx = buffered_env.CTXT[buffered_env.PRIM.CTXT];
-		if ((m_index_buffers[i].tail > 0 || (m_vertex_buffers[i].tail == n - 1)) && (GSLocalMemory::m_psm[ctx.TEX0.PSM].pal == 0 || !buffered_env.PRIM.TME))
+		const bool current = m_current_buffer_idx == i;
+		const GSDrawingEnvironment& env = current ? m_prev_env : m_env_buffers[i].m_env;
+		const u32 prim = env.PRIM.PRIM;
+		const u32 count = m_index_buffers[i].tail;
+		if (count == 0 && m_vertex_buffers[i].tail != NumIndicesForPrim(prim) - 1)
 		{
-			const GSLocalMemory::psm_t& fpsm = GSLocalMemory::m_psm[ctx.FRAME.PSM];
-			const bool frame_needed = !(ctx.TEST.ATE && ctx.TEST.ATST == 0 && ctx.TEST.AFAIL == 2) && ((ctx.FRAME.FBMSK & fpsm.fmsk) != fpsm.fmsk);
-			if (frame_needed && GSLocalMemory::m_psm[m_mem.m_clut.GetCLUTCPSM()].bpp == fpsm.bpp)
-			{
-				const u32 startbp = fpsm.info.bn(temp_draw_rect.x, temp_draw_rect.y, ctx.FRAME.Block(), ctx.FRAME.FBW);
+			continue;
+		}
 
-				// If it's a point, then we only have one coord, so the address for start and end will be the same, which is bad for the following check.
-				u32 endbp = startbp;
-				// otherwise calculate the end.
-				if (prim != GS_POINTLIST || (m_index_buffers[i].tail > 1))
-					endbp = fpsm.info.bn(temp_draw_rect.z - 1, temp_draw_rect.w - 1, ctx.FRAME.Block(), ctx.FRAME.FBW);
+		const GSDrawingContext& ctx = env.CTXT[env.PRIM.CTXT];
+		if (env.PRIM.TME && GSLocalMemory::m_psm[ctx.TEX0.PSM].pal != 0)
+		{
+			continue;
+		}
+		const GSLocalMemory::psm_t& fpsm = GSLocalMemory::m_psm[ctx.FRAME.PSM];
+		const bool depth_only = ctx.TEST.ATE && ctx.TEST.ATST == 0 && ctx.TEST.AFAIL == 2;
+		if (depth_only || clut_bpp != fpsm.bpp || (ctx.FRAME.FBMSK & fpsm.fmsk) == fpsm.fmsk)
+		{
+			continue;
+		}
 
-				if (m_mem.m_clut.InvalidateRange(startbp, endbp, true))
-					break;
-			}
+		// Each queued draw has its own bounds and primitive type.
+		const GSVector4i& rect = current ? temp_draw_rect : m_env_buffers[i].draw_rect;
+		const u32 first = fpsm.info.bn(rect.x, rect.y, ctx.FRAME.Block(), ctx.FRAME.FBW);
+		const bool single_point = prim == GS_POINTLIST && count <= 1;
+		const u32 last = single_point ? first : fpsm.info.bn(rect.z - 1, rect.w - 1, ctx.FRAME.Block(), ctx.FRAME.FBW);
+		if (m_mem.m_clut.InvalidateRange(first, last, true))
+		{
+			break;
 		}
 	}
 }
@@ -5993,12 +6338,18 @@ PCSX2_FORCE_INLINE void GSState::VertexKick(u32 skip)
 	u32 next = vtx_buff.next;
 	u32 xy_tail = vtx_buff.xy_tail;
 
-	if (GSIsHardwareRenderer() && GSLocalMemory::m_psm[m_context->ZBUF.PSM].bpp == 32)
+	const GSLimit24BitDepth depth_limit = GSConfig.UserHacks_Limit24BitDepth;
+	if (depth_limit != GSLimit24BitDepth::Disabled && GSIsHardwareRenderer() &&
+		GSLocalMemory::m_psm[m_context->ZBUF.PSM].bpp == 32)
 	{
-		if (GSConfig.UserHacks_Limit24BitDepth == GSLimit24BitDepth::PrioritizeUpper)
+		if (depth_limit == GSLimit24BitDepth::PrioritizeUpper)
+		{
 			m_v.XYZ.Z = ((m_v.XYZ.Z >> 8) & ~0xFF) | (m_v.XYZ.Z & 0xFF);
-		else if (GSConfig.UserHacks_Limit24BitDepth == GSLimit24BitDepth::PrioritizeLower)
+		}
+		else if (depth_limit == GSLimit24BitDepth::PrioritizeLower)
+		{
 			m_v.XYZ.Z &= 0x00FFFFFF;
+		}
 	}
 
 	// callers should write XYZUVF to m_v.m[1] in one piece to have this load store-forwarded, either by the cpu or the compiler when this function is inlined
@@ -7248,7 +7599,8 @@ GSVector2i GSState::GSPCRTCRegs::NearestToZeroOffset()
 
 void GSState::GSPCRTCRegs::SetVideoMode(GSVideoMode videoModeIn)
 {
-	videomode = static_cast<int>(videoModeIn) - 1;
+	// Unknown has no entry in the offset and divider tables.
+	videomode = videoModeIn == GSVideoMode::Unknown ? 0 : static_cast<int>(videoModeIn) - 1;
 }
 
 // Enable each of the displays.
@@ -7292,7 +7644,9 @@ GSVector2i GSState::GSPCRTCRegs::GetResolution()
 	GSVector2i resolution;
 
 	const GSVector4i offsets = !GSConfig.PCRTCOverscan ? VideoModeOffsets[videomode] : VideoModeOffsetsOverscan[videomode];
-	const bool is_full_height = interlaced || (toggling_field && GSConfig.InterlaceMode != GSInterlaceMode::Off) || GSConfig.InterlaceMode == GSInterlaceMode::Off;
+	// Only field-based modes store half heights. Progressive offsets already
+	// describe a full frame, even when a patch disables deinterlacing.
+	const bool is_full_height = interlaced || toggling_field || (GSConfig.InterlaceMode == GSInterlaceMode::Off && IsAnalogue());
 
 	if (!GSConfig.PCRTCOffsets)
 	{

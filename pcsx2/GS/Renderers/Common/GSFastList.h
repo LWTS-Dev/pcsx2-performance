@@ -4,7 +4,14 @@
 #pragma once
 
 #include "common/AlignedMalloc.h"
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <type_traits>
 
 template <class T>
 struct Element
@@ -12,6 +19,8 @@ struct Element
 	T data;
 	u16 next_index;
 	u16 prev_index;
+	// Separate from iterator links so erase can still advance either way.
+	u16 free_next;
 };
 
 template <class T>
@@ -39,63 +48,62 @@ private:
 	//     so there is no iterator invalidation (which is an index invalidation) until
 	//     the relevant iterator (or the index alone) are erased from the list.
 	// m_buffer[0] is always present as auxiliary Element<T> of the list
-	Element<T>* m_buffer;
-	u16 m_capacity;
-	u16 m_free_indexes_stack_top;
-	// m_free_indexes_stack has dynamic size (m_capacity - 1)
-	// m_buffer indexes that are free to be used are stacked here
-	u16* m_free_indexes_stack;
+	static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_default_constructible_v<T>);
+	static constexpr u16 inline_capacity = 3;
+
+	// Store two sources and the sentinel without a separate page allocation.
+	Element<T> m_inline[inline_capacity];
+	Element<T>* m_buffer = m_inline;
+	u16 m_capacity = inline_capacity;
+	u16 m_size = 0;
+	u16 m_free_head = 0;
+
+	void ReleaseBuffer()
+	{
+		if (m_buffer != m_inline)
+		{
+			_aligned_free(m_buffer);
+		}
+	}
 
 public:
-	PCSX2_FORCE_INLINE FastList()
-	{
-		m_buffer = nullptr;
-		clear();
-	}
-
-	PCSX2_FORCE_INLINE ~FastList()
-	{
-		_aligned_free(m_buffer);
-	}
+	FastList() { m_inline[0] = {}; }
+	FastList(const FastList&) = delete;
+	FastList& operator=(const FastList&) = delete;
+	~FastList() { ReleaseBuffer(); }
 
 	void clear()
 	{
-		// Initialize m_capacity to 4 so we avoid to Grow() on initial insertions
-		// The code doesn't break if this value is changed with anything from 1 to USHRT_MAX
-		m_capacity = 4;
-
-		// Initialize m_buffer and m_free_indexes_stack as a contiguous block of memory starting at m_buffer
-		// This should increase cache locality and reduce memory fragmentation
-		_aligned_free(m_buffer);
-		m_buffer = (Element<T>*)_aligned_malloc(m_capacity * sizeof(Element<T>) + (m_capacity - 1) * sizeof(u16), 64);
-		m_free_indexes_stack = (u16*)&m_buffer[m_capacity];
-
-		// Initialize m_buffer[0], data field is unused but initialized using default T constructor
-		m_buffer[0] = {T(), 0, 0};
-
-		// m_free_indexes_stack top index is 0, bottom index is m_capacity - 2
-		m_free_indexes_stack_top = 0;
-
-		// m_buffer index 0 is reserved for auxiliary element
-		for (u16 i = 0; i < m_capacity - 1; i++)
-		{
-			m_free_indexes_stack[i] = i + 1;
-		}
+		ReleaseBuffer();
+		m_buffer = m_inline;
+		m_buffer[0] = {};
+		m_capacity = inline_capacity;
+		m_size = 0;
+		m_free_head = 0;
 	}
 
-	// Insert the element in front of the list and return its position in m_buffer
-	PCSX2_FORCE_INLINE u16 InsertFront(const T& data)
+	// Take a copy before Grow() in case the input belongs to this list.
+	PCSX2_FORCE_INLINE u16 InsertFront(T data)
 	{
-		if (Full())
+		u16 index = m_free_head;
+		if (index)
 		{
-			Grow();
+			m_free_head = m_buffer[index].free_next;
+		}
+		else
+		{
+			if (Full())
+			{
+				Grow();
+			}
+			// With no holes the live indices are exactly 1 through m_size.
+			index = static_cast<u16>(m_size + 1);
 		}
 
-		// Pop a free index from the stack
-		const u16 free_index = m_free_indexes_stack[m_free_indexes_stack_top++];
-		m_buffer[free_index].data = data;
-		ListInsertFront(free_index);
-		return free_index;
+		++m_size;
+		m_buffer[index].data = data;
+		ListInsertFront(index);
+		return index;
 	}
 
 	PCSX2_FORCE_INLINE void push_front(const T& data)
@@ -115,7 +123,7 @@ public:
 
 	PCSX2_FORCE_INLINE u16 size() const
 	{
-		return m_free_indexes_stack_top;
+		return m_size;
 	}
 
 	PCSX2_FORCE_INLINE bool empty() const
@@ -126,7 +134,9 @@ public:
 	PCSX2_FORCE_INLINE void EraseIndex(const u16 index)
 	{
 		ListRemove(index);
-		m_free_indexes_stack[--m_free_indexes_stack_top] = index;
+		m_buffer[index].free_next = m_free_head;
+		m_free_head = index;
+		--m_size;
 	}
 
 	PCSX2_FORCE_INLINE void MoveFront(const u16 index)
@@ -226,29 +236,134 @@ private:
 	void Grow()
 	{
 		if (m_capacity == USHRT_MAX)
-			pxFailRel("FastList size maxed out at USHRT_MAX (65535) elements, cannot grow futhermore.");
+		{
+			pxFailRel("FastList exhausted its 16-bit indices.");
+			std::abort(); // Ignoring the assertion would overwrite the sentinel.
+		}
 
-		const u16 new_capacity = m_capacity <= (USHRT_MAX / 2) ? (m_capacity * 2) : USHRT_MAX;
+		const u16 capacity = m_capacity <= USHRT_MAX / 2 ? static_cast<u16>(m_capacity * 2) : USHRT_MAX;
+		Element<T>* buffer = static_cast<Element<T>*>(_aligned_malloc(capacity * sizeof(Element<T>), 64));
+		if (!buffer)
+		{
+			pxFailRel("Failed to grow GS list.");
+			std::abort();
+		}
 
-		Element<T>* new_buffer = (Element<T>*)_aligned_malloc(new_capacity * sizeof(Element<T>) + (new_capacity - 1) * sizeof(u16), 64);
-		u16* new_free_indexes_stack = (u16*)&new_buffer[new_capacity];
-
-		memcpy(new_buffer, m_buffer, m_capacity * sizeof(Element<T>));
-		memcpy(new_free_indexes_stack, m_free_indexes_stack, (m_capacity - 1) * sizeof(u16));
-
-		_aligned_free(m_buffer);
-
-		m_buffer = new_buffer;
-		m_free_indexes_stack = new_free_indexes_stack;
-
-		// Initialize the additional space in the stack
-		for (u16 i = m_capacity - 1; i < new_capacity - 1; i++)
-			m_free_indexes_stack[i] = i + 1;
-
-		m_capacity = new_capacity;
+		// Grow is reached only with no free elements. Preserve all indices.
+		std::memcpy(buffer, m_buffer, m_capacity * sizeof(Element<T>));
+		ReleaseBuffer();
+		m_buffer = buffer;
+		m_capacity = capacity;
 	}
 };
 
+
+// The occupancy bits keep invalidation from fetching a list header for
+// every empty VRAM page. Removal can clear several bits during a walk.
+template <class T, size_t Pages>
+class FastListPageMap
+{
+	static_assert(Pages % 64 == 0);
+	std::array<u64, Pages / 64> m_active{};
+	std::array<FastList<T>, Pages> m_lists;
+
+public:
+	FastList<T>& operator[](u32 page) { return m_lists[page]; }
+
+	bool Occupied(u32 page) const
+	{
+		return (m_active[page / 64] & (u64{1} << (page % 64))) != 0;
+	}
+
+	// Visitors can remove textures but never insert them. A bit cleared
+	// during a visit can at worst produce a visit to an empty list.
+	template <typename Fn>
+	void VisitRange(u32 first, u32 count, Fn&& visit) const
+	{
+		if (count == 1)
+		{
+			const u32 page = first % Pages;
+			if (Occupied(page))
+			{
+				visit(page);
+			}
+			return;
+		}
+		while (count)
+		{
+			const u32 page = first % Pages;
+			const u32 span = std::min(count, 64u - page % 64);
+			u64 active = (m_active[page / 64] >> (page % 64)) & (~u64{0} >> (64 - span));
+			while (active)
+			{
+				visit(page + static_cast<u32>(std::countr_zero(active)));
+				active &= active - 1;
+			}
+			first += span;
+			count -= span;
+		}
+	}
+
+	u16 Insert(u32 page, T value)
+	{
+		const u16 index = m_lists[page].InsertFront(value);
+		m_active[page / 64] |= u64{1} << (page % 64);
+		return index;
+	}
+
+	void Erase(u32 page, u16 index)
+	{
+		m_lists[page].EraseIndex(index);
+		if (m_lists[page].empty())
+		{
+			m_active[page / 64] &= ~(u64{1} << (page % 64));
+		}
+	}
+
+	void Clear()
+	{
+		m_active.fill(0);
+		for (FastList<T>& list : m_lists)
+		{
+			list.clear();
+		}
+	}
+};
+
+// A texture's page traversal order stays fixed from insertion to eviction.
+// Keep the handles in that order instead of reserving one per VRAM page.
+class FastListPageLinks
+{
+	std::array<u16, 32> m_inline;
+	std::unique_ptr<u16[]> m_large;
+
+public:
+	template <typename Pages, typename Map, typename Texture>
+	void Insert(const Pages& pages, Map& map, Texture* texture)
+	{
+		const u32 capacity = pages.maxPageCount();
+		if (capacity > m_inline.size())
+		{
+			m_large = std::make_unique_for_overwrite<u16[]>(capacity);
+		}
+		u16* const handles = m_large ? m_large.get() : m_inline.data();
+		u32 i = 0;
+		pages.loopPages([&](u32 page) {
+			pxAssert(i < capacity);
+			handles[i++] = map.Insert(page, texture);
+		});
+	}
+
+	template <typename Pages, typename Map>
+	void Erase(const Pages& pages, Map& map) const
+	{
+		const u16* const handles = m_large ? m_large.get() : m_inline.data();
+		u32 i = 0;
+		pages.loopPages([&](u32 page) {
+			map.Erase(page, handles[i++]);
+		});
+	}
+};
 
 template <class T>
 // This iterator is const_iterator

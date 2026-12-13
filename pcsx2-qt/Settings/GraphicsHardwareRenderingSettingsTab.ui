@@ -253,6 +253,16 @@
         </property>
        </widget>
       </item>
+      <item row="4" column="0" colspan="2">
+       <widget class="QCheckBox" name="earlyReadbackSubmit">
+        <property name="text">
+         <string>Early Vulkan Submission (Experimental)</string>
+        </property>
+        <property name="toolTip">
+         <string>Start GPU work earlier when the game repeatedly reads graphics memory. This can reduce frame time but increase EE time.</string>
+        </property>
+       </widget>
+      </item>
       <item row="3" column="0" colspan="2">
        <widget class="QCheckBox" name="directDisplayField">
         <property name="text">
@@ -297,6 +307,7 @@
   <tabstop>rovBarriersVK</tabstop>
   <tabstop>adaptiveTextureCache</tabstop>
   <tabstop>directDisplayField</tabstop>
+  <tabstop>earlyReadbackSubmit</tabstop>
  </tabstops>
  <resources/>
  <connections/>

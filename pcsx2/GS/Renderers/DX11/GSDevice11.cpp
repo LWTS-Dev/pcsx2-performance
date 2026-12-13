@@ -1957,36 +1957,21 @@ void GSDevice11::DrawMultiStretchRects(const MultiStretchRect* rects, u32 num_re
 	IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
 	VSSetShader(m_convert.vs.get(), nullptr);
-	PSSetShader(GetConvertShader(shader), nullptr);
 
 	OMSetDepthStencilState(dTex->IsRenderTarget() ? m_convert.dss.get() : m_convert.dss_write.get(), 0);
 	OMSetRenderTargets(dTex->IsRenderTarget() ? dTex : nullptr, nullptr, dTex->IsDepthStencil() ? dTex : nullptr);
 
 	const GSVector2 ds(static_cast<float>(dTex->GetWidth()), static_cast<float>(dTex->GetHeight()));
-	GSTexture* last_tex = rects[0].src;
-	Filter last_filter = rects[0].filter;
-	u8 last_wmask = rects[0].wmask.wrgba;
-
-	u32 first = 0;
-	u32 count = 1;
-
-	for (u32 i = 1; i < num_rects; i++)
+	for (u32 first = 0; first < num_rects;)
 	{
-		if (rects[i].src == last_tex && rects[i].filter == last_filter && rects[i].wmask.wrgba == last_wmask)
+		const u32 count = StretchBatchLength(rects + first, num_rects - first);
+		if (!first || (shader.SupportsBilinear() && rects[first].filter != rects[first - 1].filter))
 		{
-			count++;
-			continue;
+			PSSetShader(GetConvertShader(shader.SetFilter(rects[first].filter)), nullptr);
 		}
-
 		DoMultiStretchRects(rects + first, count, ds);
-		last_tex = rects[i].src;
-		last_filter = rects[i].filter;
-		last_wmask = rects[i].wmask.wrgba;
 		first += count;
-		count = 1;
 	}
-
-	DoMultiStretchRects(rects + first, count, ds);
 }
 
 void GSDevice11::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, const GSVector2& ds)
@@ -1997,7 +1982,7 @@ void GSDevice11::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rect
 	const u32 vertex_reserve_size = num_rects * 4;
 	const u32 index_reserve_size = num_rects * 6;
 	GSVertexPT1* verts = static_cast<GSVertexPT1*>(IAMapVertexBuffer(sizeof(GSVertexPT1), vertex_reserve_size));
-	u16* idx = IAMapIndexBuffer(index_reserve_size);
+	u16* idx = num_rects > 1 ? IAMapIndexBuffer(index_reserve_size) : nullptr;
 	u32 icount = 0;
 	u32 vcount = 0;
 	for (u32 i = 0; i < num_rects; i++)
@@ -2019,6 +2004,10 @@ void GSDevice11::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rect
 		verts[vcount++] = {GSVector4(left, bottom, 0.5f, 1.0f), GSVector2(sRect.x, sRect.w)};
 		verts[vcount++] = {GSVector4(right, bottom, 0.5f, 1.0f), GSVector2(sRect.z, sRect.w)};
 
+		if (num_rects == 1)
+		{
+			break;
+		}
 		if (i > 0)
 		{
 			idx[icount++] = vstart;
@@ -2032,8 +2021,11 @@ void GSDevice11::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rect
 	};
 
 	IAUnmapVertexBuffer(sizeof(GSVertexPT1), vcount);
-	IAUnmapIndexBuffer(icount);
-	IASetIndexBuffer(m_ib.get());
+	if (icount)
+	{
+		IAUnmapIndexBuffer(icount);
+		IASetIndexBuffer(m_ib.get());
+	}
 
 	CommitClear(rects[0].src);
 	PSSetShaderResource(TEXTURE_TEXTURE, rects[0].src);
@@ -2041,7 +2033,14 @@ void GSDevice11::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rect
 
 	OMSetBlendState(m_convert.bs[rects[0].wmask.wrgba].get(), 0.0f);
 
-	DrawIndexedPrimitive();
+	if (num_rects == 1)
+	{
+		DrawPrimitive();
+	}
+	else
+	{
+		DrawIndexedPrimitive();
+	}
 }
 
 void GSDevice11::DoMerge(GSTexture* sTex[3], GSVector4* sRect, GSTexture* dTex, GSVector4* dRect, const GSRegPMODE& PMODE, const GSRegEXTBUF& EXTBUF, u32 c, const Filter filter)

@@ -12,7 +12,9 @@
 #include "GS/Renderers/Common/GSVertex.h"
 #include "GS/GSAlignedClass.h"
 #include "GS/GSExtra.h"
+#include <algorithm>
 #include <array>
+#include <unordered_map>
 #include <span>
 
 enum class Filter
@@ -1488,6 +1490,62 @@ public:
 	// clang-format on
 
 protected:
+	// Repeated draws and alternating passes often reuse one of two pipelines.
+	// Nodes remain stable on rehash. Clear the shortcuts before erasing them.
+	template <typename Key, typename Pipeline, typename Hash>
+	class DrawPipelineCache
+	{
+		using Map = std::unordered_map<Key, Pipeline, Hash>;
+		using Entry = typename Map::value_type;
+		Map m_entries;
+		const Entry* m_last = nullptr;
+		const Entry* m_previous = nullptr;
+
+	public:
+		DrawPipelineCache() = default;
+		DrawPipelineCache(const DrawPipelineCache&) = delete;
+		DrawPipelineCache& operator=(const DrawPipelineCache&) = delete;
+
+		template <typename Create>
+		const Pipeline& Lookup(const Key& key, Create create)
+		{
+			if (m_last && m_last->first == key)
+			{
+				return m_last->second;
+			}
+			const Entry* entry = m_previous;
+			if (!entry || entry->first != key)
+			{
+				typename Map::iterator it = m_entries.find(key);
+				if (it == m_entries.end())
+				{
+					it = m_entries.emplace(key, create()).first;
+				}
+				entry = &*it;
+			}
+			m_previous = m_last;
+			m_last = entry;
+			return entry->second;
+		}
+
+		void Clear()
+		{
+			m_last = nullptr;
+			m_previous = nullptr;
+			m_entries.clear();
+		}
+
+		template <typename Release>
+		void Clear(Release release)
+		{
+			for (const Entry& entry : m_entries)
+			{
+				release(entry.second);
+			}
+			Clear();
+		}
+	};
+
 	std::string m_name = "Unknown";
 	FeatureSupport m_features;
 	u32 m_max_texture_size = 0;
@@ -1517,7 +1575,22 @@ protected:
 	static constexpr u32 MAX_POOLED_TEXTURES = 300;
 	static constexpr u32 MAX_TEXTURE_AGE = 10;
 	static constexpr u32 NUM_CAS_CONSTANTS = 12; // 8 plus src offset x/y, 16 byte alignment
-	static constexpr u32 EXPAND_BUFFER_SIZE = sizeof(u16) * 16383 * 6;
+	// Four vertices per quad. Leave 0xffff unused for strip restart.
+	static constexpr u32 MAX_STRETCH_RECTS = 0xffffu / 4;
+	static constexpr u32 EXPAND_BUFFER_SIZE = sizeof(u16) * MAX_STRETCH_RECTS * 6;
+
+	static u32 StretchBatchLength(const MultiStretchRect* rects, u32 remaining)
+	{
+		pxAssert(remaining > 0);
+		const u32 limit = std::min(remaining, MAX_STRETCH_RECTS);
+		u32 count = 1;
+		while (count < limit && rects[count].src == rects[0].src &&
+			   rects[count].filter == rects[0].filter && rects[count].wmask.wrgba == rects[0].wmask.wrgba)
+		{
+			++count;
+		}
+		return count;
+	}
 
 	WindowInfo m_window_info;
 	GSVSyncMode m_vsync_mode = GSVSyncMode::Disabled;

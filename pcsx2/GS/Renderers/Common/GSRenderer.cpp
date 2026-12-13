@@ -81,17 +81,44 @@ void GSRenderer::UpdateRenderFixes()
 {
 }
 
+static GSVector2i GetFeedbackSize(const GSPrivRegSet& regs)
+{
+	// FBIN is two bits, but only the two display circuits are addressable.
+	const u32 index = regs.EXTBUF.FBIN;
+	if (index >= 2)
+	{
+		return GSVector2i(0, 0);
+	}
+	const GSRegDISPLAY& display = regs.DISP[index].DISPLAY;
+	const GSRegEXTDATA& data = regs.EXTDATA;
+	// During a mode switch the sampling and magnification registers may
+	// be updated on different writes. Never divide by a nonpositive step.
+	if (data.SMPH < display.MAGH || data.SMPV < display.MAGV)
+	{
+		return GSVector2i(0, 0);
+	}
+
+	const u32 width = (data.WW + 1u) / (data.SMPH - display.MAGH + 1u);
+	const u32 bottom = ((data.WH + 1u) * (2u - regs.EXTBUF.WFFMD)) / (data.SMPV - display.MAGV + 1u);
+	const u32 height = bottom > regs.EXTBUF.WDY ? bottom - regs.EXTBUF.WDY : 0u;
+	return GSVector2i(static_cast<int>(width), static_cast<int>(height));
+}
+
 bool GSRenderer::Merge(int field)
 {
 	GSVector2i fs(0, 0);
 	GSTexture* tex[3] = {nullptr, nullptr, nullptr};
 	float tex_scale[3] = {0.0f, 0.0f, 0.0f};
 	int y_offset[3] = {0, 0, 0};
-	const bool feedback_merge = m_regs->EXTWRITE.WRITE == 1;
+	const GSVector2i feedback_size = m_regs->EXTWRITE.WRITE ? GetFeedbackSize(*m_regs) : GSVector2i(0, 0);
+	const bool feedback_merge = feedback_size.x > 0 && feedback_size.y > 0;
 
 	// Need to do this here, if the user has Anti-Blur enabled, these offsets can get wiped out/changed.
-	const bool game_deinterlacing = (PCRTCDisplays.PCRTCDisplays[0].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[0].framebufferOffsets.y) !=
-	                                (PCRTCDisplays.PCRTCDisplays[1].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[1].framebufferOffsets.y);
+	const bool deinterlace = isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off;
+	const bool automatic = deinterlace && GSConfig.InterlaceMode == GSInterlaceMode::Automatic;
+	const bool game_deinterlacing = automatic &&
+		((PCRTCDisplays.PCRTCDisplays[0].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[0].framebufferOffsets.y) !=
+			(PCRTCDisplays.PCRTCDisplays[1].prevFramebufferOffsets.y != PCRTCDisplays.PCRTCDisplays[1].framebufferOffsets.y));
 
 	// Only need to check the right/bottom on software renderer, hardware always gets the full texture then cuts a bit out later.
 	if (PCRTCDisplays.FrameRectMatch() && !PCRTCDisplays.FrameWrap() && !feedback_merge)
@@ -158,13 +185,15 @@ bool GSRenderer::Merge(int field)
 	GSVector4 dst[3] = {};
 
 	// Use offset for bob deinterlacing always, extra offset added later for FFMD mode.
-	const bool scanmask_frame = m_scanmask_used && abs(PCRTCDisplays.PCRTCDisplays[0].displayRect.y - PCRTCDisplays.PCRTCDisplays[1].displayRect.y) != 1;
+	const bool scanmask_frame = automatic && m_scanmask_used &&
+		abs(PCRTCDisplays.PCRTCDisplays[0].displayRect.y - PCRTCDisplays.PCRTCDisplays[1].displayRect.y) != 1;
 	int field2 = 0;
 	int mode = 3; // If the game is manually deinterlacing then we need to bob (if we want to get away with no deinterlacing).
-	bool is_bob = GSConfig.InterlaceMode == GSInterlaceMode::BobTFF || GSConfig.InterlaceMode == GSInterlaceMode::BobBFF;
+	const bool is_bob = GSConfig.InterlaceMode == GSInterlaceMode::BobTFF || GSConfig.InterlaceMode == GSInterlaceMode::BobBFF;
+	const bool offset_fields = deinterlace && m_regs->SMODE2.FFMD && !is_bob && !GSConfig.DisableInterlaceOffset;
 
 	// FFMD (half frames) requires blend deinterlacing, so automatically use that. Same when SCANMSK is used but not blended in the merge circuit (Alpine Racer 3).
-	if (GSConfig.InterlaceMode != GSInterlaceMode::Automatic || (!game_deinterlacing && !m_regs->SMODE2.FFMD && !scanmask_frame))
+	if (deinterlace && (!automatic || (!game_deinterlacing && !m_regs->SMODE2.FFMD && !scanmask_frame)))
 	{
 		field2 = ((static_cast<int>(GSConfig.InterlaceMode) - 2) & 1);
 		mode = ((static_cast<int>(GSConfig.InterlaceMode) - 2) >> 1);
@@ -188,7 +217,7 @@ bool GSRenderer::Merge(int field)
 		src_gs_read[i] = ((GSVector4(curCircuit.framebufferRect) + GSVector4(0, y_offset[i], 0, y_offset[i])) * scale) / GSVector4(tex[i]->GetSize()).xyxy();
 
 		float interlace_offset = 0.0f;
-		if (isReallyInterlaced() && m_regs->SMODE2.FFMD && !is_bob && !GSConfig.DisableInterlaceOffset && GSConfig.InterlaceMode != GSInterlaceMode::Off)
+		if (offset_fields)
 		{
 			interlace_offset = (scale.y) * static_cast<float>(field ^ field2);
 		}
@@ -211,18 +240,42 @@ bool GSRenderer::Merge(int field)
 
 	if (feedback_merge && tex[2])
 	{
-		const GSVector4 scale = GSVector4(tex_scale[2]);
-		GSVector4i feedback_rect;
-
-		feedback_rect.left = m_regs->EXTBUF.WDX;
-		feedback_rect.right = feedback_rect.left + ((m_regs->EXTDATA.WW + 1) / ((m_regs->EXTDATA.SMPH - m_regs->DISP[m_regs->EXTBUF.FBIN].DISPLAY.MAGH) + 1));
-		feedback_rect.top = m_regs->EXTBUF.WDY;
-		feedback_rect.bottom = ((m_regs->EXTDATA.WH + 1) * (2 - m_regs->EXTBUF.WFFMD)) / ((m_regs->EXTDATA.SMPV - m_regs->DISP[m_regs->EXTBUF.FBIN].DISPLAY.MAGV) + 1);
-
-		dst[2] = GSVector4(scale * GSVector4(feedback_rect.rsize()));
+		const GSVector4i rect(0, 0, feedback_size.x, feedback_size.y);
+		dst[2] = GSVector4(tex_scale[2]) * GSVector4(rect);
 	}
 
 	const GSVector2i resolution = PCRTCDisplays.GetResolution();
+
+	// A 480p boot patch can leave a complete PAL frame in PAL dot coordinates.
+	// Fit the full source without cropping it or altering the framebuffer read.
+	if (!feedback_merge && !m_scanmask_used && m_regs->SMODE2.INT && !m_regs->SMODE2.FFMD &&
+		m_regs->SYNCV.VDP == 480 && GetVideoMode() == GSVideoMode::SDTV_480P)
+	{
+		const auto is_pal_frame = [](const GSRegDISPLAY& display) {
+			return display.DH == 511 && display.MAGV == 0 && display.DW >= 2555 && display.DW <= 2559 &&
+			       display.DX >= 640 && display.DX <= 700;
+		};
+		const GSRegDISPLAY& first = m_regs->DISP[0].DISPLAY;
+		const GSRegDISPLAY& second = m_regs->DISP[1].DISPLAY;
+		const bool single = m_regs->PMODE.EN1 != m_regs->PMODE.EN2;
+		const bool duplicate = PCRTCDisplays.FrameRectMatch() && GSConfig.PCRTCAntiBlur &&
+		                       abs(static_cast<int>(first.DY) - static_cast<int>(second.DY)) <= 1 &&
+		                       abs(static_cast<int>(first.DX) - static_cast<int>(second.DX)) <= 2 &&
+		                       (PCRTCDisplays.PCRTCDisplays[0].framebufferRect == PCRTCDisplays.PCRTCDisplays[1].framebufferRect).alltrue();
+		if ((single || duplicate) && (!m_regs->PMODE.EN1 || is_pal_frame(first)) && (!m_regs->PMODE.EN2 || is_pal_frame(second)))
+		{
+			const GSVector4 frame = GSVector4(0.0f, 0.0f, static_cast<float>(resolution.x), static_cast<float>(resolution.y)) *
+			                        GSVector4(GetUpscaleMultiplier());
+			if (tex[0])
+			{
+				dst[0] = frame;
+			}
+			if (tex[1])
+			{
+				dst[1] = frame;
+			}
+		}
+	}
 	fs = GSVector2i(static_cast<int>(static_cast<float>(resolution.x) * GetUpscaleMultiplier()),
 		static_cast<int>(static_cast<float>(resolution.y) * GetUpscaleMultiplier()));
 
@@ -239,12 +292,16 @@ bool GSRenderer::Merge(int field)
 
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
 	std::optional<GSDevice::InterlaceOptions> interlace;
-	if ((tex[0] || tex[1]) && isReallyInterlaced() && GSConfig.InterlaceMode != GSInterlaceMode::Off)
+	if (deinterlace && (tex[0] || tex[1]))
 	{
 		const float offset = is_bob ? (tex[1] ? tex_scale[1] : tex_scale[0]) : 0.0f;
 		interlace = GSDevice::InterlaceOptions{field ^ field2, mode, offset, resolution.y};
 	}
 	g_gs_device->Merge(tex, src_gs_read, dst, fs, m_regs->PMODE, m_regs->EXTBUF, c, interlace);
+	if (!g_gs_device->GetCurrent())
+	{
+		return false;
+	}
 
 	if (GSConfig.ShadeBoost)
 	{
@@ -775,11 +832,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 
 		if (!m_dump && m_dump_frames > 0)
 		{
-			if (GSConfig.UserHacks_ReadTCOnClose)
-			{
-				ReadbackTextureCache();
-			}
-
+			// Freeze handles optional target readback after flushing pending draws.
 			freezeData fd = {0, nullptr};
 			Freeze(&fd, true);
 			fd.data = new u8[fd.size];

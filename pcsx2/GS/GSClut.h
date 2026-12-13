@@ -112,10 +112,10 @@ public:
 	}
 	void Reset();
 	bool InvalidateRange(u32 start_block, u32 end_block, bool is_draw = false);
-	u8 IsInvalid();
+	u8 IsInvalid() const { return m_write.dirty; }
 	void ClearDrawInvalidity();
-	u32 GetCLUTCBP();
-	u32 GetCLUTCPSM();
+	u32 GetCLUTCBP() const { return m_write.TEX0.CBP; }
+	u32 GetCLUTCPSM() const { return m_write.TEX0.CPSM; }
 	void SetNextCLUTTEX0(u64 CBP);
 	bool CanLoadCLUT(const GIFRegTEX0& TEX0, const bool update_CBP = false);
 	bool WriteTest(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLUT);

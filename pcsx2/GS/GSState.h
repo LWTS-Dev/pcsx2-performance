@@ -33,6 +33,7 @@ private:
 	GIFPackedRegHandler m_fpGIFPackedRegHandlerXYZ[8][4] = {};
 
 	void CheckFlushes();
+	bool TransferVertexRows(const GIFPath& path, const GIFPackedReg* vertex, u32 rows);
 
 	void GIFPackedRegHandlerNull(const GIFPackedReg* RESTRICT r);
 	void GIFPackedRegHandlerRGBA(const GIFPackedReg* RESTRICT r);
@@ -212,7 +213,7 @@ protected:
 	template <u32 prim>
 	void HandleAutoFlush();
 	bool EarlyDetectShuffle(u32 prim);
-	void CheckCLUTValidity(u32 prim);
+	void CheckCLUTValidity();
 	bool CheckOverlapVerts(u32 n);
 
 	template <u32 prim, bool auto_flush>
@@ -553,6 +554,7 @@ public:
 	virtual void Draw() = 0;
 	virtual void PurgeTextureCache(bool sources, bool targets, bool hash_cache);
 	virtual void ReadbackTextureCache();
+	virtual void CopySnapshotVRAM(u8* destination);
 	virtual void InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) {}
 	virtual void InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) {}
 
@@ -560,17 +562,20 @@ public:
 
 	GSVector4i GetTEX0Rect(const GSDrawingContext& prev_ctx);
 	void CheckWriteOverlap(bool req_write, bool req_read);
+	void RecordUpload(const GIFRegBITBLTBUF& blit, const GSVector4i& rect, EEGS_TransferType type);
 	void Write(const u8* mem, int len);
 	void Read(u8* mem, int len);
-	void InitReadFIFO(u8* mem, int len);
+	void ReadFifoImage(u8* destination);
+	int PendingFifoBytes() const;
+	bool RestoreFifo(const u8* tail, size_t available);
 
 	void SoftReset(u32 mask);
 	void WriteCSR(u32 csr) { m_regs->CSR.U32[1] = csr; }
 	void ReadFIFO(u8* mem, int size);
-	void ReadLocalMemoryUnsync(u8* mem, int qwc, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG);
+	void ReadLocalMemoryUnsync(u8* mem, u32 qwc, u32 remaining_qwc, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG);
 	template <int index>
 	void Transfer(const u8* mem, u32 size);
-	int Freeze(freezeData* fd, bool sizeonly);
+	int Freeze(freezeData* fd, bool sizeonly, bool snapshot = false);
 	int Defrost(const freezeData* fd);
 
 	u8* GetRegsMem() const { return reinterpret_cast<u8*>(m_regs); }

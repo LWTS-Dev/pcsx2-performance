@@ -2121,18 +2121,15 @@ void GSDevice12::FilteredDownsampleTexture(GSTexture* sTex, GSTexture* dTex, u32
 void GSDevice12::DrawMultiStretchRects(
 	const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader)
 {
-	GSTexture* last_tex = rects[0].src;
-	Filter last_filter = rects[0].filter;
-	u8 last_wmask = rects[0].wmask.wrgba;
-
-	u32 first = 0;
-	u32 count = 1;
-
 	// Make sure all textures are in shader read only layout, so we don't need to break
 	// the render pass to transition.
 	for (u32 i = 0; i < num_rects; i++)
 	{
 		GSTexture12* const stex = static_cast<GSTexture12*>(rects[i].src);
+		if (i && stex == rects[i - 1].src)
+		{
+			continue;
+		}
 		stex->CommitClear();
 		if (stex->GetResourceState() != GSTexture12::ResourceState::PixelShaderResource)
 		{
@@ -2141,28 +2138,38 @@ void GSDevice12::DrawMultiStretchRects(
 		}
 	}
 
-	for (u32 i = 1; i < num_rects; i++)
+	for (u32 first = 0; first < num_rects;)
 	{
-		if (rects[i].src == last_tex && rects[i].filter == last_filter && rects[i].wmask.wrgba == last_wmask)
-		{
-			count++;
-			continue;
-		}
-
-		DoMultiStretchRects(rects + first, count, static_cast<GSTexture12*>(dTex), shader);
-		last_tex = rects[i].src;
-		last_filter = rects[i].filter;
-		last_wmask = rects[i].wmask.wrgba;
+		const u32 count = StretchBatchLength(rects + first, num_rects - first);
+		DoMultiStretchRects(rects + first, count, static_cast<GSTexture12*>(dTex), shader.SetFilter(rects[first].filter));
 		first += count;
-		count = 1;
 	}
-
-	DoMultiStretchRects(rects + first, count, static_cast<GSTexture12*>(dTex), shader);
 }
 
 void GSDevice12::DoMultiStretchRects(
 	const MultiStretchRect* rects, u32 num_rects, GSTexture12* dTex, ShaderConvertSelector shader)
 {
+	const auto prepare = [this, dTex, rects, shader]() {
+		const GSVector4i rc(dTex->GetRect());
+		OMSetRenderTargets(dTex->IsRenderTarget() ? dTex : nullptr, nullptr, dTex->IsDepthStencil() ? dTex : nullptr, rc);
+		if (!InRenderPass())
+		{
+			BeginRenderPassForStretchRect(dTex, rc, rc, false);
+		}
+		SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+		SetUtilityTexture(rects[0].src, rects[0].filter == Biln ? m_linear_sampler_cpu : m_point_sampler_cpu);
+
+		SetPipeline(GetConvertPipeline(shader.SetMask(rects[0].wmask.wrgba)));
+	};
+	if (num_rects == 1)
+	{
+		// Keep the full target scissor, including fractional destination
+		// edges. One strip needs no indices or degenerate triangles.
+		prepare();
+		DrawStretchRect(rects->src_rect, rects->dst_rect, dTex->GetSize());
+		return;
+	}
+
 	g_perfmon.Put(GSPerfMon::TextureCopies, 1);
 
 	// Set up vertices first.
@@ -2226,18 +2233,8 @@ void GSDevice12::DoMultiStretchRects(
 	SetVertexBuffer(m_vertex_stream_buffer.GetGPUPointer(), m_vertex_stream_buffer.GetSize(), sizeof(GSVertexPT1));
 	SetIndexBuffer(m_index_stream_buffer.GetGPUPointer(), m_index_stream_buffer.GetSize(), DXGI_FORMAT_R16_UINT);
 
-	// Even though we're batching, a cmdbuffer submit could've messed this up.
-	const GSVector4i rc(dTex->GetRect());
-	OMSetRenderTargets(dTex->IsRenderTarget() ? dTex : nullptr, nullptr, dTex->IsDepthStencil() ? dTex : nullptr, rc);
-	if (!InRenderPass())
-	{
-		BeginRenderPassForStretchRect(dTex, rc, rc, false);
-	}
-	SetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-	SetUtilityTexture(rects[0].src, rects[0].filter == Biln ? m_linear_sampler_cpu : m_point_sampler_cpu);
-
-	SetPipeline(GetConvertPipeline(shader.SetMask(rects[0].wmask.wrgba)));
-
+	// Reserving stream space may have submitted the command buffer.
+	prepare();
 	if (ApplyUtilityState())
 	{
 		DrawIndexedPrimitive();
@@ -3449,7 +3446,7 @@ void GSDevice12::DestroyResources()
 	m_cas_upscale_pipeline.reset();
 	m_cas_root_signature.reset();
 
-	m_tfx_pipelines.clear();
+	m_tfx_pipelines.Clear();
 	m_tfx_pixel_shaders.clear();
 	m_tfx_vertex_shaders.clear();
 	m_interlace = {};
@@ -3751,15 +3748,7 @@ GSDevice12::ComPtr<ID3D12PipelineState> GSDevice12::CreateTFXPipeline(const Pipe
 
 const ID3D12PipelineState* GSDevice12::GetTFXPipeline(const PipelineSelector& p)
 {
-	auto it = m_tfx_pipelines.find(p);
-	if (it != m_tfx_pipelines.end())
-	{
-		return it->second.get();
-	}
-
-	ComPtr<ID3D12PipelineState> pipeline(CreateTFXPipeline(p));
-	it = m_tfx_pipelines.emplace(p, std::move(pipeline)).first;
-	return it->second.get();
+	return m_tfx_pipelines.Lookup(p, [this, &p]() { return CreateTFXPipeline(p); }).get();
 }
 
 bool GSDevice12::BindDrawPipeline(const PipelineSelector& p)
@@ -4600,13 +4589,16 @@ bool GSDevice12::ApplyTFXState(bool already_execed)
 
 bool GSDevice12::ApplyUtilityState(bool already_execed)
 {
-	if (m_current_root_signature == RootSignature::Utility && m_dirty_flags == 0)
+	// Switching root signatures invalidates both descriptor tables below.
+	// Consume their dirty bits on utility draws, leaving TFX-only work pending.
+	constexpr u32 relevant = DIRTY_UTILITY_STATE | DIRTY_FLAG_TEXTURES_DESCRIPTOR_TABLE | DIRTY_FLAG_SAMPLERS_DESCRIPTOR_TABLE;
+	if (m_current_root_signature == RootSignature::Utility && !(m_dirty_flags & relevant))
 	{
 		return true;
 	}
 
 	u32 flags = m_dirty_flags;
-	m_dirty_flags &= ~DIRTY_UTILITY_STATE;
+	m_dirty_flags &= ~relevant;
 
 	ID3D12GraphicsCommandList* cmdlist = GetCommandList().list4.get();
 

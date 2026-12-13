@@ -1788,6 +1788,8 @@ void GSDeviceMTL::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture
 
 void GSDeviceMTL::DrawMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader)
 { @autoreleasepool {
+	if (num_rects == 0)
+		return;
 	BeginStretchRect(@"MultiStretchRect", dTex, MTLLoadActionLoad);
 
 	id<MTLRenderPipelineState> pipeline = nullptr;
@@ -1808,7 +1810,7 @@ void GSDeviceMTL::DrawMultiStretchRects(const MultiStretchRect* rects, u32 num_r
 		const u32 end = i * 4;
 		const u32 vertex_count = end - start;
 		const u32 index_count = vertex_count + (vertex_count >> 1); // 6 indices per 4 vertices
-		id<MTLRenderPipelineState> new_pipeline = GetConvertPipeline(shader.SetMask(wmask));
+		id<MTLRenderPipelineState> new_pipeline = GetConvertPipeline(shader.SetMask(wmask).SetFilter(filter));
 		if (new_pipeline != pipeline)
 		{
 			pipeline = new_pipeline;
@@ -1831,7 +1833,7 @@ void GSDeviceMTL::DrawMultiStretchRects(const MultiStretchRect* rects, u32 num_r
 	for (u32 i = 0; i < num_rects; i++)
 	{
 		const MultiStretchRect& rect = rects[i];
-		if (rect.src != sTex || rect.filter != filter || rect.wmask.wrgba != wmask)
+		if (i * 4 - start == MAX_STRETCH_RECTS * 4 || rect.src != sTex || rect.filter != filter || rect.wmask.wrgba != wmask)
 		{
 			flush(i);
 			sTex = rect.src;

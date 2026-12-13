@@ -270,8 +270,9 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 		g_gs_device->ClearCurrent();
 		g_gs_device->PurgePool();
 	}
-	else if (GSConfig.UserHacks_ReadTCOnClose)
+	else if (!recreate_renderer && GSConfig.UserHacks_ReadTCOnClose)
 	{
+		// Renderer recreation already reads back in Freeze().
 		g_gs_renderer->ReadbackTextureCache();
 	}
 
@@ -446,11 +447,10 @@ void GSInitAndReadFIFO(u8* mem, u32 size)
 
 	const int read_quadwords = static_cast<int>(size);
 	GL_PERF("Init and read FIFO %u qwc", size);
-	g_gs_renderer->InitReadFIFO(mem, read_quadwords);
 	g_gs_renderer->ReadFIFO(mem, read_quadwords);
 }
 
-void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG)
+void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u32 remaining_qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG)
 {
 	if (qwc > maximum_fifo_read_quadwords)
 	{
@@ -458,8 +458,7 @@ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 T
 		return;
 	}
 
-	const int read_quadwords = static_cast<int>(qwc);
-	g_gs_renderer->ReadLocalMemoryUnsync(mem, read_quadwords, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG});
+	g_gs_renderer->ReadLocalMemoryUnsync(mem, qwc, remaining_qwc, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG});
 }
 
 void GSgifTransfer(const u8* mem, u32 size)
@@ -503,7 +502,7 @@ int GSfreeze(FreezeAction mode, freezeData* data)
 {
 	if (mode == FreezeAction::Save)
 	{
-		return g_gs_renderer->Freeze(data, false);
+		return g_gs_renderer->Freeze(data, false, true);
 	}
 	else if (mode == FreezeAction::Size)
 	{
@@ -760,6 +759,37 @@ GSVideoMode GSgetDisplayMode()
 	GSRenderer* gs = g_gs_renderer.get();
 
 	return gs->GetVideoMode();
+}
+
+const char* GSget480pScanoutLabel()
+{
+	if (!g_gs_renderer || !g_gs_renderer->m_regs)
+	{
+		return nullptr;
+	}
+
+	const GSPrivRegSet& regs = *g_gs_renderer->m_regs;
+	if (!regs.Has480pTiming())
+	{
+		return nullptr;
+	}
+	if (regs.SMODE2.INT)
+	{
+		return "480p timing (INT set)";
+	}
+	if (!regs.Has480pScanout())
+	{
+		return "480p timing (blank)";
+	}
+	if (regs.HasFullHeight480pScanout())
+	{
+		return "480p (480 source rows)";
+	}
+	if ((regs.PMODE.EN1 && regs.DISP[0].DISPLAY.MAGV) || (regs.PMODE.EN2 && regs.DISP[1].DISPLAY.MAGV))
+	{
+		return "480p (repeated rows)";
+	}
+	return "480p (non-480 source)";
 }
 
 void GSgetInternalResolution(int* width, int* height)
@@ -1342,84 +1372,59 @@ void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
 
 std::pair<u8, u8> GSGetRGBA8AlphaMinMax(const void* data, u32 width, u32 height, u32 stride)
 {
-	constexpr u32 pixels_per_vector = static_cast<u32>(sizeof(GSVector4i) / sizeof(u32));
-	constexpr u32 alpha_shift = 24;
-	GSVector4i minc = GSVector4i::xffffffff();
-	GSVector4i maxc = GSVector4i::zero();
-
-	const u8* ptr = static_cast<const u8*>(data);
-	if ((width % pixels_per_vector) == 0)
+	const u8* const pixels = static_cast<const u8*>(data);
+	constexpr size_t lanes = sizeof(GSVector4i) / sizeof(u32);
+	if (width < lanes)
 	{
-		for (u32 r = 0; r < height; r++)
+		u8 low = 255;
+		u8 high = 0;
+		for (u32 y = 0; y < height; ++y)
 		{
-			const u8* rptr = ptr;
-			for (u32 c = 0; c < width; c += pixels_per_vector)
+			for (u32 x = 0; x < width; ++x)
 			{
-				const GSVector4i v = GSVector4i::load<false>(rptr);
-				rptr += sizeof(GSVector4i);
-				minc = minc.min_u32(v);
-				maxc = maxc.max_u32(v);
+				const u8 alpha = pixels[static_cast<size_t>(y) * stride + x * sizeof(u32) + 3];
+				low = std::min(low, alpha);
+				high = std::max(high, alpha);
 			}
-
-			ptr += stride;
 		}
-	}
-	else
-	{
-		const u32 aligned_width = Common::AlignDownPow2(width, pixels_per_vector);
-		struct GSAlphaTailMask
-		{
-			const GSVector4i active_lanes;
-			const GSVector4i inactive_lanes;
-		};
-		constexpr int mask_lane_set = std::bit_cast<int>(std::numeric_limits<u32>::max());
-		static constexpr GSAlphaTailMask masks[pixels_per_vector - 1] = {
-			{.active_lanes = GSVector4i::cxpr(mask_lane_set, 0, 0, 0), .inactive_lanes = GSVector4i::cxpr(0, mask_lane_set, mask_lane_set, mask_lane_set)},
-			{.active_lanes = GSVector4i::cxpr(mask_lane_set, mask_lane_set, 0, 0), .inactive_lanes = GSVector4i::cxpr(0, 0, mask_lane_set, mask_lane_set)},
-			{.active_lanes = GSVector4i::cxpr(mask_lane_set, mask_lane_set, mask_lane_set, 0), .inactive_lanes = GSVector4i::cxpr(0, 0, 0, mask_lane_set)},
-		};
-		const u32 unaligned_pixels = width % pixels_per_vector;
-		const GSVector4i last_mask_and = masks[unaligned_pixels - 1].active_lanes;
-		const GSVector4i last_mask_or = masks[unaligned_pixels - 1].inactive_lanes;
-
-		for (u32 r = 0; r < height; r++)
-		{
-			const u8* rptr = ptr;
-			for (u32 c = 0; c < aligned_width; c += pixels_per_vector)
-			{
-				const GSVector4i v = GSVector4i::load<false>(rptr);
-				rptr += sizeof(GSVector4i);
-				minc = minc.min_u32(v);
-				maxc = maxc.max_u32(v);
-			}
-
-			GSVector4i v;
-			u32 vu;
-			if (unaligned_pixels == 3)
-			{
-				v = GSVector4i::loadl(rptr);
-				std::memcpy(&vu, rptr + sizeof(u32) * 2, sizeof(vu));
-				v = v.insert32<2>(std::bit_cast<int>(vu));
-			}
-			else if (unaligned_pixels == 2)
-			{
-				v = GSVector4i::loadl(rptr);
-			}
-			else
-			{
-				std::memcpy(&vu, rptr, sizeof(vu));
-				v = GSVector4i::load(std::bit_cast<int>(vu));
-			}
-
-			minc = minc.min_u32(v | last_mask_or);
-			maxc = maxc.max_u32(v & last_mask_and);
-
-			ptr += stride;
-		}
+		return {low, high};
 	}
 
-	return std::make_pair<u8, u8>(static_cast<u8>(minc.minv_u32() >> alpha_shift),
-		static_cast<u8>(maxc.maxv_u32() >> alpha_shift));
+	GSVector4i low = GSVector4i::xffffffff();
+	GSVector4i high = GSVector4i::zero();
+	GSVector4i low2 = low;
+	GSVector4i high2 = high;
+	for (u32 y = 0; y < height; ++y)
+	{
+		const u8* const row = pixels + static_cast<size_t>(y) * stride;
+		size_t x = 0;
+		for (; x + 2 * lanes <= width; x += 2 * lanes)
+		{
+			const GSVector4i a = GSVector4i::load<false>(row + x * sizeof(u32));
+			const GSVector4i b = GSVector4i::load<false>(row + (x + lanes) * sizeof(u32));
+			low = low.min_u32(a);
+			high = high.max_u32(a);
+			low2 = low2.min_u32(b);
+			high2 = high2.max_u32(b);
+		}
+		if (x + lanes <= width)
+		{
+			const GSVector4i a = GSVector4i::load<false>(row + x * sizeof(u32));
+			low = low.min_u32(a);
+			high = high.max_u32(a);
+			x += lanes;
+		}
+		// Overlapping samples cannot change extrema. End exactly at the
+		// last pixel, without touching padding or the following row.
+		if (x < width)
+		{
+			const GSVector4i b = GSVector4i::load<false>(row + (width - lanes) * sizeof(u32));
+			low2 = low2.min_u32(b);
+			high2 = high2.max_u32(b);
+		}
+	}
+	return {static_cast<u8>(low.min_u32(low2).minv_u32() >> 24),
+		static_cast<u8>(high.max_u32(high2).maxv_u32() >> 24)};
 }
 
 static void HotkeyAdjustUpscaleMultiplier(const float delta)

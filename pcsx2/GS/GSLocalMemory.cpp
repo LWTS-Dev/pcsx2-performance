@@ -199,10 +199,10 @@ GSLocalMemory::GSLocalMemory()
 	m_psm[PSMCT16S].fmt = m_psm[PSMZ16S].fmt = PSM_FMT_16;
 
 	m_psm[PSGPU24].cs = GSVector2i(16, 2);
-	m_psm[PSMCT16].cs = m_psm[PSMCT16S].bs = GSVector2i(16, 2);
+	m_psm[PSMCT16].cs = m_psm[PSMCT16S].cs = GSVector2i(16, 2);
 	m_psm[PSMT8].cs = GSVector2i(16, 4);
 	m_psm[PSMT4].cs = GSVector2i(32, 4);
-	m_psm[PSMZ16].cs = m_psm[PSMZ16S].bs = GSVector2i(16, 2);
+	m_psm[PSMZ16].cs = m_psm[PSMZ16S].cs = GSVector2i(16, 2);
 
 	m_psm[PSGPU24].bs = GSVector2i(16, 8);
 	m_psm[PSMCT16].bs = m_psm[PSMCT16S].bs = GSVector2i(16, 8);
@@ -462,34 +462,14 @@ bool GSLocalMemory::IsPageAligned(u32 psm, const GSVector4i& rc)
 
 u32 GSLocalMemory::GetStartBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)
 {
-	u32 result = m_psm[psm].info.bn(rect.x, rect.y, bp, bw); // Valid only for color formats
-
-	// If rect is page aligned, we can assume it's the start of the page. Z formats don't place block 0
-	// in the top-left, so we have to round them down.
-	const GSVector2i page_size = GSLocalMemory::m_psm[psm].pgs;
-	if ((rect.x & (page_size.x - 1)) == 0 && (rect.y & (page_size.y - 1)) == 0)
-	{
-		constexpr u32 page_mask = (1 << 5) - 1;
-		result &= ~page_mask;
-	}
-
-	return result;
+	const GSSwizzleInfo& info = m_psm[psm].info;
+	return info.firstBlock(bp, bw >> (info.pageShiftX() - 6), rect);
 }
 
 u32 GSLocalMemory::GetEndBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)
 {
-	u32 result = m_psm[psm].info.bn(rect.z - 1, rect.w - 1, bp, bw); // Valid only for color formats
-
-	// If rect is page aligned, we can assume it's the start of the next block-1 as the max block position.
-	// Using real end point for Z formats causes problems because it's a lower value.
-	const GSVector2i page_size = GSLocalMemory::m_psm[psm].pgs;
-	if ((rect.z & (page_size.x - 1)) == 0 && (rect.w & (page_size.y - 1)) == 0)
-	{
-		constexpr u32 page_mask = (1 << 5) - 1;
-		result = (((result + page_mask) & ~page_mask)) - 1;
-	}
-
-	return result;
+	const GSSwizzleInfo& info = m_psm[psm].info;
+	return info.lastBlock(bp, bw >> (info.pageShiftX() - 6), rect);
 }
 
 u32 GSLocalMemory::GetUnwrappedEndBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect)
@@ -509,30 +489,30 @@ GSVector4i GSLocalMemory::GetRectForPageOffset(u32 base_bp, u32 offset_bp, u32 b
 	return GSVector4i(pgs * page_offset_xy).xyxy() + GSVector4i::loadh(pgs);
 }
 
-bool GSLocalMemory::HasOverlap(const u32 src_bp, const u32 src_bw, const u32 src_psm, const GSVector4i src_rect,
-                               const u32 dst_bp, const u32 dst_bw, const u32 dst_psm, const GSVector4i dst_rect)
+GSLocalMemory::TransferRange GSLocalMemory::GetTransferRange(u32 bp, u32 bw, u32 psm, GSVector4i rect)
 {
-	u32 src_start_bp = GSLocalMemory::GetStartBlockAddress(src_bp, src_bw, src_psm, src_rect) & ~(GS_BLOCKS_PER_PAGE - 1);
-	u32 dst_start_bp = GSLocalMemory::GetStartBlockAddress(dst_bp, dst_bw, dst_psm, dst_rect) & ~(GS_BLOCKS_PER_PAGE - 1);
+	const u32 first = GetStartBlockAddress(bp, bw, psm, rect);
+	const u32 last = GetUnwrappedEndBlockAddress(bp, bw, psm, rect);
+	return {first, (last + GS_BLOCKS_PER_PAGE) & ~(GS_BLOCKS_PER_PAGE - 1u)};
+}
 
-	u32 src_end_bp = ((GSLocalMemory::GetUnwrappedEndBlockAddress(src_bp, src_bw, src_psm, src_rect) + 1) + (GS_BLOCKS_PER_PAGE - 1)) & ~(GS_BLOCKS_PER_PAGE - 1);
-	u32 dst_end_bp = ((GSLocalMemory::GetUnwrappedEndBlockAddress(dst_bp, dst_bw, dst_psm, dst_rect) + 1) + (GS_BLOCKS_PER_PAGE - 1)) & ~(GS_BLOCKS_PER_PAGE - 1);
+bool GSLocalMemory::TransferRange::Overlaps(const TransferRange& other) const
+{
+	const u32 start = first_block & ~(GS_BLOCKS_PER_PAGE - 1u);
+	const u32 other_start = other.first_block & ~(GS_BLOCKS_PER_PAGE - 1u);
 
-	if (dst_end_bp > GS_MAX_BLOCKS && src_end_bp < dst_start_bp)
+	if (start < other.end_page_block && other_start < end_page_block)
 	{
-		src_start_bp += GS_MAX_BLOCKS;
-		src_end_bp += GS_MAX_BLOCKS;
-	}
-	else if (src_end_bp > GS_MAX_BLOCKS && dst_end_bp < src_start_bp)
-	{
-		dst_start_bp += GS_MAX_BLOCKS;
-		dst_end_bp += GS_MAX_BLOCKS;
-	}
-
-	if (src_start_bp < dst_end_bp && dst_start_bp < src_end_bp)
 		return true;
+	}
 
-	return false;
+	// A disjoint pair can still meet across the VRAM boundary.
+	if (other_start >= end_page_block)
+	{
+		return start + GS_MAX_BLOCKS < other.end_page_block && other_start < end_page_block + GS_MAX_BLOCKS;
+	}
+
+	return other_start + GS_MAX_BLOCKS < end_page_block && start < other.end_page_block + GS_MAX_BLOCKS;
 }
 
 ///////////////////
@@ -724,9 +704,20 @@ GSOffset::PageLooper GSOffset::pageLooperForRect(const GSVector4i& rect) const
 	out.firstRowPgXEnd = out.midRowPgXEnd = out.lastRowPgXEnd = ((rect.right + m_pageMask.x) >> m_pageShiftX) + !aligned;
 	out.slowPath = static_cast<u32>(out.yCnt * out.yInc + out.midRowPgXEnd - out.midRowPgXStart) > GS_MAX_PAGES;
 
-	// Page-aligned bp is easy, all tiles touch their lower page but not the upper
+	// Aligned rows that touch or overlap form one ordered run. After a full
+	// VRAM revolution every subsequent page is already in that run.
 	if (aligned)
+	{
+		const int width = out.firstRowPgXEnd - out.firstRowPgXStart;
+		if (out.yCnt > 0 && width > 0 && width >= out.yInc && out.bp + out.firstRowPgXStart >= 0)
+		{
+			const int pages = width + (out.yCnt - 1) * out.yInc;
+			out.firstRowPgXEnd = out.firstRowPgXStart + std::min<int>(pages, GS_MAX_PAGES);
+			out.yCnt = 1;
+			out.slowPath = false;
+		}
 		return out;
+	}
 
 	TextureAligned a = align(rect, m_blockMask, m_pageMask, m_blockShiftX, m_blockShiftY);
 
@@ -738,10 +729,22 @@ GSOffset::PageLooper GSOffset::pageLooperForRect(const GSVector4i& rect) const
 	/// Does the given rect in the texture touch the given page?
 	auto rectUsesPage = [&](int x1, int x2, int y1, int y2, bool lowPage) -> bool
 	{
+		// A complete unaligned tile contains all 32 block indices, spanning both pages.
+		const bool full_tile = x2 - x1 == blkW && y2 - y1 == blkH;
+		if (full_tile)
+		{
+			return true;
+		}
 		for (int y = y1; y < y2; y++)
+		{
 			for (int x = x1; x < x2; x++)
+			{
 				if ((m_blockSwizzle->lookup(x, y) < invBlockOff) == lowPage)
+				{
 					return true;
+				}
+			}
+		}
 		return false;
 	};
 
@@ -765,6 +768,14 @@ GSOffset::PageLooper GSOffset::pageLooperForRect(const GSVector4i& rect) const
 		int startAdj1, startAdj2, endAdj1, endAdj2;
 		if (onePageX)
 		{
+			const bool one_block = a.ox2 - a.ox1 == 1 && y2 - y1 == 1;
+			if (one_block)
+			{
+				const bool low = m_blockSwizzle->lookup(a.ox1, y1) < invBlockOff;
+				start += !low;
+				end -= low;
+				return;
+			}
 			startAdj1 = endAdj1 = a.ox1;
 			startAdj2 = endAdj2 = a.ox2;
 		}
@@ -809,6 +820,23 @@ GSOffset::PageLooper GSOffset::pageLooperForRect(const GSVector4i& rect) const
 	{
 		out.lastRowPgXStart = out.midRowPgXStart;
 		out.lastRowPgXEnd   = out.midRowPgXEnd;
+	}
+
+	// The partial top and bottom of an unaligned surface can trim a
+	// page at each edge. With positive pitch both edges still advance
+	// monotonically, so touching rows form a single ordered page run.
+	const int pitch = out.yInc;
+	const bool joins = out.yCnt == 2 ?
+	                       out.firstRowPgXEnd >= out.lastRowPgXStart + pitch :
+	                       out.firstRowPgXEnd >= out.midRowPgXStart + pitch &&
+	                           out.midRowPgXEnd >= out.midRowPgXStart + pitch &&
+	                           out.midRowPgXEnd >= out.lastRowPgXStart + pitch;
+	if (out.yCnt > 1 && pitch > 0 && joins && out.bp + out.firstRowPgXStart >= 0)
+	{
+		const int pages = (out.yCnt - 1) * pitch + out.lastRowPgXEnd - out.firstRowPgXStart;
+		out.firstRowPgXEnd = out.firstRowPgXStart + std::min<int>(pages, GS_MAX_PAGES);
+		out.yCnt = 1;
+		out.slowPath = false;
 	}
 	return out;
 }

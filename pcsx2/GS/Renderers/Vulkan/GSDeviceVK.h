@@ -276,6 +276,9 @@ private:
 	double m_spin_timestamp_offset = 0;
 	u32 m_spin_queue_family_index = 0;
 	u32 m_command_buffer_render_passes = 0;
+	u32 m_readback_frame = 0;
+	u32 m_draws_since_readback = 0;
+	u32 m_early_submit_draw = 0;
 	u32 m_spin_timer = 0;
 	bool m_spinning_supported = false;
 	bool m_spin_queue_is_graphics_queue = false;
@@ -464,7 +467,7 @@ private:
 	std::unordered_map<u32, VkShaderModule> m_tfx_vertex_shaders;
 	std::array<std::unordered_map<GSHWDrawConfig::PSSelector, VkShaderModule, GSHWDrawConfig::PSSelectorHash>, 2>
 		m_tfx_fragment_shaders;
-	std::unordered_map<PipelineSelector, VkPipeline, PipelineSelectorHash> m_tfx_pipelines;
+	DrawPipelineCache<PipelineSelector, VkPipeline, PipelineSelectorHash> m_tfx_pipelines;
 
 	VkRenderPass m_utility_color_render_pass_load = VK_NULL_HANDLE;
 	VkRenderPass m_utility_color_render_pass_clear = VK_NULL_HANDLE;

@@ -2155,33 +2155,18 @@ void GSDeviceOGL::DrawMultiStretchRects(
 		OMSetRenderTargets(dTex, nullptr, nullptr);
 	else
 		OMSetRenderTargets(nullptr, nullptr, dTex);
-	GetConvertProgram(shader).Bind();
 
 	const GSVector2 ds(static_cast<float>(dTex->GetWidth()), static_cast<float>(dTex->GetHeight()));
-	GSTexture* last_tex = rects[0].src;
-	Filter last_filter = rects[0].filter;
-	u8 last_wmask = rects[0].wmask.wrgba;
-
-	u32 first = 0;
-	u32 count = 1;
-
-	for (u32 i = 1; i < num_rects; i++)
+	for (u32 first = 0; first < num_rects;)
 	{
-		if (rects[i].src == last_tex && rects[i].filter == last_filter && rects[i].wmask.wrgba == last_wmask)
+		const u32 count = StretchBatchLength(rects + first, num_rects - first);
+		if (!first || (shader.SupportsBilinear() && rects[first].filter != rects[first - 1].filter))
 		{
-			count++;
-			continue;
+			GetConvertProgram(shader.SetFilter(rects[first].filter)).Bind();
 		}
-
 		DoMultiStretchRects(rects + first, count, ds);
-		last_tex = rects[i].src;
-		last_filter = rects[i].filter;
-		last_wmask = rects[i].wmask.wrgba;
 		first += count;
-		count = 1;
 	}
-
-	DoMultiStretchRects(rects + first, count, ds);
 }
 
 void GSDeviceOGL::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, const GSVector2& ds)
@@ -2191,13 +2176,18 @@ void GSDeviceOGL::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rec
 	const u32 vertex_reserve_size = num_rects * 4 * sizeof(GSVertexPT1);
 	const u32 index_reserve_size = num_rects * 6 * sizeof(u16);
 	auto vertex_map = m_vertex_stream_buffer->Map(sizeof(GSVertexPT1), vertex_reserve_size);
-	auto index_map = m_index_stream_buffer->Map(sizeof(u16), index_reserve_size);
+
 	m_vertex.start = vertex_map.index_aligned;
-	m_index.start = index_map.index_aligned;
 
 	// Don't use primitive restart here, it ends up slower on some drivers.
 	GSVertexPT1* verts = reinterpret_cast<GSVertexPT1*>(vertex_map.pointer);
-	u16* idx = reinterpret_cast<u16*>(index_map.pointer);
+	u16* idx = nullptr;
+	if (num_rects > 1)
+	{
+		const auto index_map = m_index_stream_buffer->Map(sizeof(u16), index_reserve_size);
+		m_index.start = index_map.index_aligned;
+		idx = reinterpret_cast<u16*>(index_map.pointer);
+	}
 	u32 icount = 0;
 	u32 vcount = 0;
 	for (u32 i = 0; i < num_rects; i++)
@@ -2219,8 +2209,14 @@ void GSDeviceOGL::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rec
 		verts[vcount++] = {GSVector4(left, bottom, 0.0f, 0.0f), GSVector2(sRect.x, sRect.w)};
 		verts[vcount++] = {GSVector4(right, bottom, 0.0f, 0.0f), GSVector2(sRect.z, sRect.w)};
 
+		if (num_rects == 1)
+		{
+			break;
+		}
 		if (i > 0)
+		{
 			idx[icount++] = vstart;
+		}
 
 		idx[icount++] = vstart;
 		idx[icount++] = vstart + 1;
@@ -2232,12 +2228,22 @@ void GSDeviceOGL::DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rec
 	m_vertex.count = vcount;
 	m_index.count = icount;
 	m_vertex_stream_buffer->Unmap(vcount * sizeof(GSVertexPT1));
-	m_index_stream_buffer->Unmap(icount * sizeof(u16));
+	if (icount)
+	{
+		m_index_stream_buffer->Unmap(icount * sizeof(u16));
+	}
 
 	PSSetShaderResource(TEXTURE_TEXTURE, rects[0].src);
 	PSSetSamplerState(rects[0].filter == Biln ? m_convert.ln : m_convert.pt);
 	OMSetColorMaskState(rects[0].wmask);
-	DrawIndexedPrimitive();
+	if (num_rects == 1)
+	{
+		DrawPrimitive();
+	}
+	else
+	{
+		DrawIndexedPrimitive();
+	}
 }
 
 void GSDeviceOGL::DoMerge(GSTexture* sTex[3], GSVector4* sRect, GSTexture* dTex, GSVector4* dRect, const GSRegPMODE& PMODE, const GSRegEXTBUF& EXTBUF, u32 c, const Filter filter)

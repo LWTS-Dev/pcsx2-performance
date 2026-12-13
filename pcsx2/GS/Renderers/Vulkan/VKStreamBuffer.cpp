@@ -19,6 +19,7 @@ VKStreamBuffer::VKStreamBuffer(VKStreamBuffer&& move)
 	, m_allocation(move.m_allocation)
 	, m_buffer(move.m_buffer)
 	, m_host_pointer(move.m_host_pointer)
+	, m_needs_flush(move.m_needs_flush)
 	, m_tracked_fences(std::move(move.m_tracked_fences))
 {
 	move.m_size = 0;
@@ -28,6 +29,7 @@ VKStreamBuffer::VKStreamBuffer(VKStreamBuffer&& move)
 	move.m_allocation = VK_NULL_HANDLE;
 	move.m_buffer = VK_NULL_HANDLE;
 	move.m_host_pointer = nullptr;
+	move.m_needs_flush = false;
 }
 
 VKStreamBuffer::~VKStreamBuffer()
@@ -45,6 +47,8 @@ VKStreamBuffer& VKStreamBuffer::operator=(VKStreamBuffer&& move)
 	std::swap(m_current_offset, move.m_current_offset);
 	std::swap(m_current_space, move.m_current_space);
 	std::swap(m_current_gpu_position, move.m_current_gpu_position);
+	std::swap(m_allocation, move.m_allocation);
+	std::swap(m_needs_flush, move.m_needs_flush);
 	std::swap(m_buffer, move.m_buffer);
 	std::swap(m_host_pointer, move.m_host_pointer);
 	std::swap(m_tracked_fences, move.m_tracked_fences);
@@ -77,7 +81,11 @@ bool VKStreamBuffer::Create(VkBufferUsageFlags usage, u32 size)
 		Destroy(true);
 
 	// Replace with the new buffer
+	VkMemoryPropertyFlags properties;
+	vmaGetAllocationMemoryProperties(GSDeviceVK::GetInstance()->GetAllocator(), new_allocation, &properties);
+	m_needs_flush = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0;
 	m_size = size;
+	m_current_space = size;
 	m_current_offset = 0;
 	m_current_gpu_position = 0;
 	m_tracked_fences.clear();
@@ -98,6 +106,8 @@ void VKStreamBuffer::Destroy(bool defer)
 	}
 
 	m_size = 0;
+	m_current_space = 0;
+	m_needs_flush = false;
 	m_current_offset = 0;
 	m_current_gpu_position = 0;
 	m_tracked_fences.clear();
@@ -108,15 +118,23 @@ void VKStreamBuffer::Destroy(bool defer)
 
 bool VKStreamBuffer::ReserveMemory(u32 num_bytes, u32 alignment)
 {
-	const u32 required_bytes = num_bytes + alignment;
-
-	// Check for sane allocations
-	if (required_bytes > m_size)
+	if (alignment == 0 || alignment > m_size || num_bytes > m_size - alignment)
 	{
 		Console.Error("Attempting to allocate %u bytes from a %u byte stream buffer", static_cast<u32>(num_bytes),
 			static_cast<u32>(m_size));
 		pxFailRel("Stream buffer overflow");
 		return false;
+	}
+
+	const u32 required_bytes = num_bytes + alignment;
+	// Cached space already excludes in-flight data. Retire completed submissions promptly.
+	if (required_bytes <= m_current_space && (m_tracked_fences.empty() ||
+												 m_tracked_fences.front().first > GSDeviceVK::GetInstance()->GetCompletedFenceCounter()))
+	{
+		const u32 aligned = Common::AlignUp(m_current_offset, alignment);
+		m_current_space -= aligned - m_current_offset;
+		m_current_offset = aligned;
+		return true;
 	}
 
 	UpdateGPUPosition();
@@ -181,7 +199,8 @@ void VKStreamBuffer::CommitMemory(u32 final_num_bytes)
 	pxAssert(final_num_bytes <= m_current_space);
 
 	// For non-coherent mappings, flush the memory range
-	vmaFlushAllocation(GSDeviceVK::GetInstance()->GetAllocator(), m_allocation, m_current_offset, final_num_bytes);
+	if (m_needs_flush)
+		vmaFlushAllocation(GSDeviceVK::GetInstance()->GetAllocator(), m_allocation, m_current_offset, final_num_bytes);
 
 	m_current_offset += final_num_bytes;
 	m_current_space -= final_num_bytes;
@@ -199,7 +218,7 @@ void VKStreamBuffer::UpdateCurrentFencePosition()
 		return;
 	}
 
-	// New buffer, so update the GPU position while we're at it.
+	// First write in this submission.
 	m_tracked_fences.emplace_back(counter, m_current_offset);
 }
 

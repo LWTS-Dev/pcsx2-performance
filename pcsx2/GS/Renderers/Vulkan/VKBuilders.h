@@ -297,7 +297,7 @@ namespace Vulkan
 		};
 
 	public:
-		DescriptorSetUpdateBuilder();
+		DescriptorSetUpdateBuilder() = default;
 
 		void Clear();
 
@@ -322,6 +322,7 @@ namespace Vulkan
 			VkDescriptorSet set, u32 binding, VkImageView view, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
 
 	private:
+		VkWriteDescriptorSet& NewWrite(VkDescriptorSet set, u32 binding, u32 count, VkDescriptorType type);
 		std::array<VkWriteDescriptorSet, MAX_WRITES> m_writes;
 		u32 m_num_writes = 0;
 

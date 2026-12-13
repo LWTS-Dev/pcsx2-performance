@@ -811,6 +811,7 @@ Pcsx2Config::GSOptions::GSOptions()
 	HWOrderedAlphaTest = false;
 	HWAdaptiveTextureCache = false;
 	HWDirectDisplayField = false;
+	HWEarlyReadbackSubmit = false;
 	HWAA1 = false;
 	UseDebugBlend = false;
 	HWROV = false;
@@ -1118,6 +1119,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(HWOrderedAlphaTest);
 	SettingsWrapBitBool(HWAdaptiveTextureCache);
 	SettingsWrapBitBool(HWDirectDisplayField);
+	SettingsWrapBitBool(HWEarlyReadbackSubmit);
 	SettingsWrapBitBool(HWAA1);
 	SettingsWrapBitBool(UseDebugBlend);
 	SettingsWrapBitBool(HWROV);
@@ -2058,6 +2060,7 @@ Pcsx2Config::Pcsx2Config()
 	bitset = 0;
 	// Set defaults for fresh installs / reset settings
 	EnablePatches = true;
+	Prefer480p = true;
 	EnableFastBoot = true;
 	EnableRecordingTools = true;
 	EnableGameFixes = true;
@@ -2101,6 +2104,7 @@ void Pcsx2Config::LoadSaveCore(SettingsWrapper& wrap)
 	SettingsWrapBitBool(EnablePINE);
 	SettingsWrapBitBool(EnableWideScreenPatches);
 	SettingsWrapBitBool(EnableNoInterlacingPatches);
+	SettingsWrapBitBool(Prefer480p);
 	SettingsWrapBitBool(EnableFastBoot);
 	SettingsWrapBitBool(EnableFastBootFastForward);
 	SettingsWrapBitBool(EnableThreadPinning);

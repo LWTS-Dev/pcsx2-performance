@@ -99,27 +99,12 @@ GSClut::~GSClut()
 	_aligned_free(m_clut);
 }
 
-u8 GSClut::IsInvalid()
-{
-	return m_write.dirty;
-}
-
 void GSClut::ClearDrawInvalidity()
 {
 	if (m_write.dirty & 2)
 	{
 		m_write.dirty = 1;
 	}
-}
-
-u32 GSClut::GetCLUTCBP()
-{
-	return m_write.TEX0.CBP;
-}
-
-u32 GSClut::GetCLUTCPSM()
-{
-	return m_write.TEX0.CPSM;
 }
 
 void GSClut::SetNextCLUTTEX0(u64 TEX0)
@@ -139,27 +124,26 @@ void GSClut::Reset()
 
 bool GSClut::InvalidateRange(u32 start_block, u32 end_block, bool is_draw)
 {
+	// A CPU upload cannot end the search for a pending draw to this palette.
+	const u8 dirty_bit = is_draw ? 2 : 1;
 	if (m_write.dirty & 2)
-		return m_write.dirty;
+	{
+		return true;
+	}
 
 	GIFRegTEX0 next_cbp;
 	next_cbp.U64 = m_write.next_tex0;
-
-	// Handle wrapping writes. Star Wars Battlefront 2 does this.
-	if ((end_block & 0xFFE0) < (start_block & 0xFFE0))
+	// CBP is a 14-bit field. Keep the unwrapped end in a full-width integer.
+	const u32 first = next_cbp.CBP;
+	const u32 last = first + 3u;
+	const bool wraps = end_block / GS_BLOCKS_PER_PAGE < start_block / GS_BLOCKS_PER_PAGE;
+	const bool overlap = wraps ? (last >= start_block || first <= end_block) :
+	                             (last >= start_block && first <= end_block);
+	if (overlap || last >= GS_MAX_BLOCKS + start_block)
 	{
-		if ((next_cbp.CBP + 3U) <= end_block)
-			next_cbp.CBP += 0x4000;
-
-		end_block += 0x4000;
+		m_write.dirty |= dirty_bit;
 	}
-
-	if ((next_cbp.CBP + 3U) >= start_block && end_block >= next_cbp.CBP)
-	{
-		m_write.dirty |= is_draw ? 2 : 1;
-	}
-
-	return m_write.dirty;
+	return (m_write.dirty & dirty_bit) != 0;
 }
 
 bool GSClut::CanLoadCLUT(const GIFRegTEX0& TEX0, const bool update_CBP)

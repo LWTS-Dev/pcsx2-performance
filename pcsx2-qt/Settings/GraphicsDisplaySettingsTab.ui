@@ -80,6 +80,13 @@
        </property>
       </widget>
      </item>
+     <item row="3" column="1">
+      <widget class="QCheckBox" name="prefer480p">
+       <property name="text">
+        <string>Prefer 480p Progressive Scan</string>
+       </property>
+      </widget>
+     </item>
      <item row="3" column="0">
       <widget class="QCheckBox" name="PCRTCOverscan">
        <property name="text">
@@ -402,6 +409,7 @@
   <tabstop>cropBottom</tabstop>
   <tabstop>widescreenPatches</tabstop>
   <tabstop>noInterlacingPatches</tabstop>
+  <tabstop>prefer480p</tabstop>
   <tabstop>PCRTCAntiBlur</tabstop>
   <tabstop>integerScaling</tabstop>
   <tabstop>PCRTCOffsets</tabstop>

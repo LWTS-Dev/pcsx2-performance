@@ -817,6 +817,19 @@ void GSDevice::AgePool()
 {
 	m_frame++;
 
+	// These private targets never enter the pool. A progressive display
+	// should not retain the previous mode's field history indefinitely.
+	const auto release_unused = [this](GSTexture*& target) {
+		if (target && target != m_current && m_frame - target->GetLastFrameUsed() >= MAX_TARGET_AGE)
+		{
+			delete target;
+			target = nullptr;
+		}
+	};
+	release_unused(m_weavebob);
+	release_unused(m_blend);
+	release_unused(m_mad);
+
 	// Toss out textures when they're not too-recently used.
 	for (u32 pool_idx = 0; pool_idx < m_pool.size(); pool_idx++)
 	{
@@ -1046,23 +1059,25 @@ void GSDevice::Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, con
 		const bool ready = ResizeRenderTarget(&m_merge, ds.x, ds.y, false, false);
 		if (ready)
 			DoMerge(sTex, sRect, m_merge, dRect, PMODE, EXTBUF, c, BilnIf(GSConfig.PCRTCOffsets));
-		m_current = m_merge;
+		m_current = ready ? m_merge : nullptr;
 		return ready;
 	};
 
 	if (!interlace || interlace->mode != 3)
 	{
 		m_mad_fields = 0;
-		merge_display();
+		if (!merge_display() || !interlace)
+		{
+			return;
+		}
 	}
-	if (!interlace)
-		return;
 
 	const auto [field, mode, yoffset, native_height] = *interlace;
 	float offset = yoffset * static_cast<float>(field);
 	offset = GSConfig.DisableInterlaceOffset ? 0.0f : offset;
 
 	auto do_interlace = [this, native_height](GSTexture* sTex, GSTexture* dTex, ShaderInterlace shader, Filter filter, float yoffset, int bufIdx) {
+		dTex->SetLastFrameUsed(m_frame);
 		const GSVector2i ds_i = dTex->GetSize();
 		const GSVector2 ds = GSVector2(static_cast<float>(ds_i.x), static_cast<float>(ds_i.y));
 
@@ -1091,38 +1106,51 @@ void GSDevice::Merge(GSTexture* sTex[3], GSVector4* sRect, GSVector4* dRect, con
 		DoInterlace(sTex, sRect, dTex, dRect, shader, filter, cb);
 	};
 
+	// Weave and bob keep the other field. Only preserve it at the same
+	// resolution. If allocation fails, present the merged image instead.
+	if (mode >= 0 && mode <= 2)
+	{
+		const bool keep = m_weavebob && m_weavebob->GetSize() == ds;
+		if (!ResizeRenderTarget(&m_weavebob, ds.x, ds.y, keep, false))
+		{
+			return;
+		}
+	}
+
 	switch (mode)
 	{
 		case 0: // Weave
-			ResizeRenderTarget(&m_weavebob, ds.x, ds.y, true, false);
 			do_interlace(m_merge, m_weavebob, ShaderInterlace::WEAVE, Nearest, offset, field);
 			m_current = m_weavebob;
 			break;
 		case 1: // Bob
 			// Field is reversed here as we are countering the bounce.
-			ResizeRenderTarget(&m_weavebob, ds.x, ds.y, true, false);
 			do_interlace(m_merge, m_weavebob, ShaderInterlace::BOB, Biln, yoffset * (1 - field), 0);
 			m_current = m_weavebob;
 			break;
 		case 2: // Blend
-			ResizeRenderTarget(&m_weavebob, ds.x, ds.y, true, false);
+			if (!ResizeRenderTarget(&m_blend, ds.x, ds.y, false, false))
+			{
+				return;
+			}
 			do_interlace(m_merge, m_weavebob, ShaderInterlace::WEAVE, Nearest, offset, field);
-			ResizeRenderTarget(&m_blend, ds.x, ds.y, true, false);
 			do_interlace(m_weavebob, m_blend, ShaderInterlace::BLEND, Biln, 0, 0);
 			m_current = m_blend;
 			break;
 		case 3: // FastMAD Motion Adaptive Deinterlacing
 		{
-			if (m_mad_output_size != ds || (m_mad_index & 1) == field)
+			const bool same_size = m_mad && m_mad_output_size == ds;
+			if (!same_size || (m_mad_index & 1) == field)
 				m_mad_fields = 0;
-			m_mad_output_size = ds;
 			m_mad_index = m_mad_fields ? ((m_mad_index + 1) & 3) : field;
-			if (!ResizeRenderTarget(&m_mad, ds.x, 2 * ds.y, true, false))
+			if (!ResizeRenderTarget(&m_mad, ds.x, 2 * ds.y, same_size, false))
 			{
 				m_mad_fields = 0;
 				merge_display();
 				break;
 			}
+			m_mad_output_size = ds;
+			m_mad->SetLastFrameUsed(m_frame);
 			const bool direct = GSConfig.HWDirectDisplayField && !GSConfig.PCRTCOffsets && offset == 0.0f && !sTex[0] && sTex[1] &&
 				!sTex[2] && !PMODE.SLBG && DoMergeDisplayField(sTex[1], sRect[1], dRect[1], m_mad, ds, m_mad_index, c);
 			if (!direct)

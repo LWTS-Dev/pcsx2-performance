@@ -877,15 +877,27 @@ void Vulkan::SamplerBuilder::SetLinearSampler(
 	}
 }
 
-Vulkan::DescriptorSetUpdateBuilder::DescriptorSetUpdateBuilder()
+VkWriteDescriptorSet& Vulkan::DescriptorSetUpdateBuilder::NewWrite(
+	VkDescriptorSet set, u32 binding, u32 count, VkDescriptorType type)
 {
-	Clear();
+	// A draw usually changes only one binding. Initialize only the writes
+	// submitted to Vulkan, including pointers unused by this descriptor type.
+	VkWriteDescriptorSet& write = m_writes[m_num_writes++];
+	write = {};
+	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	write.dstSet = set;
+	write.dstBinding = binding;
+	write.descriptorCount = count;
+	write.descriptorType = type;
+	return write;
 }
 
 void Vulkan::DescriptorSetUpdateBuilder::Clear()
 {
-	m_writes = {};
 	m_num_writes = 0;
+	m_num_buffer_infos = 0;
+	m_num_image_infos = 0;
+	m_num_views = 0;
 }
 
 void Vulkan::DescriptorSetUpdateBuilder::Update(VkDevice device, bool clear /*= true*/)
@@ -919,12 +931,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddImageDescriptorWrite(VkDescriptorSet
 	ii.imageLayout = layout;
 	ii.sampler = VK_NULL_HANDLE;
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = storage_image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, storage_image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
 	dw.pImageInfo = &ii;
 }
 
@@ -937,26 +944,16 @@ void Vulkan::DescriptorSetUpdateBuilder::AddSamplerDescriptorWrite(VkDescriptorS
 	ii.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	ii.sampler = sampler;
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, VK_DESCRIPTOR_TYPE_SAMPLER);
 	dw.pImageInfo = &ii;
 }
 
 void Vulkan::DescriptorSetUpdateBuilder::AddSamplerDescriptorWrites(
 	VkDescriptorSet set, u32 binding, const VkSampler* samplers, u32 num_samplers)
 {
-	pxAssert(m_num_writes < MAX_WRITES && (m_num_image_infos + num_samplers) < MAX_IMAGE_INFOS);
+	pxAssert(m_num_writes < MAX_WRITES && num_samplers > 0 && num_samplers <= MAX_IMAGE_INFOS - m_num_image_infos);
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = num_samplers;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, num_samplers, VK_DESCRIPTOR_TYPE_SAMPLER);
 	dw.pImageInfo = &m_image_infos[m_num_image_infos];
 
 	for (u32 i = 0; i < num_samplers; i++)
@@ -978,12 +975,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddCombinedImageSamplerDescriptorWrite(
 	ii.imageLayout = layout;
 	ii.sampler = sampler;
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 	dw.pImageInfo = &ii;
 }
 
@@ -991,14 +983,9 @@ void Vulkan::DescriptorSetUpdateBuilder::AddCombinedImageSamplerDescriptorWrites
 	const VkImageView* views, const VkSampler* samplers, u32 num_views,
 	VkImageLayout layout /* = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL */)
 {
-	pxAssert(m_num_writes < MAX_WRITES && (m_num_image_infos + num_views) < MAX_IMAGE_INFOS);
+	pxAssert(m_num_writes < MAX_WRITES && num_views > 0 && num_views <= MAX_IMAGE_INFOS - m_num_image_infos);
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = num_views;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, num_views, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 	dw.pImageInfo = &m_image_infos[m_num_image_infos];
 
 	for (u32 i = 0; i < num_views; i++)
@@ -1020,12 +1007,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddBufferDescriptorWrite(
 	bi.offset = offset;
 	bi.range = size;
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = dtype;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, dtype);
 	dw.pBufferInfo = &bi;
 }
 
@@ -1037,12 +1019,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddBufferViewDescriptorWrite(
 	VkBufferView& bi = m_views[m_num_views++];
 	bi = view;
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = dtype;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, dtype);
 	dw.pTexelBufferView = &bi;
 }
 
@@ -1051,12 +1028,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddInputAttachmentDescriptorWrite(
 {
 	pxAssert(m_num_writes < MAX_WRITES && m_num_image_infos < MAX_IMAGE_INFOS);
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
 	dw.pImageInfo = &m_image_infos[m_num_image_infos];
 
 	VkDescriptorImageInfo& ii = m_image_infos[m_num_image_infos++];
@@ -1070,12 +1042,7 @@ void Vulkan::DescriptorSetUpdateBuilder::AddStorageImageDescriptorWrite(
 {
 	pxAssert(m_num_writes < MAX_WRITES && m_num_image_infos < MAX_IMAGE_INFOS);
 
-	VkWriteDescriptorSet& dw = m_writes[m_num_writes++];
-	dw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	dw.dstSet = set;
-	dw.dstBinding = binding;
-	dw.descriptorCount = 1;
-	dw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	VkWriteDescriptorSet& dw = NewWrite(set, binding, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 	dw.pImageInfo = &m_image_infos[m_num_image_infos];
 
 	VkDescriptorImageInfo& ii = m_image_infos[m_num_image_infos++];

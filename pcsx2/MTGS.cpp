@@ -47,7 +47,7 @@ namespace MTGS
 	static void ThreadEntryPoint();
 	static void MainLoop();
 
-	static void GenericStall(uint size);
+	static uint ReservePacket(uint size);
 
 	static void PrepDataPacket(Command cmd, u32 size);
 	static void PrepDataPacket(GIF_PATH pathidx, u32 size);
@@ -56,7 +56,7 @@ namespace MTGS
 	static void SendSimplePacket(Command type, int data0, int data1, int data2);
 	static void SendSimpleGSPacket(Command type, u32 offset, u32 size, GIF_PATH path);
 	static void SendPointerPacket(Command type, u32 data0, void* data1);
-	static void FinishSimplePacket();
+	static void FinishSimplePacket(uint writepos);
 	static u8* GetDataPacketPtr();
 
 	static void SetEvent();
@@ -68,14 +68,18 @@ namespace MTGS
 	alignas(HostCacheLineSize) static std::atomic<unsigned int> s_ReadPos; // cur pos gs is reading from
 	alignas(HostCacheLineSize) static std::atomic<unsigned int> s_WritePos; // cur pos ee thread is writing to
 
+	// Producer-only snapshot. The consumer can only increase the available space.
+	static uint s_cached_read_pos = 0;
+
 	// These vars maintain instance data for sending Data Packets.
 	// Only one data packet can be constructed and uploaded at a time.
 	static u32 s_packet_startpos; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_size; // size of the packet (data only, ie. not including the 16 byte command!)
 	static u32 s_packet_writepos; // index of the data location in the ringbuffer.
 
-	static std::atomic<bool> s_SignalRingEnable;
-	static std::atomic<int> s_SignalRingPosition;
+	// Zero means no waiter. Only the GS thread counts down after the EE publishes
+	// its request, and the EE cannot rearm until it consumes the semaphore post.
+	alignas(HostCacheLineSize) static std::atomic<uint> s_ring_wait_slots;
 
 	static std::atomic<int> s_QueuedFrameCount;
 	static std::atomic<bool> s_VsyncSignalListener;
@@ -213,7 +217,8 @@ void MTGS::ResetGS(bool hardware_reset)
 
 	if (hardware_reset)
 	{
-		s_ReadPos = s_WritePos.load();
+		s_cached_read_pos = s_WritePos.load();
+		s_ReadPos = s_cached_read_pos;
 		s_QueuedFrameCount = 0;
 		s_VsyncSignalListener = 0;
 	}
@@ -255,13 +260,17 @@ void MTGS::PostVsyncStart(bool registers_written)
 	PrepDataPacket(Command::VSync, packsize);
 	MemCopy_WrappedDest((u128*)PS2MEM_GS, RingBuffer.m_Ring, s_packet_writepos, RingBufferSize, 0xf);
 
-	u32* remainder = (u32*)GetDataPacketPtr();
-	remainder[0] = GSCSRr;
-	remainder[1] = GSIMR._u32;
-	(GSRegSIGBLID&)remainder[2] = GSSIGLBLID;
-	remainder[4] = static_cast<u32>(registers_written);
-	s_packet_writepos = (s_packet_writepos + 2) & RingBufferMask;
+	static_assert(sizeof(GSRegSIGBLID) == 8);
+	u128& registers = RingBuffer[s_packet_writepos];
+	registers._u32[0] = GSCSRr;
+	registers._u32[1] = GSIMR._u32;
+	std::memcpy(&registers._u32[2], &GSSIGLBLID, sizeof(GSRegSIGBLID));
+	// The trailing flag can wrap to slot zero independently of the registers.
+	RingBuffer[(s_packet_writepos + 1u) & RingBufferMask]._u32[0] = static_cast<u32>(registers_written);
+	s_packet_writepos = (s_packet_writepos + 2u) & RingBufferMask;
 
+	// Count the frame before the consumer can see its command.
+	const int queued = s_QueuedFrameCount.fetch_add(1);
 	SendDataPacket();
 
 	// Vsyncs should always start the GS thread, regardless of how little has actually be queued.
@@ -270,25 +279,21 @@ void MTGS::PostVsyncStart(bool registers_written)
 		SetEvent();
 	}
 
-	// If the MTGS is allowed to queue a lot of frames in advance, it creates input lag.
-	// Use the Queued FrameCount to stall the EE if another vsync (or two) are already queued
-	// in the ringbuffer.  The queue limit is disabled when both FrameLimiting and Vsync are
-	// disabled, since the queue can have perverse effects on framerate benchmarking.
-
-	// Edit: It's possible that MTGS is that much faster than GS that it creates so much lag,
-	// a game becomes uncontrollable (software rendering for example).
-	// For that reason it's better to have the limit always in place, at the cost of a few max FPS in benchmarks.
-	// If those are needed back, it's better to increase the VsyncQueueSize via PCSX_vm.ini.
-	// (The Xenosaga engine is known to run into this, due to it throwing bulks of data in one frame followed by 2 empty frames.)
-
-	if ((s_QueuedFrameCount.fetch_add(1) < EmuConfig.GS.VsyncQueueSize) /*|| (!EmuConfig.GS.VsyncEnable && !EmuConfig.GS.FrameLimitEnable)*/)
+	if (queued < EmuConfig.GS.VsyncQueueSize)
 	{
 		return;
 	}
 
-	s_VsyncSignalListener.store(true, std::memory_order_release);
-	//Console.WriteLn( Color_Blue, "(EEcore Sleep) Vsync\t\tringpos=0x%06x, writepos=0x%06x", m_ReadPos.load(), m_WritePos.load() );
-
+	// If the consumer already retired a frame, withdraw our wait. If it took
+	// the listener first, consume its semaphore post even when the queue drained.
+	s_VsyncSignalListener.store(true);
+	if (s_QueuedFrameCount.load() <= queued)
+	{
+		if (s_VsyncSignalListener.exchange(false))
+		{
+			return;
+		}
+	}
 	s_sem_Vsync.Wait();
 }
 
@@ -298,7 +303,7 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	{
 		if (EmuConfig.GS.HWDownloadMode == GSHardwareDownloadMode::Unsynchronized)
 		{
-			GSReadLocalMemoryUnsync(mem, qwc, vif1.BITBLTBUF._u64, vif1.TRXPOS._u64, vif1.TRXREG._u64);
+			GSReadLocalMemoryUnsync(mem, qwc, vif1.GSLastDownloadSize, vif1.BITBLTBUF._u64, vif1.TRXPOS._u64, vif1.TRXREG._u64);
 		}
 		else
 		{
@@ -360,11 +365,21 @@ void MTGS::MainLoop()
 			break;
 		}
 
-		// note: m_ReadPos is intentionally not volatile, because it should only
-		// ever be modified by this thread.
-		while (s_ReadPos.load(std::memory_order_relaxed) != s_WritePos.load(std::memory_order_acquire))
+		// One acquire publishes all complete packets through this boundary.
+		// Refresh on drain or when a hardware reset discarded pending packets.
+		uint expected = s_ReadPos.load(std::memory_order_relaxed);
+		uint published = s_WritePos.load(std::memory_order_acquire);
+		while (true)
 		{
-			const unsigned int local_ReadPos = s_ReadPos.load(std::memory_order_relaxed);
+			const uint local_ReadPos = s_ReadPos.load(std::memory_order_relaxed);
+			if (local_ReadPos == published || local_ReadPos != expected)
+			{
+				published = s_WritePos.load(std::memory_order_acquire);
+				if (local_ReadPos == published)
+				{
+					break;
+				}
+			}
 
 			pxAssert(local_ReadPos < RingBufferSize);
 
@@ -473,7 +488,7 @@ void MTGS::MainLoop()
 					{
 						GSgifTransfer((u8*)&path.buffer[offset], size / 16);
 					}
-					path.readAmount.fetch_sub(static_cast<int>(size), std::memory_order_acq_rel);
+					path.RetireBytes(size);
 					break;
 				}
 
@@ -493,7 +508,7 @@ void MTGS::MainLoop()
 					{
 						GSgifTransfer((u8*)&path.buffer[gsPack.offset], gsPack.size / 16);
 					}
-					path.readAmount.fetch_sub(static_cast<int>(gsPack.size + gsPack.readAmount), std::memory_order_acq_rel);
+					path.RetireBytes(gsPack.size + gsPack.readAmount);
 					path.PopGSPacketMTVU(); // Should be done last, for proper Gif_MTGS_Wait()
 					break;
 				}
@@ -516,13 +531,13 @@ void MTGS::MainLoop()
 							uint datapos = (local_ReadPos + 1) & RingBufferMask;
 							MemCopy_WrappedSrc(RingBuffer.m_Ring, datapos, RingBufferSize, (u128*)RingBuffer.Regs, 0xf);
 
-							u32* remainder = (u32*)&RingBuffer[datapos];
-							((u32&)RingBuffer.Regs[0x1000]) = remainder[0];
-							((u32&)RingBuffer.Regs[0x1010]) = remainder[1];
-							((GSRegSIGBLID&)RingBuffer.Regs[0x1080]) = (GSRegSIGBLID&)remainder[2];
+							const u128& registers = RingBuffer[datapos];
+							std::memcpy(&RingBuffer.Regs[0x1000], &registers._u32[0], sizeof(u32));
+							std::memcpy(&RingBuffer.Regs[0x1010], &registers._u32[1], sizeof(u32));
+							std::memcpy(&RingBuffer.Regs[0x1080], &registers._u32[2], sizeof(GSRegSIGBLID));
 
-							// CSR & 0x2000; is the pageflip id.
-							GSvsync((((u32&)RingBuffer.Regs[0x1000]) & 0x2000u) ? 0 : 1, remainder[4] != 0);
+							const bool written = RingBuffer[(datapos + 1u) & RingBufferMask]._u32[0] != 0;
+							GSvsync((registers._u32[0] & 0x2000u) ? 0 : 1, written);
 
 							s_QueuedFrameCount.fetch_sub(1);
 							if (s_VsyncSignalListener.exchange(false))
@@ -584,38 +599,40 @@ void MTGS::MainLoop()
 				}
 			}
 
-			uint const newringpos = (s_ReadPos.load(std::memory_order_relaxed) + ringposinc) & RingBufferMask;
+			// Never advance a replacement queue by the length of a discarded command.
+			if (s_ReadPos.load(std::memory_order_relaxed) != local_ReadPos) [[unlikely]]
+			{
+				published = s_WritePos.load(std::memory_order_acquire);
+				continue;
+			}
+			const uint newringpos = (local_ReadPos + ringposinc) & RingBufferMask;
 
 			if (IsDevBuild && EmuConfig.GS.SynchronousMTGS) [[unlikely]]
 			{
 				pxAssert(s_WritePos == newringpos);
 			}
 
+			expected = newringpos;
 			s_ReadPos.store(newringpos, std::memory_order_release);
 
-			if (s_SignalRingEnable.load(std::memory_order_acquire))
+			const uint remaining = s_ring_wait_slots.load(std::memory_order_acquire);
+			if (remaining != 0)
 			{
-				// The EEcore has requested a signal after some amount of processed data.
-				if (s_SignalRingPosition.fetch_sub(static_cast<int>(ringposinc)) <= 0)
+				if (remaining > ringposinc)
 				{
-					// Make sure to post the signal after the m_ReadPos has been updated...
-					s_SignalRingEnable.store(false, std::memory_order_release);
+					s_ring_wait_slots.store(remaining - ringposinc, std::memory_order_relaxed);
+				}
+				else
+				{
+					s_ring_wait_slots.store(0, std::memory_order_release);
 					s_sem_OnRingReset.Post();
-					continue;
 				}
 			}
 		}
 
-		// TODO: With the new race-free WorkSema do we still need these?
-
-		// Safety valve in case standard signals fail for some reason -- this ensures the EEcore
-		// won't sleep the eternity, even if SignalRingPosition didn't reach 0 for some reason.
-		// Important: Need to unlock the MTGS busy signal PRIOR, so that EEcore SetEvent() calls
-		// parallel to this handler aren't accidentally blocked.
-		if (s_SignalRingEnable.exchange(false))
+		// A drain can complete before the request reaches its threshold.
+		if (s_ring_wait_slots.exchange(0, std::memory_order_acq_rel) != 0)
 		{
-			//Console.Warning( "(MTGS Thread) Dangling RingSignal on empty buffer!  signalpos=0x%06x", m_SignalRingPosition.exchange(0) ) );
-			s_SignalRingPosition.store(0, std::memory_order_release);
 			s_sem_OnRingReset.Post();
 		}
 
@@ -736,34 +753,23 @@ void MTGS::SendDataPacket()
 	//m_PacketLocker.Release();
 }
 
-void MTGS::GenericStall(uint size)
+uint MTGS::ReservePacket(uint size)
 {
-	// Note on volatiles: m_WritePos is not modified by the GS thread, so there's no need
-	// to use volatile reads here.  We do cache it though, since we know it never changes,
-	// except for calls to RingbufferRestert() -- handled below.
 	const uint writepos = s_WritePos.load(std::memory_order_relaxed);
-
-	// Sanity checks! (within the confines of our ringbuffer please!)
 	pxAssert(size < RingBufferSize);
 	pxAssert(writepos < RingBufferSize);
 
-	// generic gs wait/stall.
-	// if the writepos is past the readpos then we're safe.
-	// But if not then we need to make sure the readpos is outside the scope of
-	// the block about to be written (writepos + size)
-
-	uint readpos = s_ReadPos.load(std::memory_order_acquire);
-	uint freeroom;
-
-	if (writepos < readpos)
+	// Keep one slot empty so equal cursors always mean an empty queue.
+	const auto available = [writepos](uint readpos) {
+		return RingBufferSize - ((writepos - readpos) & RingBufferMask);
+	};
+	if (available(s_cached_read_pos) > size)
 	{
-		freeroom = readpos - writepos;
-	}
-	else
-	{
-		freeroom = RingBufferSize - (writepos - readpos);
+		return writepos;
 	}
 
+	s_cached_read_pos = s_ReadPos.load(std::memory_order_acquire);
+	const uint freeroom = available(s_cached_read_pos);
 	if (freeroom <= size)
 	{
 		// writepos will overlap readpos if we commit the data, so we need to wait until
@@ -786,35 +792,20 @@ void MTGS::GenericStall(uint size)
 
 		if (somedone > 0x80)
 		{
-			pxAssertMsg(s_SignalRingEnable == 0, "MTGS Thread Synchronization Error");
-			s_SignalRingPosition.store(static_cast<int>(somedone), std::memory_order_release);
-
-			//Console.WriteLn( Color_Blue, "(EEcore Sleep) PrepDataPacker \tringpos=0x%06x, writepos=0x%06x, signalpos=0x%06x", readpos, writepos, m_SignalRingPosition );
-
+			pxAssertMsg(s_ring_wait_slots.load() == 0, "MTGS Thread Synchronization Error");
 			while (true)
 			{
-				s_SignalRingEnable.store(true, std::memory_order_release);
+				s_ring_wait_slots.store(somedone, std::memory_order_release);
 				SetEvent();
 				s_sem_OnRingReset.Wait();
-				readpos = s_ReadPos.load(std::memory_order_acquire);
-				//Console.WriteLn( Color_Blue, "(EEcore Awake) Report!\tringpos=0x%06x", readpos );
-
-				if (writepos < readpos)
-				{
-					freeroom = readpos - writepos;
-				}
-				else
-				{
-					freeroom = RingBufferSize - (writepos - readpos);
-				}
-
-				if (freeroom > size)
+				s_cached_read_pos = s_ReadPos.load(std::memory_order_acquire);
+				if (available(s_cached_read_pos) > size)
 				{
 					break;
 				}
 			}
 
-			pxAssertMsg(s_SignalRingPosition <= 0, "MTGS Thread Synchronization Error");
+			pxAssertMsg(s_ring_wait_slots.load() == 0, "MTGS Thread Synchronization Error");
 		}
 		else
 		{
@@ -823,35 +814,25 @@ void MTGS::GenericStall(uint size)
 			while (true)
 			{
 				Threading::SpinWait();
-				readpos = s_ReadPos.load(std::memory_order_acquire);
-
-				if (writepos < readpos)
-				{
-					freeroom = readpos - writepos;
-				}
-				else
-				{
-					freeroom = RingBufferSize - (writepos - readpos);
-				}
-
-				if (freeroom > size)
+				s_cached_read_pos = s_ReadPos.load(std::memory_order_acquire);
+				if (available(s_cached_read_pos) > size)
 				{
 					break;
 				}
 			}
 		}
 	}
+	return writepos;
 }
 
 void MTGS::PrepDataPacket(Command cmd, u32 size)
 {
 	s_packet_size = size;
 	++size; // takes into account our RingCommand QWC.
-	GenericStall(size);
+	const uint local_WritePos = ReservePacket(size);
 
 	// Command qword: Low word is the command, and the high word is the packet
 	// length in SIMDs (128 bits).
-	const unsigned int local_WritePos = s_WritePos.load(std::memory_order_relaxed);
 
 	PacketTagType& tag = (PacketTagType&)RingBuffer[local_WritePos];
 	tag.command = static_cast<u32>(cmd);
@@ -872,9 +853,9 @@ void MTGS::PrepDataPacket(GIF_PATH pathidx, u32 size)
 	PrepDataPacket(static_cast<Command>(pathidx), size);
 }
 
-PCSX2_FORCE_INLINE void MTGS::FinishSimplePacket()
+PCSX2_FORCE_INLINE void MTGS::FinishSimplePacket(uint writepos)
 {
-	uint const future_writepos = (s_WritePos.load(std::memory_order_relaxed) + 1) & RingBufferMask;
+	uint const future_writepos = (writepos + 1) & RingBufferMask;
 	pxAssert(future_writepos != s_ReadPos.load(std::memory_order_acquire));
 	s_WritePos.store(future_writepos, std::memory_order_release);
 
@@ -892,15 +873,15 @@ void MTGS::SendSimplePacket(Command type, int data0, int data1, int data2)
 {
 	//ScopedLock locker( m_PacketLocker );
 
-	GenericStall(1);
-	PacketTagType& tag = (PacketTagType&)RingBuffer[s_WritePos.load(std::memory_order_relaxed)];
+	const uint writepos = ReservePacket(1);
+	PacketTagType& tag = reinterpret_cast<PacketTagType&>(RingBuffer[writepos]);
 
 	tag.command = static_cast<u32>(type);
 	tag.data[0] = data0;
 	tag.data[1] = data1;
 	tag.data[2] = data2;
 
-	FinishSimplePacket();
+	FinishSimplePacket(writepos);
 }
 
 void MTGS::SendSimpleGSPacket(Command type, u32 offset, u32 size, GIF_PATH path)
@@ -921,14 +902,14 @@ void MTGS::SendPointerPacket(Command type, u32 data0, void* data1)
 {
 	//ScopedLock locker( m_PacketLocker );
 
-	GenericStall(1);
-	PacketTagType& tag = (PacketTagType&)RingBuffer[s_WritePos.load(std::memory_order_relaxed)];
+	const uint writepos = ReservePacket(1);
+	PacketTagType& tag = reinterpret_cast<PacketTagType&>(RingBuffer[writepos]);
 
 	tag.command = static_cast<u32>(type);
 	tag.data[0] = data0;
 	tag.pointer = (uptr)data1;
 
-	FinishSimplePacket();
+	FinishSimplePacket(writepos);
 }
 
 bool MTGS::WaitForOpen()
@@ -1145,7 +1126,7 @@ void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 	else
 	{
 		pxAssertMsg(!gsPack.readAmount, "Gif Unit - gsPack.readAmount only valid for MTVU path 1!");
-		gifUnit.gifPath[path].readAmount.fetch_add(static_cast<int>(gsPack.size));
+		gifUnit.gifPath[path].SubmitBytes(gsPack.size);
 		MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, gsPack.offset, gsPack.size, path);
 	}
 }
@@ -1153,7 +1134,7 @@ void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 void Gif_AddBlankGSPacket(u32 size, GIF_PATH path)
 {
 	//DevCon.WriteLn("Adding Blank Gif Packet [size=%x]", size);
-	gifUnit.gifPath[path].readAmount.fetch_add(static_cast<int>(size));
+	gifUnit.gifPath[path].SubmitBytes(size);
 	MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, ~0u, size, path);
 }
 

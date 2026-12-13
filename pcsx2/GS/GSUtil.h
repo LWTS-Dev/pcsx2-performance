@@ -32,6 +32,7 @@ public:
 	static bool IsValidPSM(int psm);
 
 	static const u32* HasSharedBitsPtr(u32 dpsm);
+	static u64 SharedFormatMask(u32 spsm);
 	static bool HasSharedBits(u32 spsm, const u32* ptr);
 	static bool HasSharedBits(u32 spsm, u32 dpsm);
 	static bool HasSharedBits(u32 sbp, u32 spsm, u32 dbp, u32 dpsm);

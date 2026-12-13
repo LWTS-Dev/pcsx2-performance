@@ -23,6 +23,7 @@ void gsSetVideoMode(GS_VideoMode::Value mode)
 void gsReset()
 {
 	MTGS::ResetGS(true);
+	s_GSRegistersWritten = false;
 	gsVideoMode = GS_VideoMode::Uninitialized;
 	std::memset(g_RealGSMem, 0, sizeof(g_RealGSMem));
 	UpdateVSyncRate(true);
@@ -112,6 +113,14 @@ static PCSX2_FORCE_INLINE void IMRwrite(u32 value)
 	GSIMR._u32 = (value & 0x1f00u) | 0x6000u;
 }
 
+// Duplicate-frame detection tracks writes, including same-value flips.
+// The low eight bytes of each 16-byte register slot are meaningful.
+static PCSX2_FORCE_INLINE void TrackDisplayWrite(u32 mem)
+{
+	const u32 reg = mem & ~7u;
+	s_GSRegistersWritten |= (reg == GS_DISPFB1 || reg == GS_DISPFB2 || reg == GS_PMODE);
+}
+
 PCSX2_FORCE_INLINE void gsWrite8(u32 mem, u8 value)
 {
 	switch (mem)
@@ -138,6 +147,7 @@ PCSX2_FORCE_INLINE void gsWrite8(u32 mem, u8 value)
 			break;
 
 		default:
+			TrackDisplayWrite(mem);
 			*PS2GS_BASE(mem) = value;
 			break;
 	}
@@ -171,7 +181,8 @@ PCSX2_FORCE_INLINE void gsWrite16(u32 mem, u16 value)
 			break;
 	}
 
-	*(u16*)PS2GS_BASE(mem) = value;
+	TrackDisplayWrite(mem);
+	std::memcpy(PS2GS_BASE(mem), &value, sizeof(value));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -195,7 +206,8 @@ PCSX2_FORCE_INLINE void gsWrite32(u32 mem, u32 value)
 			break;
 	}
 
-	*(u32*)PS2GS_BASE(mem) = value;
+	TrackDisplayWrite(mem);
+	std::memcpy(PS2GS_BASE(mem), &value, sizeof(value));
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -210,7 +222,7 @@ void gsWrite64_generic(u32 mem, u64 value)
 
 void gsWrite64_page_00(u32 mem, u64 value)
 {
-	s_GSRegistersWritten |= (mem == GS_DISPFB1 || mem == GS_DISPFB2 || mem == GS_PMODE);
+	TrackDisplayWrite(mem);
 	bool reqUpdate = false;
 	if (mem == GS_SMODE1 || mem == GS_SMODE2)
 	{
@@ -270,6 +282,7 @@ void gsWrite64_page_01(u32 mem, u64 value)
 
 void TAKES_R128 gsWrite128_page_00(u32 mem, r128 value)
 {
+	TrackDisplayWrite(mem);
 	gsWrite128_generic(mem, value);
 }
 
@@ -380,5 +393,10 @@ bool SaveStateBase::gsFreeze()
 {
 	FreezeMem(PS2MEM_GS, 0x2000);
 	Freeze(gsVideoMode);
+	if (IsLoading())
+	{
+		// Present the restored framebuffer even if the next field has no flip.
+		s_GSRegistersWritten = true;
+	}
 	return IsOkay();
 }

@@ -1215,8 +1215,8 @@ struct alignas(32) GIFPath
 			}
 			case 9:
 			{
-				// ffx
-				if (regs.U32[0] != 0x02040102U)
+				// Keep the remaining loop count representable in a saved GIF tag.
+				if (nloop > 0x7fffu / 3u || regs.U32[0] != 0x02040102U)
 				{
 					break;
 				}
@@ -1235,8 +1235,8 @@ struct alignas(32) GIFPath
 			}
 			case 12:
 			{
-				// dq8 (not many, mostly 040102)
-				if (regs.U32[0] != 0x02040102U)
+				// Four repeated triplets must also fit in the 15-bit count.
+				if (nloop > 0x7fffu / 4u || regs.U32[0] != 0x02040102U)
 				{
 					break;
 				}
@@ -1361,6 +1361,26 @@ struct GSPrivRegSet
 
 		u8 _pad17[0x1000];
 	};
+
+	bool Has480pTiming() const
+	{
+		return SMODE1.CMOD == 0 && SMODE1.LC == 32 && SYNCV.VDP == 480;
+	}
+
+	bool Has480pScanout() const
+	{
+		return Has480pTiming() && !SMODE2.INT && (PMODE.EN1 || PMODE.EN2);
+	}
+
+	bool HasFullHeight480pScanout() const
+	{
+		// Check both active circuits before host scaling or deinterlacing.
+		// A repeated 240-line image or a fitted PAL frame is not full height.
+		const auto full = [](const GSRegDISPLAY& display) {
+			return display.MAGV == 0 && display.DH == 479;
+		};
+		return Has480pScanout() && (!PMODE.EN1 || full(DISP[0].DISPLAY)) && (!PMODE.EN2 || full(DISP[1].DISPLAY));
+	}
 };
 
 #pragma pack(pop)

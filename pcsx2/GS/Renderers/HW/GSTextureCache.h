@@ -7,7 +7,8 @@
 #include "GS/Renderers/Common/GSFastList.h"
 #include "GS/Renderers/Common/GSDirtyRect.h"
 
-#include <unordered_set>
+#include <unordered_map>
+#include <vector>
 #include <utility>
 #include <limits>
 
@@ -129,7 +130,7 @@ public:
 	{
 		GSTexture* texture;
 		u32 refcount;
-		u16 age;
+		u32 idle_since;
 		std::pair<u8, u8> alpha_minmax;
 		bool valid_alpha_minmax;
 		bool is_replacement;
@@ -334,23 +335,19 @@ public:
 
 	class Source : public Surface
 	{
-		struct SourceFlushParams
+		struct SourceWriteBatch
 		{
-			u32 rectangle_count;
 			int layer;
 			const GSOffset& offset;
+			GSVector4i rect[8];
+			u32 count = 0;
 		};
 
-		struct
-		{
-			GSVector4i* rect;
-			u32 count;
-		} m_write = {};
-
 		void PreloadLevel(int level);
-
-		void Write(const GSVector4i& r, int layer, const GSOffset& off);
-		void Flush(const SourceFlushParams& params);
+		u32 CollectRepeating(SourceWriteBatch& batch, const GSVector4i& r, const GSVector2i& bs);
+		u32 CollectPhysical(SourceWriteBatch& batch, const GSVector4i& r, const GSVector2i& bs);
+		void Write(SourceWriteBatch& batch, const GSVector4i& r);
+		void Flush(SourceWriteBatch& batch);
 
 	public:
 		HashCacheEntry* m_from_hash_cache = nullptr;
@@ -375,9 +372,8 @@ public:
 		GIFRegTEX0 m_from_target_TEX0 = {}; // TEX0 of the target texture, if any, else equal to texture TEX0
 		GIFRegTEX0 m_layer_TEX0[7] = {}; // Detect already loaded value
 		HashType m_layer_hash[7] = {};
-		// Keep a GSTextureCache::SourceMap::m_map iterator to allow fast erase
-		// Deliberately not initialized to save cycles.
-		std::array<u16, GS_MAX_PAGES> m_erase_it;
+		u32 m_surface_index = std::numeric_limits<u32>::max();
+		FastListPageLinks m_page_links;
 		GSOffset::PageLooper m_pages;
 
 	public:
@@ -409,10 +405,17 @@ public:
 		// Array of 2 maps, the first for 64B palettes and the second for 1024B palettes.
 		// Each map stores the key PaletteKey (clut copy, pal value) pointing to the relevant shared pointer to Palette object.
 		// There is one PaletteKey per Palette, and the hashing and comparison of PaletteKey is done with custom operators PaletteKeyHash and PaletteKeyEqual.
-		std::array<std::unordered_map<PaletteKey, std::shared_ptr<Palette>, PaletteKeyHash, PaletteKeyEqual>, 2> m_maps;
+		using Map = std::unordered_map<PaletteKey, std::shared_ptr<Palette>, PaletteKeyHash, PaletteKeyEqual>;
+		std::array<Map, 2> m_maps;
+		// Node addresses survive rehash. Reset before any erasure, without
+		// adding a shared owner that would prevent an unused palette expiring.
+		std::array<const Map::value_type*, 2> m_last{};
+		void RemoveUnused(size_t index, u16 pal);
 
 	public:
 		PaletteMap();
+		PaletteMap(const PaletteMap&) = delete;
+		PaletteMap& operator=(const PaletteMap&) = delete;
 
 		// Retrieves a shared pointer to a valid Palette from m_maps or creates a new one adding it to the data structure
 		std::shared_ptr<Palette> LookupPalette(u16 pal, bool need_gs_texture);
@@ -430,10 +433,18 @@ public:
 	class SourceMap
 	{
 	public:
-		std::unordered_set<Source*> m_surfaces;
-		std::array<FastList<Source*>, GS_MAX_PAGES> m_map;
+		std::vector<Source*> m_surfaces;
+		FastListPageMap<Source*, GS_MAX_PAGES> m_map;
+		u32 m_cache_frame = 0;
 
-		void Add(Source* s, const GIFRegTEX0& TEX0);
+		void ReleaseTexture(HashCacheEntry& entry) const
+		{
+			pxAssert(entry.refcount > 0);
+			if (--entry.refcount == 0)
+				entry.idle_since = m_cache_frame;
+		}
+
+		void Add(Source* s);
 		void SwapTexture(const SourceTextureSwapParams& params);
 		void RemoveAll();
 		void RemoveAt(Source* s);
@@ -496,6 +507,8 @@ protected:
 	u64 m_hash_cache_memory_usage = 0;
 	u64 m_hash_cache_replacement_memory_usage = 0;
 	std::optional<u64> m_hash_cache_budget;
+	u32 m_cache_scan_delay = 0;
+	u32 m_cache_reuse_age = 0;
 	u32 m_budget_sample_countdown = 0;
 	struct
 	{
@@ -555,7 +568,6 @@ protected:
 	void AgeHashCache(bool advance_age = true);
 
 	static void PreloadTexture(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, SourceRegion region, GSLocalMemory& mem, bool paltex, GSTexture* tex, int level, std::pair<u8, u8>* alpha_minmax);
-	static HashType HashTexture(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, SourceRegion region);
 
 	// TODO: virtual void Write(Source* s, const GSVector4i& r) = 0;
 	// TODO: virtual void Write(Target* t, const GSVector4i& r) = 0;
@@ -589,10 +601,12 @@ public:
 	PCSX2_FORCE_INLINE u64 GetSourceMemoryUsage() const { return m_source_memory_usage; }
 	PCSX2_FORCE_INLINE u64 GetTargetMemoryUsage() const { return m_target_memory_usage; }
 
-	void Read(Target* t, const GSVector4i& r);
+	// Only retire pending draw regions after a successful transfer.
+	bool Read(Target* t, const GSVector4i& r);
 	void Read(Source* t, const GSVector4i& r);
 	void RemoveAll(bool sources, bool targets, bool hash_cache);
 	void ReadbackAll();
+	void CopySnapshotVRAM(u8* destination);
 	static void AddDirtyRectTarget(Target* target, GSVector4i rect, u32 psm, u32 bw, RGBAMask rgba, bool req_linear = false);
 	void ResizeTarget(Target* t, GSVector4i rect, u32 tbp, u32 psm, u32 tbw);
 	static bool FullRectDirty(Target* target, u32 rgba_mask);

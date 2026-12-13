@@ -85,7 +85,7 @@ bool D3D12StreamBuffer::ReserveMemory(u32 num_bytes, u32 alignment)
 	const u32 required_bytes = num_bytes + alignment;
 
 	// Check for sane allocations
-	if (num_bytes > m_size)
+	if (alignment == 0 || num_bytes > m_size || required_bytes < num_bytes)
 	{
 		Console.Error("Attempting to allocate %u bytes from a %u byte stream buffer", static_cast<u32>(num_bytes),
 			static_cast<u32>(m_size));
@@ -153,18 +153,26 @@ void D3D12StreamBuffer::CommitMemory(u32 final_num_bytes)
 {
 	pxAssert((m_current_offset + final_num_bytes) <= m_size);
 	pxAssert(final_num_bytes <= m_current_space);
+	if (m_buffer_default && final_num_bytes != 0)
+	{
+		// Reservations may be abandoned. Track only committed uploads, even across a wrap.
+		if (m_copy_end == 0)
+		{
+			m_current_copy_offset = m_current_offset;
+		}
+		m_copy_end = m_current_offset + final_num_bytes;
+	}
 	m_current_offset += final_num_bytes;
 	m_current_space -= final_num_bytes;
 }
 
 void D3D12StreamBuffer::FlushMemory()
 {
-	if (m_buffer_default &&
-		m_current_space != m_size)
+	if (m_copy_end != 0)
 	{
-		if (m_current_copy_offset < m_current_offset)
+		if (m_current_copy_offset < m_copy_end)
 		{
-			const u32 size = m_current_offset - m_current_copy_offset;
+			const u32 size = m_copy_end - m_current_copy_offset;
 			GSDevice12::GetInstance()->GetInitCommandList().list4->CopyBufferRegion(m_buffer_default.get(), m_current_copy_offset,
 				m_buffer_upload.get(), m_current_copy_offset, size);
 		}
@@ -174,9 +182,9 @@ void D3D12StreamBuffer::FlushMemory()
 			GSDevice12::GetInstance()->GetInitCommandList().list4->CopyBufferRegion(m_buffer_default.get(), m_current_copy_offset,
 				m_buffer_upload.get(), m_current_copy_offset, size);
 			GSDevice12::GetInstance()->GetInitCommandList().list4->CopyBufferRegion(m_buffer_default.get(), 0,
-				m_buffer_upload.get(), 0, m_current_offset);
+				m_buffer_upload.get(), 0, m_copy_end);
 		}
-		m_current_copy_offset = m_current_offset;
+		m_copy_end = 0;
 	}
 }
 
@@ -201,6 +209,7 @@ void D3D12StreamBuffer::Destroy(bool defer)
 
 	m_current_offset = 0;
 	m_current_copy_offset = 0;
+	m_copy_end = 0;
 	m_current_space = 0;
 	m_current_gpu_position = 0;
 	m_tracked_fences.clear();

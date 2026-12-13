@@ -86,6 +86,134 @@ void CURRENT_ISA::GSLocalMemoryPopulateFunctions(GSLocalMemory& mem)
 	GSLocalMemoryFunctions::PopulateFunctions(mem);
 }
 
+// Both 8x8 RGBA and 16x8 packed blocks consume 32 bytes per input row.
+template <int bits, u32 mask>
+static void StoreDownloadBlocks(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& rect, const u8* src, int pitch)
+{
+	constexpr int width = 256 / bits;
+	auto bn = off.bnMulti(rect.left, rect.top);
+	for (int y = 0; y < rect.height(); y += 8, bn.nextBlockY())
+	{
+		const u8* row = src + static_cast<size_t>(y) * pitch;
+		for (int x = 0; x < rect.width(); x += width, bn.nextBlockX(), row += 32)
+		{
+			u8* const block = mem.BlockPtr(bn.value());
+			if constexpr (bits == 16)
+			{
+				GSBlock::WriteBlock16<0>(block, row, pitch);
+			}
+			else
+			{
+				GSBlock::WriteBlock32<0, mask>(block, row, pitch);
+			}
+		}
+	}
+}
+
+static void StoreAlignedDownload(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& rect,
+	const u8* src, int pitch, u32 mask)
+{
+	if (off.blockShiftX() == 4)
+	{
+		StoreDownloadBlocks<16, 0xffff>(mem, off, rect, src, pitch);
+	}
+	else
+	{
+		// Select the SIMD blend once per rectangle. RGB and each alpha
+		// nibble are tracked separately by the render target cache.
+		switch (mask)
+		{
+			case 0xffffffffu:
+				StoreDownloadBlocks<32, 0xffffffffu>(mem, off, rect, src, pitch);
+				return;
+			case 0x00ffffffu:
+				StoreDownloadBlocks<32, 0x00ffffffu>(mem, off, rect, src, pitch);
+				return;
+			case 0xff000000u:
+				StoreDownloadBlocks<32, 0xff000000u>(mem, off, rect, src, pitch);
+				return;
+			case 0x0f000000u:
+				StoreDownloadBlocks<32, 0x0f000000u>(mem, off, rect, src, pitch);
+				return;
+			case 0xf0000000u:
+				StoreDownloadBlocks<32, 0xf0000000u>(mem, off, rect, src, pitch);
+				return;
+			case 0x0fffffffu:
+				StoreDownloadBlocks<32, 0x0fffffffu>(mem, off, rect, src, pitch);
+				return;
+			case 0xf0ffffffu:
+				StoreDownloadBlocks<32, 0xf0ffffffu>(mem, off, rect, src, pitch);
+				return;
+			default:
+				mem.WritePixel32(const_cast<u8*>(src), pitch, off, rect, mask);
+				return;
+		}
+	}
+}
+
+void CURRENT_ISA::WriteDownloadBlocks(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& rect,
+	const u8* src, int pitch, u32 mask)
+{
+	if (off.isBlockAligned(rect))
+	{
+		StoreAlignedDownload(mem, off, rect, src, pitch, mask);
+		return;
+	}
+
+	struct Download
+	{
+		GSLocalMemory& mem;
+		const GSOffset& off;
+		const GSVector4i& rect;
+		const u8* src;
+		int pitch;
+		u32 mask;
+		bool packed;
+
+		const u8* SourceAt(const GSVector4i& area) const
+		{
+			return src + static_cast<size_t>(area.top - rect.top) * pitch + (area.left - rect.left) * (packed ? 2 : 4);
+		}
+
+		void WriteEdge(const GSVector4i& area) const
+		{
+			if (area.rempty())
+			{
+				return;
+			}
+			u8* const pixels = const_cast<u8*>(SourceAt(area));
+			if (packed)
+			{
+				mem.WritePixel16(pixels, pitch, off, area);
+			}
+			else
+			{
+				mem.WritePixel32(pixels, pitch, off, area, mask);
+			}
+		}
+	};
+
+	const bool packed = off.blockShiftX() == 4;
+	const Download download{mem, off, rect, src, pitch, mask, packed};
+	const GSVector4i inner = rect.ralign<Align_Inside>(GSVector2i(packed ? 16 : 8, 8));
+	// A short stride or a full lap of VRAM can make rows overlap.
+	const u32 page_height = packed ? 64u : 32u;
+	const u32 rows = (static_cast<u32>(rect.bottom) + page_height - 1u) / page_height;
+	const bool disjoint = static_cast<u32>(rect.right) <= off.bw() * 64u && rows * off.bw() <= GS_MAX_PAGES;
+	if (disjoint && !inner.rempty())
+	{
+		download.WriteEdge(GSVector4i(rect.left, rect.top, rect.right, inner.top));
+		download.WriteEdge(GSVector4i(rect.left, inner.top, inner.left, inner.bottom));
+		StoreAlignedDownload(mem, off, inner, download.SourceAt(inner), pitch, mask);
+		download.WriteEdge(GSVector4i(inner.right, inner.top, rect.right, inner.bottom));
+		download.WriteEdge(GSVector4i(rect.left, inner.bottom, rect.right, rect.bottom));
+	}
+	else
+	{
+		download.WriteEdge(rect);
+	}
+}
+
 void GSLocalMemoryFunctions::PopulateFunctions(GSLocalMemory& mem)
 {
 	mem.m_readImageX = ReadImageX;
@@ -541,6 +669,14 @@ void GSLocalMemoryFunctions::WriteImage(GSLocalMemory& mem, int& tx, int& ty, co
 	const int l = (int)TRXPOS.DSAX;
 	const int r = l + (int)TRXREG.RRW;
 
+	// An odd row ends halfway through a byte. Keep both nibbles in the
+	// same transfer, including when a packet resumes partway down a row.
+	if (trbpp == 4 && (TRXREG.RRW & 1))
+	{
+		WriteImageX(mem, tx, ty, src, len, BITBLTBUF, TRXPOS, TRXREG);
+		return;
+	}
+
 	// finish the incomplete row first
 
 	if (tx != l)
@@ -556,26 +692,6 @@ void GSLocalMemoryFunctions::WriteImage(GSLocalMemory& mem, int& tx, int& ty, co
 	// Round up to the nearest byte (NFL 2K5 does r = 1, l = 0 bpp =4, causing divide by zero)
 	const int srcpitch = (((r - l) * trbpp) + 7) >> 3;
 	int h = len / srcpitch;
-
-	// Slow path for odd width 4bpp, the fast path expects everything to be perfectly aligned and great,
-	// but things get hairy with 4bpp pixels and odd widths since the lowest size we can address is 8bits, it goes out of sync.
-	// Although I call this a slow path, it's probably faster than modifying the data alignment every other line.
-	// GT3 demo, Jak 2 Japanese subtitles, and the BG Dark Alliance minimap do this.
-	if (trbpp == 4 && (TRXREG.RRW & 0x1))
-	{
-		int count = 0;
-		const int t = TRXPOS.DSAY;
-		const int b = t + (int)TRXREG.RRH;
-		for (int y = t; y < b; y++)
-		{
-			for (int x = l; x < r; x++)
-			{
-				mem.WritePixel4(x, y, src[count >> 1] >> ((count & 1) << 2), BITBLTBUF.DBP, BITBLTBUF.DBW);
-				count++;
-			}
-		}
-		return;
-	}
 
 	if (ra - la >= bsx && h > 0) // "transfer width" >= "block width" && there is at least one full row
 	{
@@ -751,6 +867,12 @@ void GSLocalMemoryFunctions::WriteImage4HL(GSLocalMemory& mem, int& tx, int& ty,
 	if (TRXREG.RRW == 0)
 		return;
 
+	if (TRXREG.RRW & 1)
+	{
+		WriteImageX(mem, tx, ty, src, len, BITBLTBUF, TRXPOS, TRXREG);
+		return;
+	}
+
 	u32 bp = BITBLTBUF.DBP;
 	u32 bw = BITBLTBUF.DBW;
 
@@ -785,6 +907,12 @@ void GSLocalMemoryFunctions::WriteImage4HH(GSLocalMemory& mem, int& tx, int& ty,
 {
 	if (TRXREG.RRW == 0)
 		return;
+
+	if (TRXREG.RRW & 1)
+	{
+		WriteImageX(mem, tx, ty, src, len, BITBLTBUF, TRXPOS, TRXREG);
+		return;
+	}
 
 	u32 bp = BITBLTBUF.DBP;
 	u32 bw = BITBLTBUF.DBW;
@@ -890,7 +1018,7 @@ static void readWriteHelper(int& tx, int& ty, int len, int xinc, int sx, int w, 
 
 void GSLocalMemoryFunctions::WriteImageX(GSLocalMemory& mem, int& tx, int& ty, const u8* src, int len, GIFRegBITBLTBUF& BITBLTBUF, GIFRegTRXPOS& TRXPOS, GIFRegTRXREG& TRXREG)
 {
-	if (len <= 0)
+	if (len <= 0 || TRXREG.RRW == 0)
 		return;
 
 	const u8* pb = (u8*)src;
@@ -907,6 +1035,20 @@ void GSLocalMemoryFunctions::WriteImageX(GSLocalMemory& mem, int& tx, int& ty, c
 	int w = TRXREG.RRW;
 
 	GSOffset off = mem.GetOffset(bp, bw, BITBLTBUF.DPSM);
+
+	const bool packed_rows = (w & 1) && GSLocalMemory::m_psm[BITBLTBUF.DPSM].trbpp == 4;
+	if (packed_rows)
+	{
+		const GSLocalMemory::writePixelAddr write = GSLocalMemory::m_psm[BITBLTBUF.DPSM].wpa;
+		const int remaining = (TRXPOS.DSAY + TRXREG.RRH - ty) * w - (tx - sx);
+		int pixel = 0;
+		readWriteHelper(tx, ty, std::min(len * 2, remaining), 1, sx, w, off, [&](GSOffset::PAHelper& pa, int x) {
+			const u32 value = (src[pixel / 2] >> ((pixel & 1) * 4)) & 0x0f;
+			(mem.*write)(pa.value(x), value);
+			++pixel;
+		});
+		return;
+	}
 
 	switch (BITBLTBUF.DPSM)
 	{
@@ -978,10 +1120,134 @@ void GSLocalMemoryFunctions::WriteImageX(GSLocalMemory& mem, int& tx, int& ty, c
 
 //
 
+template <int bits, bool whole>
+static void ReadImageStrip(const GSLocalMemory& mem, GSOffset::BNHelper bn, int y, u8* dst, int pitch)
+{
+	constexpr int bytes = bits >= 16 ? 32 : 16;
+	for (int col = 0; col < pitch; col += bytes, bn.nextBlockX())
+	{
+		const u8* const block = mem.BlockPtr(bn.value());
+		if constexpr (whole)
+		{
+			if constexpr (bits == 32)
+			{
+				GSBlock::ReadBlock32(block, dst + col, pitch);
+			}
+			else if constexpr (bits == 16)
+			{
+				GSBlock::ReadBlock16(block, dst + col, pitch);
+			}
+			else if constexpr (bits == 8)
+			{
+				GSBlock::ReadBlock8(block, dst + col, pitch);
+			}
+			else
+			{
+				GSBlock::ReadBlock4(block, dst + col, pitch);
+			}
+		}
+		else
+		{
+			if constexpr (bits == 32)
+			{
+				GSBlock::ReadColumn32(y, block, dst + col, pitch);
+			}
+			else if constexpr (bits == 16)
+			{
+				GSBlock::ReadColumn16(y, block, dst + col, pitch);
+			}
+			else if constexpr (bits == 8)
+			{
+				GSBlock::ReadColumn8(y, block, dst + col, pitch);
+			}
+			else
+			{
+				GSBlock::ReadColumn4(y, block, dst + col, pitch);
+			}
+		}
+	}
+}
+
+// Process complete columns at the start of a FIFO read. Leave partial
+// rows and unaligned destinations to the pixel path below.
+template <int bits>
+static void ReadImageColumns(const GSLocalMemory& mem, const GSOffset& off, int x, int& y, int width, u8*& dst, int& len)
+{
+	constexpr int rows = bits >= 16 ? 2 : 4;
+	constexpr int columns = 512 / (bits * rows);
+	constexpr int bytes = columns * bits / 8;
+	if ((x | width) & (columns - 1))
+	{
+		return;
+	}
+	if (y & (rows - 1))
+	{
+		return;
+	}
+	if (reinterpret_cast<uptr>(dst) & (bytes - 1))
+	{
+		return;
+	}
+
+	const int pitch = width * bits / 8;
+	constexpr int block_height = rows * 4;
+	while (len >= rows * pitch && y <= 2048 - rows)
+	{
+		const bool whole = (y & (block_height - 1)) == 0 && len >= block_height * pitch;
+		if (whole)
+		{
+			ReadImageStrip<bits, true>(mem, off.bnMulti(x, y), y, dst, pitch);
+		}
+		else
+		{
+			ReadImageStrip<bits, false>(mem, off.bnMulti(x, y), y, dst, pitch);
+		}
+
+		const int height = whole ? block_height : rows;
+		y += height;
+		dst += height * pitch;
+		len -= height * pitch;
+	}
+}
+
 void GSLocalMemoryFunctions::ReadImageX(const GSLocalMemory& mem, int& tx, int& ty, u8* dst, int len, GIFRegBITBLTBUF& BITBLTBUF, GIFRegTRXPOS& TRXPOS, GIFRegTRXREG& TRXREG)
 {
-	if (len <= 0)
+	if (len <= 0 || TRXREG.RRW == 0)
+	{
 		return;
+	}
+
+	const u32 bp = BITBLTBUF.SBP;
+	const u32 bw = BITBLTBUF.SBW;
+	const int sx = TRXPOS.SSAX;
+	const int w = TRXREG.RRW;
+	const GSOffset off = mem.GetOffset(bp, bw, BITBLTBUF.SPSM);
+	if (tx == sx && len >= 64 && sx + w <= 2048)
+	{
+		switch (BITBLTBUF.SPSM)
+		{
+			case PSMCT32:
+			case PSMZ32:
+				ReadImageColumns<32>(mem, off, tx, ty, w, dst, len);
+				break;
+			case PSMCT16:
+			case PSMCT16S:
+			case PSMZ16:
+			case PSMZ16S:
+				ReadImageColumns<16>(mem, off, tx, ty, w, dst, len);
+				break;
+			case PSMT8:
+				ReadImageColumns<8>(mem, off, tx, ty, w, dst, len);
+				break;
+			case PSMT4:
+				ReadImageColumns<4>(mem, off, tx, ty, w, dst, len);
+				break;
+		}
+		if (!len)
+		{
+			return;
+		}
+	}
 
 	u8* RESTRICT pb = (u8*)dst;
 	u16* RESTRICT pw = (u16*)dst;
@@ -990,13 +1256,20 @@ void GSLocalMemoryFunctions::ReadImageX(const GSLocalMemory& mem, int& tx, int& 
 	const u16* vm16 = mem.vm16();
 	const u8* vm8 = mem.vm8();
 
-	u32 bp = BITBLTBUF.SBP;
-	u32 bw = BITBLTBUF.SBW;
-
-	int sx = TRXPOS.SSAX;
-	int w = TRXREG.RRW;
-
-	GSOffset off = mem.GetOffset(bp, bw, BITBLTBUF.SPSM);
+	const bool packed_rows = (w & 1) && GSLocalMemory::m_psm[BITBLTBUF.SPSM].trbpp == 4;
+	if (packed_rows)
+	{
+		const GSLocalMemory::readPixelAddr read = GSLocalMemory::m_psm[BITBLTBUF.SPSM].rpa;
+		const int remaining = (TRXPOS.SSAY + TRXREG.RRH - ty) * w - (tx - sx);
+		int pixel = 0;
+		readWriteHelper(tx, ty, std::min(len * 2, remaining), 1, sx, w, off, [&](GSOffset::PAHelper& pa, int x) {
+			const u32 value = (mem.*read)(pa.value(x));
+			u8& packed = dst[pixel / 2];
+			packed = static_cast<u8>((pixel & 1) ? packed | (value << 4) : value);
+			++pixel;
+		});
+		return;
+	}
 
 	// printf("spsm=%d x=%d ex=%d y=%d len=%d\n", BITBLTBUF.SPSM, x, ex, y, len);
 
@@ -1085,7 +1358,7 @@ void GSLocalMemoryFunctions::ReadImageX(const GSLocalMemory& mem, int& tx, int& 
 			readWriteHelper(tx, ty, len * 2, 2, sx, w, GSOffset::fromKnownPSM(bp, bw, PSMT4), [&](GSOffset::PAHelper& pa, int x) {
 				u8 low = mem.ReadPixel4(pa.value(x));
 				u8 high = mem.ReadPixel4(pa.value(x + 1));
-				*pb = low | (high << 4);
+				*pb++ = static_cast<u8>(low | (high << 4));
 			});
 			break;
 

@@ -57,6 +57,34 @@ class GSSwizzleInfo
 	u32 m_pixelAddressXor; ///< Value to xor with the final pixel address
 	static constexpr u8 ilog2(u32 i) { return i < 2 ? 0 : 1 + ilog2(i >> 1); }
 
+	// A single lookup needs no row cursor. Shift signed coordinates before
+	// converting to unsigned so negative offsets wrap in block address space.
+	u32 blockNumber(int x, int y, u32 bp, u32 pages_per_row) const
+	{
+		const u32 page = static_cast<u32>(y >> m_pageShiftY) * pages_per_row + static_cast<u32>(x >> m_pageShiftX);
+		const u32 block = m_blockSwizzle->lookup(x >> m_blockShiftX, y >> m_blockShiftY);
+		return (bp + page * 32u + block) ^ m_blockAddressXor;
+	}
+
+	// All layouts end at block 31 before XOR. Subtract one block before
+	// applying the depth permutation, including at the VRAM wrap.
+	u32 alignedEndBlock(int right, int bottom, u32 bp, u32 stride) const
+	{
+		const u32 end = (static_cast<u32>(bottom >> m_pageShiftY) - 1u) * stride +
+		                static_cast<u32>(right >> m_pageShiftX);
+		return ((bp + end * GS_BLOCKS_PER_PAGE - 1u) ^ m_blockAddressXor) % GS_MAX_BLOCKS;
+	}
+
+	u32 pixelRowBase(int y, u32 bp, u32 pages_per_row) const
+	{
+		// Wrap the page base before applying the within-page swizzle. Keep
+		// the final pixel offset unmasked, just like the multi-pixel path.
+		const u32 page_row = static_cast<u32>(y >> m_pageShiftY) * pages_per_row;
+		const u32 block = (bp + page_row * 32u) % GS_MAX_BLOCKS;
+		const u32 base = block << (m_pageShiftX + m_pageShiftY - 5);
+		return base + static_cast<u32>(m_pixelSwizzleCol[y & m_pageMask.y]);
+	}
+
 public:
 	GSSwizzleInfo() = default;
 
@@ -87,6 +115,69 @@ public:
 	/// Get the block number of the given pixel
 	u32 bn(int x, int y, u32 bp, u32 bw) const;
 
+	// Exact corner blocks retain the base offset and depth XOR. The
+	// page-rounded firstBlock/lastBlock bounds below discard those bits.
+	u32 startBlockAt(int x, int y, u32 bp, u32 bw) const
+	{
+		if ((x | y) == 0)
+		{
+			return (bp ^ m_blockAddressXor) % GS_MAX_BLOCKS;
+		}
+		return bn(x, y, bp, bw);
+	}
+
+	u32 endBlockBefore(int right, int bottom, u32 bp, u32 bw) const
+	{
+		if (((right & m_pageMask.x) | (bottom & m_pageMask.y)) != 0)
+		{
+			return bn(right - 1, bottom - 1, bp, bw);
+		}
+
+		return alignedEndBlock(right, bottom, bp, bw >> (m_pageShiftX - 6));
+	}
+
+	/// First pixel in the block for a non-aliasing layout with nonzero stride.
+	GSVector2i blockOrigin(u32 block, u32 bp, u32 pages_per_row) const
+	{
+		pxAssert(pages_per_row != 0);
+		const u32 delta = ((block ^ m_blockAddressXor) - bp) % GS_MAX_BLOCKS;
+		const u32 page = delta / GS_BLOCKS_PER_PAGE;
+		const u32 local = m_blockSwizzle->inverse[delta % GS_BLOCKS_PER_PAGE];
+		return GSVector2i(static_cast<int>(((page % pages_per_row) << m_pageShiftX) + ((local & 15u) << m_blockShiftX)),
+			static_cast<int>(((page / pages_per_row) << m_pageShiftY) + ((local >> 4) << m_blockShiftY)));
+	}
+
+	u32 firstBlock(u32 bp, u32 pages_per_row, const GSVector4i& rect) const
+	{
+		constexpr u32 mask = GS_BLOCKS_PER_PAGE - 1;
+		if ((rect.x | rect.y) == 0)
+		{
+			return (bp % GS_MAX_BLOCKS) & ~mask;
+		}
+		if (((rect.x & m_pageMask.x) | (rect.y & m_pageMask.y)) == 0)
+		{
+			// At a tile origin the depth XOR only changes discarded bits.
+			const u32 page = static_cast<u32>(rect.y >> m_pageShiftY) * pages_per_row +
+			                 static_cast<u32>(rect.x >> m_pageShiftX);
+			return ((bp + page * GS_BLOCKS_PER_PAGE) % GS_MAX_BLOCKS) & ~mask;
+		}
+		return blockNumber(rect.x, rect.y, bp, pages_per_row) % GS_MAX_BLOCKS;
+	}
+
+	u32 lastBlock(u32 bp, u32 pages_per_row, const GSVector4i& rect) const
+	{
+		constexpr u32 mask = GS_BLOCKS_PER_PAGE - 1;
+		const bool aligned = ((rect.z & m_pageMask.x) | (rect.w & m_pageMask.y)) == 0;
+		if (aligned)
+		{
+			// The last swizzled block is 31 before the depth XOR, which
+			// changes only bits within its page. Include that page even if
+			// an unaligned base puts the last block at offset zero.
+			return alignedEndBlock(rect.z, rect.w, bp, pages_per_row) | mask;
+		}
+		return blockNumber(rect.z - 1, rect.w - 1, bp, pages_per_row) % GS_MAX_BLOCKS;
+	}
+
 	/// Get the address of the given pixel
 	u32 pa(int x, int y, u32 bp, u32 bw) const;
 };
@@ -111,6 +202,17 @@ public:
 	u32 bp() const { return m_bp; }
 	u32 bw() const { return m_bwPg << (m_pageShiftX - 6); }
 	u32 psm() const { return m_psm; }
+
+	u32 firstBlock(const GSVector4i& rect) const
+	{
+		return GSSwizzleInfo::firstBlock(bp(), m_bwPg, rect);
+	}
+
+	u32 unwrappedLastBlock(const GSVector4i& rect) const
+	{
+		const u32 block = lastBlock(bp(), m_bwPg, rect);
+		return block < bp() ? block + GS_MAX_BLOCKS : block;
+	}
 	int blockShiftX() const { return m_blockShiftX; }
 	int blockShiftY() const { return m_blockShiftY; }
 
@@ -182,13 +284,13 @@ public:
 	/// Get the block number of the given pixel
 	u32 bn(int x, int y) const
 	{
-		return BNHelper(*this, x, y).value();
+		return bnNoWrap(x, y) % GS_MAX_BLOCKS;
 	}
 
 	/// Get the block number of the given pixel, without wrapping to MAX_BLOCKS
 	u32 bnNoWrap(int x, int y) const
 	{
-		return BNHelper(*this, x, y).valueNoWrap();
+		return blockNumber(x, y, static_cast<u32>(m_bp), static_cast<u32>(m_bwPg));
 	}
 
 	/// Get a helper class for efficiently calculating multiple block numbers
@@ -221,12 +323,7 @@ public:
 	/// Calculate the pixel address at the given y position with x of 0 minus the final xor
 	int pixelAddressZeroXRaw(int y) const
 	{
-		int base = m_bp << (m_pageShiftX + m_pageShiftY - 5); // Offset from base pointer
-		base += ((y & ~m_pageMask.y) * m_bwPg) << m_pageShiftX; // Offset from pages in y direction
-		// TODO: Old GSOffset masked here but is that useful?  Probably should mask at end or not at all...
-		base &= (GS_MAX_PAGES << (m_pageShiftX + m_pageShiftY)) - 1; // Mask
-		base += m_pixelSwizzleCol[y & m_pageMask.y]; // Add offset from y within page
-		return base;
+		return static_cast<int>(pixelRowBase(y, static_cast<u32>(m_bp), static_cast<u32>(m_bwPg)));
 	}
 
 	/// Helper class for efficiently getting the addresses of multiple pixels in a line (along the x axis)
@@ -270,14 +367,14 @@ public:
 	template <typename VM, typename Src, typename Fn>
 	void loopPixels(const GSVector4i& r, VM* RESTRICT vm, Src* RESTRICT px, int pitch, Fn&& fn) const
 	{
-		px -= r.left;
-
-		for (int y = r.top; y < r.bottom; y++, px = reinterpret_cast<Src*>(reinterpret_cast<u8*>(px) + pitch))
+		const int width = r.width();
+		for (int y = r.top; y < r.bottom; y++)
 		{
-			PAHelper pa = paMulti(0, y);
-			for (int x = r.left; x < r.right; x++)
+			PAHelper pa = paMulti(r.left, y);
+			Src* const row = reinterpret_cast<Src*>(reinterpret_cast<u8*>(px) + static_cast<size_t>(y - r.top) * pitch);
+			for (int x = 0; x < width; x++)
 			{
-				fn(&vm[pa.value(x)], px + x);
+				fn(&vm[pa.value(x)], row + x);
 			}
 		}
 	}
@@ -297,6 +394,50 @@ public:
 		friend class GSOffset;
 
 	public:
+		// Upper bound before overlapping rows and wrapped pages are deduplicated.
+		u32 maxPageCount() const
+		{
+			if (yCnt <= 0)
+			{
+				return 0;
+			}
+
+			int count = std::max(0, firstRowPgXEnd - firstRowPgXStart);
+			if (yCnt > 1)
+			{
+				count += std::max(0, lastRowPgXEnd - lastRowPgXStart);
+			}
+			if (yCnt > 2)
+			{
+				count += (yCnt - 2) * std::max(0, midRowPgXEnd - midRowPgXStart);
+			}
+			return std::min(static_cast<u32>(count), GS_MAX_PAGES);
+		}
+
+		// Non-wrapping rows can share an edge page. Visit each span in
+		// insertion order so erasure uses the same handles as insertion.
+		template <typename Fn>
+		void loopRowRanges(Fn&& fn) const
+		{
+			u32 previous_end = 0;
+			int line = bp;
+			int left = firstRowPgXStart;
+			int right = firstRowPgXEnd;
+			for (int y = 0; y < yCnt; ++y, line += yInc)
+			{
+				const u32 start = std::max(previous_end, static_cast<u32>(line + left));
+				const u32 end = static_cast<u32>(line + right);
+				if (start < end && !fn(start, end))
+				{
+					return;
+				}
+				previous_end = end;
+				const bool middle = y < yCnt - 2;
+				left = middle ? midRowPgXStart : lastRowPgXStart;
+				right = middle ? midRowPgXEnd : lastRowPgXEnd;
+			}
+		}
+
 		/// Loop over pages, fn can return `false` to break the loop
 		/// Fn: bool(*)(u32)
 		template <typename Fn>
@@ -342,31 +483,46 @@ public:
 			}
 			else
 			{
-				u32 nextMin = 0;
-
-				for (int y = 0; y < yCnt; y++)
-				{
-					u32 start = std::max<u32>(nextMin, lineBP + startOff);
-					u32 end = lineBP + endOff;
-					nextMin = end;
-					lineBP += yInc;
-					for (u32 pos = start; pos < end; pos++)
+				loopRowRanges([&](u32 start, u32 end) {
+					for (u32 pos = start; pos < end; ++pos)
+					{
 						if (!fn(pos % GS_MAX_PAGES))
-							return;
-
-					if (y < yCnt - 2)
-					{
-						// Next iteration is not last (y + 1 < yCnt - 1).
-						startOff = midRowPgXStart;
-						endOff = midRowPgXEnd;
+						{
+							return false;
+						}
 					}
-					else
-					{
-						startOff = lastRowPgXStart;
-						endOff = lastRowPgXEnd;
-					}
-				}
+					return true;
+				});
 			}
+		}
+
+		// Probe one occupancy word at a time even for strided rectangles.
+		// Trim the preceding row's overlap before visiting a new span.
+		template <typename Map, typename Fn>
+		void loopOccupiedPages(const Map& map, Fn&& fn) const
+		{
+			if (yCnt == 1 && !slowPath && firstRowPgXEnd > firstRowPgXStart)
+			{
+				map.VisitRange(static_cast<u32>(bp + firstRowPgXStart),
+					static_cast<u32>(firstRowPgXEnd - firstRowPgXStart), fn);
+				return;
+			}
+			if (slowPath) [[unlikely]]
+			{
+				loopPagesWithBreak([&](u32 page) {
+					if (map.Occupied(page))
+					{
+						fn(page);
+					}
+					return true;
+				});
+				return;
+			}
+
+			loopRowRanges([&](u32 start, u32 end) {
+				map.VisitRange(start, end - start, fn);
+				return true;
+			});
 		}
 
 		/// Loop over pages, calling `fn` on each one with no option to break
@@ -410,17 +566,20 @@ public:
 
 inline u32 GSSwizzleInfo::bn(int x, int y, u32 bp, u32 bw) const
 {
-	return GSOffset(*this, bp, bw, 0).bn(x, y);
+	return blockNumber(x, y, bp, bw >> (m_pageShiftX - 6)) % GS_MAX_BLOCKS;
 }
 
 inline u32 GSSwizzleInfo::pa(int x, int y, u32 bp, u32 bw) const
 {
-	return GSOffset(*this, bp, bw, 0).pa(x, y);
+	const u32 base = pixelRowBase(y, bp, bw >> (m_pageShiftX - 6));
+	return (base + static_cast<u32>(m_pixelSwizzleRow[y & m_pixelRowMask]->value[x])) ^ m_pixelAddressXor;
 }
 
 class GSLocalMemory;
 MULTI_ISA_DEF(class GSLocalMemoryFunctions;)
 MULTI_ISA_DEF(void GSLocalMemoryPopulateFunctions(GSLocalMemory& mem);)
+MULTI_ISA_DEF(void WriteDownloadBlocks(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& rect,
+	const u8* src, int pitch, u32 mask);)
 
 class GSLocalMemory final : public GSAlignedClass<32>
 {
@@ -527,7 +686,17 @@ public:
 	GSPixelOffset* GetPixelOffset(const GIFRegFRAME& FRAME, const GIFRegZBUF& ZBUF);
 	GSPixelOffset4* GetPixelOffset4(const GIFRegFRAME& FRAME, const GIFRegZBUF& ZBUF);
 	std::vector<GSVector2i>* GetPage2TileMap(const GIFRegTEX0& TEX0);
-	static bool HasOverlap(u32 src_bp, u32 src_bw, u32 src_psm, GSVector4i src_rect, u32 dst_bp, u32 dst_bw, u32 dst_psm, GSVector4i dst_rect);
+	struct TransferRange
+	{
+		u32 first_block;
+		u32 end_page_block;
+		bool Overlaps(const TransferRange& other) const;
+		bool Overlaps(u32 bp, u32 bw, u32 psm, GSVector4i rect) const
+		{
+			return Overlaps(GetTransferRange(bp, bw, psm, rect));
+		}
+	};
+	static TransferRange GetTransferRange(u32 bp, u32 bw, u32 psm, GSVector4i rect);
 	static u32 IsPageAlignedMasked(u32 psm, const GSVector4i& rc);
 	static bool IsPageAligned(u32 psm, const GSVector4i& rc);
 	static u32 GetStartBlockAddress(u32 bp, u32 bw, u32 psm, GSVector4i rect);
@@ -882,12 +1051,16 @@ public:
 		WritePixel4HH(vm32() + addr, c);
 	}
 
+	static constexpr u16 PackFrame16(u32 c)
+	{
+		const u32 rb = c & 0x00f800f8u;
+		const u32 ga = c & 0x8000f800u;
+		return static_cast<u16>((ga >> 16) | (rb >> 9) | (ga >> 6) | (rb >> 3));
+	}
+
 	PCSX2_FORCE_INLINE void WriteFrame16(u32 addr, u32 c)
 	{
-		u32 rb = c & 0x00f800f8;
-		u32 ga = c & 0x8000f800;
-
-		WritePixel16(addr, (ga >> 16) | (rb >> 9) | (ga >> 6) | (rb >> 3));
+		WritePixel16(addr, PackFrame16(c));
 	}
 
 	PCSX2_FORCE_INLINE void WritePixel32(int x, int y, u32 c, u32 bp, u32 bw)
@@ -1002,10 +1175,7 @@ public:
 	{
 		off.loopPixels(r, vm16(), (u32*)src, pitch,
 			[&](u16* dst, u32* src) {
-				u32 rb = *src & 0x00f800f8;
-				u32 ga = *src & 0x8000f800;
-
-				*dst = (u16)((ga >> 16) | (rb >> 9) | (ga >> 6) | (rb >> 3));
+				*dst = PackFrame16(*src);
 			});
 	}
 

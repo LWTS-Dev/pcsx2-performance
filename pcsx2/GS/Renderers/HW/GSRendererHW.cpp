@@ -83,6 +83,16 @@ void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache
 	g_texture_cache->RemoveAll(sources, targets, hash_cache);
 }
 
+void GSRendererHW::CopySnapshotVRAM(u8* destination)
+{
+	if (GSConfig.HWDownloadMode > GSHardwareDownloadMode::EnabledForceFull)
+	{
+		GSState::CopySnapshotVRAM(destination);
+		return;
+	}
+	g_texture_cache->CopySnapshotVRAM(destination);
+}
+
 void GSRendererHW::ReadbackTextureCache()
 {
 	g_texture_cache->ReadbackAll();
@@ -11100,7 +11110,7 @@ bool GSRendererHW::CanUseSwPrimRender(bool no_rt, bool no_ds, bool draw_sprite_t
 				return true;
 			}
 
-			bool req_readback = false;
+			const bool same_swizzle = GSUtil::HasSameSwizzleBits(m_cached_ctx.TEX0.PSM, src_target->m_TEX0.PSM);
 			// If the EE has written over our sample area, we're fine to do this on the CPU, despite the target.
 			if (!src_target->m_dirty.empty())
 			{
@@ -11121,34 +11131,38 @@ bool GSRendererHW::CanUseSwPrimRender(bool no_rt, bool no_ds, bool draw_sprite_t
 						{
 							return true;
 						}
-						else if (GSUtil::HasSameSwizzleBits(m_cached_ctx.TEX0.PSM, src_target->m_TEX0.PSM) || m_primitive_covers_without_gaps == NoGapsType::FullCover)
+						else if (same_swizzle || m_primitive_covers_without_gaps == NoGapsType::FullCover)
 						{
 							return false;
 						}
 					}
 				}
 			}
-			else
-			{
-				// If the target isn't dirty we might have valid data, so let's check their areas overlap, if so we need to read it back for SW.
-				const GSVector4i src_rect(static_cast<int>(m_vt.m_min.t.x), static_cast<int>(m_vt.m_min.t.y),
-					static_cast<int>(m_vt.m_max.t.x), static_cast<int>(m_vt.m_max.t.y));
-				const GSVector4i area = g_texture_cache->TranslateAlignedRectByPage(src_target, m_cached_ctx.TEX0.TBP0, m_cached_ctx.TEX0.PSM, m_cached_ctx.TEX0.TBW, src_rect, false);
-				req_readback = !area.rintersect(src_target->m_drawn_since_read).eq(GSVector4i::zero());
-			}
 			// Make sure it actually makes sense to use this target as a source, given the formats, and it wouldn't just sample as garbage.
 			// We can't rely exclusively on the dirty rect check above, because sometimes the targets are from older frames and too large.
-			if (!GSUtil::HasSameSwizzleBits(m_cached_ctx.TEX0.PSM, src_target->m_TEX0.PSM) &&
-				(!src_target->m_32_bits_fmt || GSLocalMemory::m_psm[m_cached_ctx.TEX0.PSM].bpp != 16))
+			if (same_swizzle || (src_target->m_32_bits_fmt && GSLocalMemory::m_psm[m_cached_ctx.TEX0.PSM].bpp == 16))
 			{
-				if (req_readback)
-				{
-					g_texture_cache->Read(src_target, src_target->m_drawn_since_read);
-				}
-				return true;
+				return false;
 			}
 
-			return false;
+			const GSVector4i& pending = src_target->m_drawn_since_read;
+			if (src_target->m_dirty.empty() && !pending.rempty())
+			{
+				// Use the sampled texels, including bilinear edges. A disjoint
+				// intersection can have nonzero coordinates but no area.
+				const GSVector4i rect = GetTextureMinMax(m_cached_ctx.TEX0, m_cached_ctx.CLAMP, m_vt.IsLinear(), false).coverage;
+				const GSVector4i area = g_texture_cache->TranslateAlignedRectByPage(src_target, m_cached_ctx.TEX0.TBP0,
+					m_cached_ctx.TEX0.PSM, m_cached_ctx.TEX0.TBW, rect, false);
+				if (area.rintersects(pending))
+				{
+					if (!g_texture_cache->Read(src_target, pending))
+					{
+						return false;
+					}
+					src_target->m_drawn_since_read = GSVector4i::zero();
+				}
+			}
+			return true;
 		}
 	}
 	const u32 frame_mask = GSLocalMemory::m_psm[m_cached_ctx.FRAME.PSM].fmsk;

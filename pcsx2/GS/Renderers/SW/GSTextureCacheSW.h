@@ -24,8 +24,7 @@ public:
 		bool m_repeating;
 		std::vector<GSVector2i>* m_p2t;
 		u32 m_valid[GS_MAX_PAGES];
-		std::array<u16, GS_MAX_PAGES> m_erase_it;
-		const u32* RESTRICT m_sharedbits;
+		FastListPageLinks m_page_links;
 
 		// m_valid
 		// fast mode: each u32 bits map to the 32 blocks of that page
@@ -42,7 +41,7 @@ public:
 
 protected:
 	std::unordered_set<Texture*> m_textures;
-	std::array<FastList<Texture*>, GS_MAX_PAGES> m_map;
+	FastListPageMap<Texture*, GS_MAX_PAGES> m_map;
 
 public:
 	GSTextureCacheSW();

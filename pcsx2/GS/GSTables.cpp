@@ -15,6 +15,10 @@ static constexpr GSSizedBlockSwizzleTable<Height, Width> makeSwizzleTable(const 
 			table.value[y][x] = arr[y % Height][x % Width];
 		}
 	}
+	static_assert(Width * Height == 32);
+	for (int y = 0; y < Height; y++)
+		for (int x = 0; x < Width; x++)
+			table.inverse[arr[y][x]] = static_cast<u8>((y << 4) | x);
 	return table;
 }
 

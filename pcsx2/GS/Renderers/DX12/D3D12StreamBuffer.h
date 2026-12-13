@@ -59,6 +59,7 @@ private:
 	u32 m_size = 0;
 	u32 m_current_offset = 0;
 	u32 m_current_copy_offset = 0;
+	u32 m_copy_end = 0;
 	u32 m_current_space = 0;
 	u32 m_current_gpu_position = 0;
 

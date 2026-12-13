@@ -50,21 +50,18 @@ GSTextureCacheSW::Texture* GSTextureCacheSW::Lookup(const GIFRegTEX0& TEX0, cons
 
 	m_textures.insert(t);
 
-	t->m_pages.loopPages([this, t](u32 page)
-	{
-		t->m_erase_it[page] = m_map[page].InsertFront(t);
-	});
+	t->m_page_links.Insert(t->m_pages, m_map, t);
 
 	return t;
 }
 
 void GSTextureCacheSW::InvalidatePages(const GSOffset::PageLooper& pages, u32 psm)
 {
-	pages.loopPages([this, psm](u32 page)
-	{
+	const u64 shared = GSUtil::SharedFormatMask(psm);
+	pages.loopOccupiedPages(m_map, [this, shared](u32 page) {
 		for (Texture* t : m_map[page])
 		{
-			if (GSUtil::HasSharedBits(psm, t->m_sharedbits))
+			if (shared & (u64{1} << t->m_TEX0.PSM))
 			{
 				u32* RESTRICT valid = t->m_valid;
 
@@ -93,10 +90,7 @@ void GSTextureCacheSW::RemoveAll()
 
 	m_textures.clear();
 
-	for (auto& l : m_map)
-	{
-		l.clear();
-	}
+	m_map.Clear();
 }
 
 void GSTextureCacheSW::IncAge()
@@ -109,10 +103,7 @@ void GSTextureCacheSW::IncAge()
 		{
 			i = m_textures.erase(i);
 
-			t->m_pages.loopPages([this, t](u32 page)
-			{
-				m_map[page].EraseIndex(t->m_erase_it[page]);
-			});
+			t->m_page_links.Erase(t->m_pages, m_map);
 
 			delete t;
 		}
@@ -126,33 +117,11 @@ void GSTextureCacheSW::IncAge()
 //
 
 GSTextureCacheSW::Texture::Texture(u32 tw0, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA)
-	: m_TEX0(TEX0)
-	, m_TEXA(TEXA)
-	, m_buff(nullptr)
-	, m_tw(tw0)
-	, m_age(0)
-	, m_complete(false)
-	, m_p2t(nullptr)
+	: m_buff(nullptr)
 {
-	if (m_tw == 0)
-	{
-		m_tw = std::max<int>(m_TEX0.TW, GSLocalMemory::m_psm[m_TEX0.PSM].pal == 0 ? 3 : 5); // makes one row 32 bytes at least, matches the smallest block size that is allocated for m_buff
-	}
-
-	memset(m_valid, 0, sizeof(m_valid));
-
-	m_sharedbits = GSUtil::HasSharedBitsPtr(m_TEX0.PSM);
-
-	m_offset = g_gs_renderer->m_mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM);
-	m_pages = m_offset.pageLooperForRect(GSVector4i(0, 0, 1 << TEX0.TW, 1 << TEX0.TH));
-
-	m_repeating = m_TEX0.IsRepeating(); // repeating mode always works, it is just slightly slower
-
-	if (m_repeating)
-	{
-		m_p2t = g_gs_renderer->m_mem.GetPage2TileMap(m_TEX0);
-	}
+	Reset(tw0, TEX0, TEXA);
 }
+
 
 GSTextureCacheSW::Texture::~Texture()
 {
@@ -164,27 +133,29 @@ GSTextureCacheSW::Texture::~Texture()
 
 void GSTextureCacheSW::Texture::Reset(u32 tw0, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA)
 {
-	if (m_buff && (m_TEX0.TW != TEX0.TW || m_TEX0.TH != TEX0.TH))
+	// Each row needs at least 32 bytes unless the caller supplies a pitch.
+	const u32 minimum = GSLocalMemory::m_psm[TEX0.PSM].pal ? 5u : 3u;
+	const u32 width = tw0 ? tw0 : std::max<u32>(TEX0.TW, minimum);
+	if (m_buff)
 	{
-		_aligned_free(m_buff);
-		m_buff = nullptr;
+		// Equal logical dimensions can still use different row pitches or
+		// expand a one-byte index into a four-byte color.
+		const bool different_layout = m_TEX0.TW != TEX0.TW || m_TEX0.TH != TEX0.TH ||
+		                              m_TEX0.PSM != TEX0.PSM || m_tw != width;
+		if (different_layout)
+		{
+			_aligned_free(m_buff);
+			m_buff = nullptr;
+		}
 	}
 
-	m_tw = tw0;
+	m_tw = width;
 	m_age = 0;
 	m_complete = false;
 	m_p2t = nullptr;
 	m_TEX0 = TEX0;
 	m_TEXA = TEXA;
-
-	if (m_tw == 0)
-	{
-		m_tw = std::max<int>(m_TEX0.TW, GSLocalMemory::m_psm[m_TEX0.PSM].pal == 0 ? 3 : 5); // makes one row 32 bytes at least, matches the smallest block size that is allocated for m_buff
-	}
-
-	memset(m_valid, 0, sizeof(m_valid));
-
-	m_sharedbits = GSUtil::HasSharedBitsPtr(m_TEX0.PSM);
+	std::memset(m_valid, 0, sizeof(m_valid));
 
 	m_offset = g_gs_renderer->m_mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM);
 	m_pages = m_offset.pageLooperForRect(GSVector4i(0, 0, 1 << TEX0.TW, 1 << TEX0.TH));
@@ -217,19 +188,15 @@ bool GSTextureCacheSW::Texture::Update(const GSVector4i& rect)
 
 	r = r.ralign<Align_Outside>(bs);
 
-	if (r.eq(GSVector4i(0, 0, tw, th)))
-	{
-		m_complete = true; // lame, but better than nothing
-	}
-
+	const u32 pitch = (1u << m_tw) << shift;
 	if (!m_buff)
 	{
-		const u32 pitch = (1 << m_tw) << shift;
-		const size_t size = pitch * th * 4;
-
+		const size_t size = static_cast<size_t>(pitch) * th * 4;
 		m_buff = _aligned_malloc(size, VECTOR_ALIGNMENT);
 		if (!m_buff)
+		{
 			return false;
+		}
 
 		// This _shouldn't_ be necessary, but apparently our texture min/max is wrong somewhere,
 		// and we end up sampling from "random" malloc memory, which breaks GS dump runs.
@@ -244,9 +211,7 @@ bool GSTextureCacheSW::Texture::Update(const GSVector4i& rect)
 
 	GSLocalMemory::readTextureBlock rtxbP = psm.rtxbP;
 
-	u32 pitch = (1 << m_tw) << shift;
-
-	u8* dst = (u8*)m_buff + pitch * r.top;
+	u8* dst = static_cast<u8*>(m_buff) + pitch * r.top;
 
 	int block_pitch = pitch * bs.y;
 
@@ -262,17 +227,15 @@ bool GSTextureCacheSW::Texture::Update(const GSVector4i& rect)
 		{
 			for (; bn.blkX() < right; bn.nextBlockX())
 			{
-				int i = (bn.blkY() << 7) + bn.blkX();
-				u32 block = bn.value();
-
-				u32 row = i >> 5;
-				u32 col = 1 << (i & 31);
+				const u32 i = (bn.blkY() << 7) + bn.blkX();
+				const u32 row = i >> 5;
+				const u32 col = 1u << (i & 31);
 
 				if ((m_valid[row] & col) == 0)
 				{
 					m_valid[row] |= col;
 
-					rtxbP(mem, block, &dst[bn.blkX() << shift], pitch, m_TEXA);
+					rtxbP(mem, bn.value(), &dst[bn.blkX() << shift], pitch, m_TEXA);
 
 					blocks++;
 				}
@@ -304,14 +267,23 @@ bool GSTextureCacheSW::Texture::Update(const GSVector4i& rect)
 
 	if (blocks > 0)
 	{
-		g_perfmon.Put(GSPerfMon::Unswizzle, bs.x * bs.y * blocks << shift);
+		// The destination block offset includes the block width, but
+		// the texel count already accounts for it.
+		const u32 texel_shift = psm.pal == 0 ? 2u : 0u;
+		g_perfmon.Put(GSPerfMon::Unswizzle, bs.x * bs.y * blocks << texel_shift);
 	}
 
+	// Failed allocations must remain retryable on the next lookup.
+	m_complete = r.eq(GSVector4i(0, 0, tw, th));
 	return true;
 }
 
 bool GSTextureCacheSW::Texture::Save(const std::string& fn) const
 {
+	if (!m_buff)
+	{
+		return false;
+	}
 	const u32* RESTRICT clut = g_gs_renderer->m_mem.m_clut;
 
 	const u32 w = 1 << m_TEX0.TW;
