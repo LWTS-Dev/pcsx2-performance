@@ -4,6 +4,8 @@ This fork focuses on making PS1 and PS2 games better to play. Optional settings 
 
 ## Changes
 
+[Preview 2 settings](docs/presentation.md) | [Display and guest frametimes](docs/presentation-follow-up.md) | [Update notes](docs/updates.md)
+
 See the [release changelog](CHANGELOG.md), [development results and profiler captures](docs/measurements/development-results.md), and [Nightly comparison](docs/measurements/nightly-comparison.md).
 
 ### CPU, memory and transfers

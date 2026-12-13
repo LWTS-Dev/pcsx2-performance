@@ -2,7 +2,15 @@
 
 An unofficial PCSX2 fork focused on shorter load times and steadier gameplay for PS1 and PS2 games. Optional settings relax console timing to improve the play experience.
 
-[Windows downloads](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/windows-preview-1) | [Linux AppImage](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/linux-preview-1)
+[Windows downloads](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/windows-preview-2) | [Linux AppImage](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/linux-preview-2)
+
+## Presentation update
+
+Graphics > Presentation adds automatic scan detection and proportional display fitting. Interlaced games keep deinterlacing when the renderer cannot confirm a complete frame. On Windows, Direct3D 12 builds with Intel XeFG support offer optional 2x frame generation. It defaults to off.
+
+In one 4x combat scene, geometry interpolation reduced the median display interval from 16.69 to 8.31 ms. The game still advanced every 16.71 ms. A separate uncapped comparison measured 1.68 ms median wall time and 2.27 ms p95, slower than the 1.60 and 2.09 ms control.
+
+[Changelog](CHANGELOG.md) | [Update notes](docs/updates.md) | [Settings and build instructions](docs/presentation.md) | [Performance data](docs/presentation-follow-up.md)
 
 ## Technical changes
 
