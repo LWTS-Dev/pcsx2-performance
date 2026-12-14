@@ -540,6 +540,10 @@ protected:
 	std::array<PrivateColorImage, 2> m_private_color_images;
 	std::unique_ptr<GSTexture> m_private_index_image;
 	u64 m_private_index_generation = 0;
+	std::unique_ptr<GSTexture> m_bank_image;
+	u64 m_bank_generation = 0;
+	u64 m_bank_tex0 = 0;
+	u64 m_bank_texa = 0;
 	Source* m_temporary_source = nullptr; // invalidated after the draw
 	GSTexture* m_temporary_z = nullptr; // invalidated after the draw
 	TempZAddress m_temporary_z_info;
@@ -619,6 +623,7 @@ public:
 	GSVector4i TranslateAlignedRectByPage(Target* t, u32 sbp, u32 spsm, u32 sbw, GSVector4i src_r, bool is_invalidation = false);
 	void DirtyRectByPage(u32 sbp, u32 spsm, u32 sbw, Target* t, GSVector4i src_r);
 	void DirtyRectByPageOld(u32 sbp, u32 spsm, u32 sbw, Target* t, GSVector4i src_r);
+	Source* LookupBankSource(GSLocalMemory& memory, u64 generation, const GIFRegTEX0& tex0, const GIFRegTEXA& texa);
 	Source* LookupPrivateSource(const GSState::PrivateIndexedTexture& atlas, u64 generation, const GIFRegTEX0& tex0, const GIFRegTEXA& texa);
 	GSTexture* LookupPaletteSource(u32 CBP, u32 CPSM, u32 CBW, GSVector2i& offset, float* scale, const GSVector2i& size);
 	std::shared_ptr<Palette> LookupPaletteObject(const u32* clut, u16 pal, bool need_gs_texture);

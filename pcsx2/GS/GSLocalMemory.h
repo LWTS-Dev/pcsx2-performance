@@ -672,7 +672,7 @@ protected:
 	std::unordered_map<u64, std::vector<GSVector2i>*> m_p2tmap;
 
 public:
-	GSLocalMemory();
+	explicit GSLocalMemory(bool secondary = false);
 	~GSLocalMemory();
 
 	PCSX2_FORCE_INLINE u8* vm8() const { return m_vm8; }

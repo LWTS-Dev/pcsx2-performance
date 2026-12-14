@@ -47,15 +47,21 @@ GSLocalMemory::readImage GSLocalMemory::m_readImageX;
 
 //
 
-GSLocalMemory::GSLocalMemory()
+GSLocalMemory::GSLocalMemory(bool secondary)
 	: m_clut(this)
 {
 	m_vm8 = (u8*)GSAllocateWrappedMemory(m_vmsize, 4);
+	if (!m_vm8 && secondary)
+		return;
 	if (!m_vm8)
 		pxFailRel("Failed to allocate GS memory storage.");
 
 	memset(m_vm8, 0, m_vmsize);
 
+	// Extra banks share the already initialized format tables. Never rewrite
+	// those tables while a rasterizer might be using them.
+	if (secondary)
+		return;
 	MULTI_ISA_SELECT(GSLocalMemoryPopulateFunctions)(*this);
 
 	for (psm_t& psm : m_psm)

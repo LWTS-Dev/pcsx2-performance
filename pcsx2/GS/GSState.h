@@ -14,6 +14,8 @@
 #include "GS/GSVector.h"
 #include "GSAlignedClass.h"
 
+#include <vector>
+
 class GSDumpBase;
 
 class GSState : public GSAlignedClass<32>
@@ -123,6 +125,7 @@ private:
 	void GIFRegHandlerTRXREG(const GIFReg* RESTRICT r);
 	void GIFRegHandlerTRXDIR(const GIFReg* RESTRICT r);
 	void GIFRegHandlerHWREG(const GIFReg* RESTRICT r);
+	void GIFRegHandlerBankTransfer(const GIFReg* RESTRICT r);
 	void GIFRegHandlerPrivateTextureControl(const GIFReg* RESTRICT r);
 	void GIFRegHandlerPrivateTextureData(const GIFReg* RESTRICT r);
 
@@ -324,12 +327,35 @@ public:
 	};
 
 	void DiscardPrivateTexture();
+	static constexpr u32 BANK_COUNT = 8;
+	u32 GetLocalMemorySize() const { return (1 + m_bank_count) * VM_SIZE; }
+	u32 GetTextureWindow() const { return m_texture_window; }
+	u64 GetBankGeneration() const { return m_bank_generation; }
+	const u8* GetExtendedMemory(u32 bank) const { return m_banks.at(bank - 1)->vm8(); }
+	GSLocalMemory* TextureBank(u32 block) const
+	{
+		if (!m_texture_window)
+			return nullptr;
+		const u32 page = block / GS_BLOCKS_PER_PAGE;
+		const u32 first = m_texture_window & 511u;
+		const u32 last = (m_texture_window >> 9) & 511u;
+		return page >= first && page <= last ? m_banks[(m_texture_window >> 18) - 1].get() : nullptr;
+	}
 	std::shared_ptr<const PrivateIndexedTexture> GetBoundPrivateTexture(const GIFRegTEX0& tex0) const;
 	u64 GetPrivateTextureGeneration() const { return m_private_texture_generation; }
 
 private:
 	std::shared_ptr<PrivateIndexedTexture> m_private_texture;
 	u64 m_private_texture_generation = 0;
+	using Banks = std::array<std::unique_ptr<GSLocalMemory>, BANK_COUNT - 1>;
+	Banks m_banks{};
+	u32 m_bank_count = 0;
+	u32 m_texture_window = 0;
+	u64 m_bank_generation = 0;
+	void ResetBanks();
+	void BanksChanged();
+	bool AllocateBanks(u32 count);
+	static bool ValidWindow(u32 window, u32 count);
 
 public:
 	GSLocalMemory m_mem;
@@ -385,7 +411,7 @@ public:
 
 	void IncDraw();
 
-	static constexpr u32 STATE_VERSION = 11;
+	static constexpr u32 STATE_VERSION = 13;
 
 #define PRIM_REG_MASK 0x7FF
 #define MIPTBP_REG_MASK ((1ULL << 60) - 1ULL)
@@ -566,6 +592,8 @@ public:
 	virtual void Draw() = 0;
 	virtual void PurgeTextureCache(bool sources, bool targets, bool hash_cache);
 	virtual void ReadbackTextureCache();
+	virtual void PrepareBankRead();
+	virtual void ClearBankSources() {}
 	virtual void CopySnapshotVRAM(u8* destination);
 	virtual void InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) {}
 	virtual void InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) {}

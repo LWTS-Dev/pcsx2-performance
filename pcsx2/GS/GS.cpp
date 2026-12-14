@@ -1151,8 +1151,6 @@ bool GSSaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspe
 
 #ifdef _WIN32
 
-static HANDLE s_fh = nullptr;
-
 namespace
 {
 	struct GSFileMappingDeleter
@@ -1225,12 +1223,6 @@ namespace
 
 void* GSAllocateWrappedMemory(const size_t size, const size_t repeat)
 {
-	if (s_fh)
-	{
-		Console.Error("GS wrapped memory is already allocated; skipping allocation.");
-		return nullptr;
-	}
-
 	if (size == 0)
 	{
 		Console.Error("GS wrapped memory view size is zero; skipping allocation.");
@@ -1307,18 +1299,12 @@ void* GSAllocateWrappedMemory(const size_t size, const size_t repeat)
 	}
 
 	DbgCon.WriteLn("fifo_alloc(): Mapped %zu repeats of %zu bytes at %p.", repeat, size, base);
-	s_fh = mapping.release();
+	// Each mapped view keeps the section alive after the local handle closes.
 	return views.release();
 }
 
 void GSFreeWrappedMemory(void* const ptr, const size_t size, const size_t repeat)
 {
-	if (!s_fh)
-	{
-		Console.Error("No GS file mapping handle is allocated; skipping release.");
-		return;
-	}
-
 	if (!ptr)
 	{
 		Console.Error("GS wrapped memory address is null; skipping release.");
@@ -1344,7 +1330,6 @@ void GSFreeWrappedMemory(void* const ptr, const size_t size, const size_t repeat
 	}
 
 	{
-		const GSFileMappingOwner mapping(s_fh);
 		const GSWrappedViewDeleter view_deleter{
 			.process = GetCurrentProcess(),
 			.view_size = size,
@@ -1352,7 +1337,6 @@ void GSFreeWrappedMemory(void* const ptr, const size_t size, const size_t repeat
 			.tail_state = GSPlaceholderTailState::Absent};
 		const GSWrappedViewOwner views(ptr, view_deleter);
 	}
-	s_fh = nullptr;
 }
 
 #else
@@ -1362,57 +1346,47 @@ void GSFreeWrappedMemory(void* const ptr, const size_t size, const size_t repeat
 #include <fcntl.h>
 #include <unistd.h>
 
-static int s_shm_fd = -1;
-
 void* GSAllocateWrappedMemory(size_t size, size_t repeat)
 {
-	pxAssert(s_shm_fd == -1);
+	if (!size || !repeat || size > std::numeric_limits<size_t>::max() / repeat)
+		return nullptr;
 
-	const char* file_name = "/GS.mem";
-	s_shm_fd = shm_open(file_name, O_RDWR | O_CREAT | O_EXCL, 0600);
-	if (s_shm_fd != -1)
+	const std::string name = fmt::format("/GS.mem.{}", getpid());
+	const int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+	if (fd < 0)
+		return nullptr;
+	shm_unlink(name.c_str());
+	if (ftruncate(fd, size) < 0)
 	{
-		shm_unlink(file_name); // file is deleted but descriptor is still open
-	}
-	else
-	{
-		fprintf(stderr, "Failed to open %s due to %s\n", file_name, strerror(errno));
+		close(fd);
 		return nullptr;
 	}
 
-	if (ftruncate(s_shm_fd, repeat * size) < 0)
+	const size_t length = size * repeat;
+	void* const base = mmap(nullptr, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base == MAP_FAILED)
 	{
-		fprintf(stderr, "Failed to reserve memory due to %s\n", strerror(errno));
+		close(fd);
+		return nullptr;
 	}
 
-	void* fifo = mmap(nullptr, size * repeat, PROT_READ | PROT_WRITE, MAP_SHARED, s_shm_fd, 0);
-
-	for (size_t i = 1; i < repeat; i++)
+	for (size_t i = 0; i < repeat; i++)
 	{
-		void* base = (u8*)fifo + size * i;
-		u8* next = (u8*)mmap(base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, s_shm_fd, 0);
-		if (next != base)
+		void* const address = static_cast<u8*>(base) + size * i;
+		if (mmap(address, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
 		{
-			fprintf(stderr, "Fail to mmap contiguous segment\n");
+			munmap(base, length);
+			close(fd);
+			return nullptr;
 		}
 	}
-
-	return fifo;
+	close(fd);
+	return base;
 }
 
 void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
 {
-	pxAssert(s_shm_fd >= 0);
-
-	if (s_shm_fd < 0)
-	{
-		return;
-	}
-
 	munmap(ptr, size * repeat);
-
-	close(s_shm_fd);
-	s_shm_fd = -1;
 }
 
 #endif

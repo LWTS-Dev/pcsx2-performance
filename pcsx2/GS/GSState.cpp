@@ -172,6 +172,8 @@ std::string GSState::GetDrawDumpPath(const char* format, ...)
 void GSState::Reset(bool hardware_reset)
 {
 	Flush(GSFlushReason::RESET);
+	if (hardware_reset)
+		ResetBanks();
 	m_private_texture.reset();
 	++m_private_texture_generation;
 
@@ -816,6 +818,7 @@ void GSState::ResetHandlers()
 	m_fpGIFRegHandlers[GIF_A_D_REG_HWREG] = &GSState::GIFRegHandlerHWREG;
 	m_fpGIFRegHandlers[GIF_A_D_REG_PRIVATE_TEX_CONTROL] = &GSState::GIFRegHandlerPrivateTextureControl;
 	m_fpGIFRegHandlers[GIF_A_D_REG_PRIVATE_TEX_DATA] = &GSState::GIFRegHandlerPrivateTextureData;
+	m_fpGIFRegHandlers[GIF_A_D_REG_BANK_TRANSFER] = &GSState::GIFRegHandlerBankTransfer;
 
 	m_fpGIFRegHandlers[GIF_A_D_REG_SIGNAL] = &GSState::GIFRegHandlerNull;
 	m_fpGIFRegHandlers[GIF_A_D_REG_FINISH] = &GSState::GIFRegHandlerNull;
@@ -1688,7 +1691,10 @@ void GSState::ApplyTEX0(GIFRegTEX0& TEX0)
 	{
 		m_mem.m_clut.ClearDrawInvalidity();
 		m_mem.m_clut.SetNextCLUTTEX0(TEX0.U64);
-		CheckCLUTValidity();
+		if (TextureBank(TEX0.CBP))
+			FlushWrite();
+		else
+			CheckCLUTValidity();
 	}
 
 	// Even if TEX0 did not change, a new palette may have been uploaded and will overwrite the currently queued for drawing.
@@ -1716,7 +1722,10 @@ void GSState::ApplyTEX0(GIFRegTEX0& TEX0)
 
 	m_env.CTXT[i].TEX0 = TEX0;
 
-	if (wt)
+	GSLocalMemory* const palette_bank = TextureBank(TEX0.CBP);
+	if (wt && palette_bank)
+		m_mem.m_clut.Write(TEX0, m_env.TEXCLUT, palette_bank);
+	else if (wt)
 	{
 		GIFRegBITBLTBUF BITBLTBUF = {};
 		GSVector4i r;
@@ -2306,8 +2315,16 @@ void GSState::GIFRegHandlerTRXDIR(const GIFReg* RESTRICT r)
 			m_tr.Init(m_env.TRXPOS, m_env.TRXREG, m_env.BITBLTBUF, false);
 			break;
 		case 2: // local -> local
-			CheckWriteOverlap(true, true);
-			Move();
+			if (TextureBank(m_env.BITBLTBUF.SBP) || TextureBank(m_env.BITBLTBUF.DBP))
+			{
+				Flush(GSFlushReason::CONTEXTCHANGE);
+				GSState::Move(); // The hardware fast path only sees native targets.
+			}
+			else
+			{
+				CheckWriteOverlap(true, true);
+				Move();
+			}
 			break;
 		default: // 3 deactivated as stated by manual. Tested on hardware and no transfers happen.
 			break;
@@ -2323,8 +2340,165 @@ void GSState::PrivateIndexedTexture::FinishUpload()
 		std::memcpy(indices.data() + row * WIDTH, last, WIDTH);
 }
 
+void GSState::ResetBanks()
+{
+	m_banks = {};
+	m_bank_count = 0;
+	m_texture_window = 0;
+	++m_bank_generation;
+}
+
+void GSState::BanksChanged()
+{
+	++m_bank_generation;
+	m_mem.m_clut.InvalidateRange(0, GS_MAX_BLOCKS - 1);
+	ClearBankSources();
+}
+
+bool GSState::ValidWindow(u32 window, u32 count)
+{
+	const u32 bank = window >> 18;
+	return !window || (bank && bank <= count && (window & 511u) <= ((window >> 9) & 511u));
+}
+
+bool GSState::AllocateBanks(u32 count)
+{
+	if (count >= BANK_COUNT)
+		return false;
+	while (m_bank_count < count)
+	{
+		std::unique_ptr<GSLocalMemory> bank = std::make_unique<GSLocalMemory>(true);
+		if (!bank->vm8())
+			return false;
+		m_banks[m_bank_count++] = std::move(bank);
+	}
+	return true;
+}
+
+// GSB1 keeps the GS register layout and wrapping rules intact. A guest
+// transfers complete 8 KiB pages through the native 4 MiB window.
+void GSState::GIFRegHandlerBankTransfer(const GIFReg* RESTRICT r)
+{
+	if (!GSConfig.GuestTexturePort && !GSDumpReplayer::IsReplayingDump())
+		return;
+	if (m_tr.end > 0 && m_tr.end < m_tr.total)
+		return;
+
+	const u32 command = r->U32[0];
+	// GSB2 routes texture, palette and host upload bases to a separate
+	// memory plane. Draw targets and display circuits keep native addressing.
+	if (r->U32[1] == 0x47534232u)
+	{
+		if (command == m_texture_window || !ValidWindow(command, BANK_COUNT - 1))
+			return;
+		if (!AllocateBanks(command >> 18))
+			return;
+		Flush(GSFlushReason::CONTEXTCHANGE);
+		BanksChanged();
+		m_texture_window = command;
+		return;
+	}
+	if (r->U32[1] != 0x47534231u)
+		return;
+	const u32 local_page = command & 0x1ffu;
+	const u32 bank_page = (command >> 9) & 0xfffu;
+	const u32 pages = ((command >> 21) & 0x1ffu) + 1;
+	const u32 operation = command >> 30;
+	if (operation == 3 || pages > GS_MAX_PAGES - local_page || bank_page < GS_MAX_PAGES ||
+		bank_page + pages > BANK_COUNT * GS_MAX_PAGES)
+		return;
+
+	if (operation != 1 && GSIsHardwareRenderer() && GSConfig.HWDownloadMode > GSHardwareDownloadMode::EnabledForceFull)
+		return;
+
+	const u32 required_banks = (bank_page + pages - 1) / GS_MAX_PAGES;
+	if (!AllocateBanks(required_banks))
+		return;
+
+	Flush(GSFlushReason::CONTEXTCHANGE);
+	u8* const local = m_mem.m_vm8 + local_page * GS_PAGE_SIZE;
+	const u32 bank_offset = bank_page % GS_MAX_PAGES * GS_PAGE_SIZE;
+	const u32 bytes = pages * GS_PAGE_SIZE;
+	// Hardware targets can hold newer draws than the CPU's local memory.
+	// Snapshot in draw order without changing unrelated pages. Software
+	// workers only need to finish the pending raster jobs.
+	std::unique_ptr<u8[]> snapshot;
+	const u8* source = local;
+	if (operation != 1)
+	{
+		if (GSIsHardwareRenderer())
+		{
+			snapshot = std::make_unique_for_overwrite<u8[]>(VM_SIZE);
+			CopySnapshotVRAM(snapshot.get());
+			source = snapshot.get() + local_page * GS_PAGE_SIZE;
+		}
+		else
+		{
+			PrepareBankRead();
+		}
+	}
+
+	const u32 first_bank = bank_page / GS_MAX_PAGES - 1;
+	u8* const first = m_banks[first_bank]->vm8() + bank_offset;
+	const u32 span = std::min(bytes, VM_SIZE - bank_offset);
+	u8* const second = span < bytes ? m_banks[first_bank + 1]->vm8() : nullptr;
+	if (operation != 1)
+		BanksChanged();
+	if (operation == 0)
+	{
+		std::memcpy(first, source, span);
+		if (second)
+			std::memcpy(second, source + span, bytes - span);
+		return;
+	}
+
+	// Describe exact physical pages as CT32 strips. This uses the same
+	// overlap and synchronization paths as a native host upload without
+	// discarding unrelated color and depth targets.
+	for (u32 done = 0; done < pages;)
+	{
+		const u32 width = std::min(16u, pages - done);
+		const u32 rows = (pages - done) / width;
+		GIFRegBITBLTBUF blit = {};
+		blit.DBP = (local_page + done) * GS_BLOCKS_PER_PAGE;
+		blit.DBW = width;
+		blit.DPSM = PSMCT32;
+		const GSVector4i rect(0, 0, static_cast<int>(width * 64), static_cast<int>(rows * 32));
+		InvalidateVideoMem(blit, rect);
+		RecordUpload(blit, rect, EEGS_TransferType::EE_to_GS);
+		done += width * rows;
+	}
+
+	const auto transfer = [&](u8* bank, u32 offset, u32 length) {
+		if (operation == 2 && !snapshot)
+		{
+			std::swap_ranges(local + offset, local + offset + length, bank);
+			return;
+		}
+		std::memcpy(local + offset, bank, length);
+		if (operation == 2)
+			std::memcpy(bank, source + offset, length);
+	};
+	transfer(first, 0, span);
+	if (second)
+		transfer(second, span, bytes - span);
+
+	m_mem.m_clut.InvalidateRange(local_page * GS_BLOCKS_PER_PAGE, (local_page + pages) * GS_BLOCKS_PER_PAGE - 1);
+}
+
+void GSState::PrepareBankRead()
+{
+	ReadbackTextureCache();
+}
+
 void GSState::DiscardPrivateTexture()
 {
+	if (m_bank_count)
+	{
+		Flush(GSFlushReason::CONTEXTCHANGE);
+		ClearBankSources();
+		ResetBanks();
+	}
 	if (m_private_texture)
 	{
 		Flush(GSFlushReason::CONTEXTCHANGE);
@@ -2477,7 +2651,8 @@ void GSState::FlushWrite()
 	// If the end isn't where it said it would be, we need to calculate the end point.
 	// Star Wars - The Clone Wars just sets the rect to 16x4095 then YOLO's about half a page, then kills the transfer.
 	// If we just nuke the whole lot, even though nothing has been transferred, we risk killing data we don't mean to.
-	if (m_tr.end < m_tr.total && GSIsHardwareRenderer())
+	GSLocalMemory* const bank = TextureBank(m_tr.m_blit.DBP);
+	if (!bank && m_tr.end < m_tr.total && GSIsHardwareRenderer())
 	{
 		const GSLocalMemory::psm_t& psm_s = GSLocalMemory::m_psm[m_tr.m_blit.DPSM];
 		// Convert to nibbles then back to bytes after, in case trbpp is 4.
@@ -2498,11 +2673,14 @@ void GSState::FlushWrite()
 		}
 	}
 
-	InvalidateVideoMem(m_env.BITBLTBUF, r);
+	if (bank)
+		BanksChanged();
+	else
+		InvalidateVideoMem(m_env.BITBLTBUF, r);
 
-	const GSLocalMemory::writeImage wi = GSLocalMemory::m_psm[m_env.BITBLTBUF.DPSM].wi;
+	const GSLocalMemory::writeImage wi = GSLocalMemory::m_psm[m_tr.m_blit.DPSM].wi;
 
-	wi(m_mem, m_tr.x, m_tr.y, &m_tr.buff[m_tr.start], len, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
+	wi(bank ? *bank : m_mem, m_tr.x, m_tr.y, &m_tr.buff[m_tr.start], len, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
 
 	m_tr.start += len;
 
@@ -3049,7 +3227,11 @@ void GSState::Write(const u8* mem, int len)
 	if (m_env.TRXDIR.XDIR == 3)
 		return;
 
-	CheckWriteOverlap(true, false);
+	GSLocalMemory* const bank = TextureBank(m_tr.m_blit.DBP);
+	if (!bank)
+		CheckWriteOverlap(true, false);
+	else if (!m_tr.end)
+		Flush(GSFlushReason::CONTEXTCHANGE);
 
 	if (!m_tr.Update(m_tr.w, m_tr.h, GSLocalMemory::m_psm[m_tr.m_blit.DPSM].trbpp, len))
 	{
@@ -3063,7 +3245,8 @@ void GSState::Write(const u8* mem, int len)
 	if (m_tr.end == 0)
 	{
 		const GSVector4i r = m_tr.rect;
-		RecordUpload(blit, r, EEGS_TransferType::EE_to_GS);
+		if (!bank)
+			RecordUpload(blit, r, EEGS_TransferType::EE_to_GS);
 
 		GL_CACHE("Write! %u ...  => 0x%x W:%d F:%s (DIR %d%d), dPos(%d %d) size(%d %d) draw %lld", s_transfer_n,
 			blit.DBP, blit.DBW, GSUtil::GetPSMName(blit.DPSM),
@@ -3073,9 +3256,12 @@ void GSState::Write(const u8* mem, int len)
 		if (len >= m_tr.total)
 		{
 			// received all data in one piece, no need to buffer it
-			InvalidateVideoMem(blit, r);
+			if (bank)
+				BanksChanged();
+			else
+				InvalidateVideoMem(blit, r);
 
-			psm.wi(m_mem, m_tr.x, m_tr.y, mem, m_tr.total, blit, m_tr.m_pos, m_tr.m_reg);
+			psm.wi(bank ? *bank : m_mem, m_tr.x, m_tr.y, mem, m_tr.total, blit, m_tr.m_pos, m_tr.m_reg);
 
 			m_tr.start = m_tr.end = m_tr.total;
 
@@ -3102,13 +3288,14 @@ void GSState::ReadFifoImage(u8* destination)
 	const int sy = m_env.TRXPOS.SSAY;
 	const GSVector4i r(sx, sy, sx + w, sy + h);
 
-	if (m_tr.x == sx && m_tr.y == sy)
+	GSLocalMemory* const bank = TextureBank(m_env.BITBLTBUF.SBP);
+	if (!bank && m_tr.x == sx && m_tr.y == sy)
 	{
 		InvalidateLocalMem(m_env.BITBLTBUF, r);
 	}
 
 	// Read the image all in one go.
-	m_mem.ReadImageX(m_tr.x, m_tr.y, destination, m_tr.total, m_env.BITBLTBUF, m_env.TRXPOS, m_env.TRXREG);
+	(bank ? *bank : m_mem).ReadImageX(m_tr.x, m_tr.y, destination, m_tr.total, m_env.BITBLTBUF, m_env.TRXPOS, m_env.TRXREG);
 
 	if (GSConfig.SaveTransferImages && GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
 	{
@@ -3117,7 +3304,7 @@ void GSState::ReadFifoImage(u8* destination)
 			s_n, (int)m_env.BITBLTBUF.SBP, (int)m_env.BITBLTBUF.SBW, GSUtil::GetPSMName(m_env.BITBLTBUF.SPSM),
 			r.left, r.top, r.right, r.bottom));
 
-		m_mem.SaveBMP(s, m_env.BITBLTBUF.SBP, m_env.BITBLTBUF.SBW, m_env.BITBLTBUF.SPSM, r.right, r.bottom);
+		(bank ? *bank : m_mem).SaveBMP(s, m_env.BITBLTBUF.SBP, m_env.BITBLTBUF.SBW, m_env.BITBLTBUF.SPSM, r.right, r.bottom);
 	}
 }
 
@@ -3134,7 +3321,8 @@ void GSState::Read(u8* mem, int len)
 		return;
 	}
 
-	CheckWriteOverlap(false, true);
+	if (!TextureBank(m_env.BITBLTBUF.SBP))
+		CheckWriteOverlap(false, true);
 	const u16 bpp = GSLocalMemory::m_psm[m_env.BITBLTBUF.SPSM].trbpp;
 	if (!m_tr.Update(m_env.TRXREG.RRW, m_env.TRXREG.RRH, bpp, len))
 	{
@@ -3301,8 +3489,14 @@ void GSState::Move()
 		m_env.TRXPOS.DIRX, m_env.TRXPOS.DIRY,
 		sx, sy, dx, dy, w, h);
 
-	InvalidateLocalMem(m_env.BITBLTBUF, GSVector4i(sx, sy, sx + w, sy + h));
-	InvalidateVideoMem(m_env.BITBLTBUF, GSVector4i(dx, dy, dx + w, dy + h));
+	GSLocalMemory* const source_bank = TextureBank(m_env.BITBLTBUF.SBP);
+	GSLocalMemory* const destination_bank = TextureBank(m_env.BITBLTBUF.DBP);
+	if (!source_bank)
+		InvalidateLocalMem(m_env.BITBLTBUF, GSVector4i(sx, sy, sx + w, sy + h));
+	if (!destination_bank)
+		InvalidateVideoMem(m_env.BITBLTBUF, GSVector4i(dx, dy, dx + w, dy + h));
+	else
+		BanksChanged();
 	const bool overlaps = m_env.BITBLTBUF.SBP == m_env.BITBLTBUF.DBP;
 	const bool intersect = overlaps && !(GSVector4i(sx, sy, sx + w, sy + h).rintersect(GSVector4i(dx, dy, dx + w, dy + h)).rempty());
 
@@ -3348,8 +3542,9 @@ void GSState::Move()
 	r.right = r.left + m_env.TRXREG.RRW;
 	r.bottom = r.top + m_env.TRXREG.RRH;
 
-	RecordUpload(m_env.BITBLTBUF, r, EEGS_TransferType::GS_to_GS);
-	if (CopyDisjointBlocks(m_mem, spo, dpo, m_env.TRXPOS, w, h))
+	if (!destination_bank)
+		RecordUpload(m_env.BITBLTBUF, r, EEGS_TransferType::GS_to_GS);
+	if (!source_bank && !destination_bank && CopyDisjointBlocks(m_mem, spo, dpo, m_env.TRXPOS, w, h))
 	{
 		m_env.TRXDIR.XDIR = 3;
 		return;
@@ -3431,7 +3626,15 @@ void GSState::Move()
 		}
 	};
 
-	if (spsm.trbpp == dpsm.trbpp && spsm.trbpp >= 16)
+	if (source_bank || destination_bank)
+	{
+		GSLocalMemory& source = source_bank ? *source_bank : m_mem;
+		GSLocalMemory& destination = destination_bank ? *destination_bank : m_mem;
+		copy(dpo, spo, [&](u32 doff, u32 soff) {
+			(destination.*dpsm.wpa)(doff, (source.*spsm.rpa)(soff));
+		});
+	}
+	else if (spsm.trbpp == dpsm.trbpp && spsm.trbpp >= 16)
 	{
 		if (spsm.trbpp == 32)
 		{
@@ -3933,7 +4136,8 @@ bool GSState::RestoreFifo(const u8* tail, size_t available)
 	}
 	int x = m_tr.m_pos.SSAX;
 	int y = m_tr.m_pos.SSAY;
-	m_mem.ReadImageX(x, y, m_tr.buff, m_tr.total, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
+	GSLocalMemory* const bank = TextureBank(m_tr.m_blit.SBP);
+	(bank ? *bank : m_mem).ReadImageX(x, y, m_tr.buff, m_tr.total, m_tr.m_blit, m_tr.m_pos, m_tr.m_reg);
 	return true;
 }
 
@@ -3944,9 +4148,12 @@ void GSState::CopySnapshotVRAM(u8* destination)
 
 int GSState::Freeze(freezeData* fd, bool sizeonly, bool snapshot)
 {
-	const u32 version = m_private_texture ? (m_private_texture->full_view ? STATE_VERSION : 10) : 9;
+	const u32 base_version = m_private_texture ? (m_private_texture->full_view ? 11 : 10) : 9;
+	const u32 bank_bytes = m_bank_count * VM_SIZE;
+	const u32 version = m_texture_window ? STATE_VERSION : (bank_bytes ? 12 : base_version);
+	const int bank_size = bank_bytes ? static_cast<int>((m_texture_window ? 3 : 2) * sizeof(u32) + bank_bytes) : 0;
 	const int pending = PendingFifoBytes();
-	const int state_size = GetSaveStateSize(version) + static_cast<int>(m_private_texture ? m_private_texture->written : 0) +
+	const int state_size = bank_size + GetSaveStateSize(base_version) + static_cast<int>(m_private_texture ? m_private_texture->written : 0) +
 	                       (pending ? fifo_header_size + pending : 0);
 	if (sizeonly)
 	{
@@ -3965,6 +4172,15 @@ int GSState::Freeze(freezeData* fd, bool sizeonly, bool snapshot)
 	u8* data = fd->data;
 
 	WriteState(data, &version);
+	if (bank_bytes)
+	{
+		WriteState(data, &base_version);
+		WriteState(data, &bank_bytes);
+		if (m_texture_window)
+			WriteState(data, &m_texture_window);
+		for (u32 i = 0; i < m_bank_count; i++)
+			WriteState(data, m_banks[i]->vm8(), VM_SIZE);
+	}
 	WriteState(data, &m_env.PRIM);
 	WriteState(data, &m_env.PRMODECONT);
 	WriteState(data, &m_env.TEXCLUT);
@@ -4096,7 +4312,39 @@ int GSState::Defrost(const freezeData* const fd)
 		return -1;
 	}
 
-	const int required_state_bytes = GetSaveStateSize(static_cast<int>(version));
+	// Only banked states use the new envelope. Validate its length before
+	// reading a single byte of bank storage or resetting the active GS.
+	u32 bank_bytes = 0;
+	Banks restored{};
+	u32 window = 0;
+	int bank_size = 0;
+	if (version == 12 || version == 13)
+	{
+		const bool mapped = version == 13;
+		const int header = (mapped ? 4 : 3) * state_header_bytes;
+		if (fd->size < header || (!GSConfig.GuestTexturePort && !GSDumpReplayer::IsReplayingDump()))
+			return -1;
+		ReadState(&version, data);
+		ReadState(&bank_bytes, data);
+		if (version < 9 || version > 11 || bank_bytes == 0 || bank_bytes % VM_SIZE != 0 ||
+			bank_bytes > (BANK_COUNT - 1) * VM_SIZE || bank_bytes > static_cast<u32>(fd->size - header))
+			return -1;
+		if (mapped)
+			ReadState(&window, data);
+		if (!ValidWindow(window, bank_bytes / VM_SIZE))
+			return -1;
+		for (u32 i = 0; i < bank_bytes / VM_SIZE; i++)
+		{
+			restored[i] = std::make_unique<GSLocalMemory>(true);
+			if (!restored[i]->vm8())
+				return -1;
+			std::memcpy(restored[i]->vm8(), data, VM_SIZE);
+			data += VM_SIZE;
+		}
+		bank_size = header - state_header_bytes + static_cast<int>(bank_bytes);
+	}
+
+	const int required_state_bytes = bank_size + GetSaveStateSize(static_cast<int>(version));
 	if (fd->size < required_state_bytes)
 	{
 		Console.Error("GS: Savestate is truncated (%d bytes, expected at least %d). Load aborted.", fd->size, required_state_bytes);
@@ -4133,6 +4381,9 @@ int GSState::Defrost(const freezeData* const fd)
 
 	Reset(true);
 	m_private_texture = std::move(private_texture);
+	m_banks = std::move(restored);
+	m_bank_count = bank_bytes / VM_SIZE;
+	m_texture_window = window;
 
 	ReadState(&m_env.PRIM, data);
 

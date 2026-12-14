@@ -203,7 +203,8 @@ bool GSTextureCacheSW::Texture::Update(const GSVector4i& rect)
 		std::memset(m_buff, 0, size);
 	}
 
-	GSLocalMemory& mem = g_gs_renderer->m_mem;
+	GSLocalMemory* const bank = g_gs_renderer->TextureBank(m_TEX0.TBP0);
+	GSLocalMemory& mem = bank ? *bank : g_gs_renderer->m_mem;
 
 	GSOffset off = m_offset;
 

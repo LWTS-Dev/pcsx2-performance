@@ -1522,6 +1522,58 @@ GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, c
 	return src;
 }
 
+GSTextureCache::Source* GSTextureCache::LookupBankSource(GSLocalMemory& memory, u64 generation,
+	const GIFRegTEX0& tex0, const GIFRegTEXA& texa)
+{
+	if (tex0.TW > 10 || tex0.TH > 10)
+		return nullptr;
+
+	const GSVector4i rect(0, 0, 1 << tex0.TW, 1 << tex0.TH);
+	const auto& psm = GSLocalMemory::m_psm[tex0.PSM];
+	const bool indexed = psm.pal != 0;
+	InvalidateTemporarySource();
+	if (!m_bank_image || m_bank_generation != generation || m_bank_tex0 != tex0.U64 || m_bank_texa != texa.U64)
+	{
+		// Decode whole swizzled blocks, then upload only the declared dimensions.
+		const GSVector4i blocks = rect.ralign<Align_Outside>(psm.bs);
+		const int pitch = blocks.z * (indexed ? 1 : 4);
+		const auto read = indexed ? psm.rtxP : psm.rtx;
+		if (!read || pitch <= 0 || blocks.w <= 0 || static_cast<size_t>(pitch) * blocks.w > UNSWIZZLE_BUFFER_SIZE)
+			return nullptr;
+		read(memory, memory.GetOffset(tex0.TBP0, tex0.TBW, tex0.PSM), blocks, s_unswizzle_buffer, pitch, texa);
+		const auto format = indexed ? GSTexture::Format::UNorm8 : GSTexture::Format::Color;
+		std::unique_ptr<GSTexture> image(g_gs_device->CreateTexture(rect.z, rect.w, 1, format));
+		if (!image || !image->Update(rect, s_unswizzle_buffer, pitch))
+			return nullptr;
+		m_bank_image = std::move(image);
+		m_bank_generation = generation;
+		m_bank_tex0 = tex0.U64;
+		m_bank_texa = texa.U64;
+	}
+
+	Source* const src = new Source(tex0, texa);
+	m_temporary_source = src;
+	src->m_texture = m_bank_image.get();
+	src->m_scale = 1.0f;
+	src->m_shared_texture = true;
+	src->m_complete_layers = 1;
+	src->m_valid_rect = rect;
+	src->m_unscaled_size = GSVector2i(rect.z, rect.w);
+	if (indexed)
+	{
+		if (GSTexture* gpu_clut = g_gs_renderer->m_mem.m_clut.GetGPUTexture())
+			AttachPaletteToSource(src, gpu_clut);
+		else
+		{
+			src->m_palette_obj = m_palette_map.LookupPalette(psm.pal, true);
+			src->m_palette = src->m_palette_obj->GetPaletteGSTexture();
+			src->m_alpha_minmax = src->m_palette_obj->GetAlphaMinMax();
+			src->m_valid_alpha_minmax = true;
+		}
+	}
+	return src;
+}
+
 GSTextureCache::Source* GSTextureCache::LookupPrivateSource(const GSState::PrivateIndexedTexture& atlas, u64 generation,
 	const GIFRegTEX0& tex0, const GIFRegTEXA& texa)
 {

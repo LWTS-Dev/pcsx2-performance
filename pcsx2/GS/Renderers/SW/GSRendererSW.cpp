@@ -48,6 +48,17 @@ GSRendererSW::~GSRendererSW()
 	GSRendererSW::Destroy();
 }
 
+void GSRendererSW::ClearBankSources()
+{
+	Sync(-1);
+	m_tc->RemoveAll();
+}
+
+void GSRendererSW::PrepareBankRead()
+{
+	Sync(-1);
+}
+
 void GSRendererSW::Reset(bool hardware_reset)
 {
 	Sync(-1);

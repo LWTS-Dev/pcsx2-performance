@@ -114,6 +114,7 @@ void GSClut::SetNextCLUTTEX0(u64 TEX0)
 
 void GSClut::Reset()
 {
+	m_banked_clut = false;
 	std::memset(m_CBP, 0, sizeof(m_CBP));
 	std::memset(m_clut, 0, CLUT_ALLOC_SIZE);
 	m_write = {};
@@ -200,14 +201,19 @@ bool GSClut::WriteTest(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLUT)
 	return m_write.IsDirty(TEX0, TEXCLUT);
 }
 
-void GSClut::Write(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLUT)
+void GSClut::Write(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLUT, GSLocalMemory* source)
 {
 	m_write.TEX0 = TEX0;
 	m_write.TEXCLUT = TEXCLUT;
 	m_read.dirty = true;
 	m_write.dirty = 0;
 
+	GSLocalMemory* const native = m_mem;
+	m_banked_clut = source != nullptr;
+	if (source)
+		m_mem = source;
 	(this->*m_wc[TEX0.CSM][TEX0.CPSM][TEX0.PSM])(TEX0, TEXCLUT);
+	m_mem = native;
 }
 
 void GSClut::WriteCLUT32_I8_CSM1(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLUT)
@@ -400,7 +406,7 @@ void GSClut::Read32(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA)
 			}
 		}
 
-		if (GSConfig.UserHacks_GPUTargetCLUTMode != GSGPUTargetCLUTMode::Disabled)
+		if (!m_banked_clut && GSConfig.UserHacks_GPUTargetCLUTMode != GSGPUTargetCLUTMode::Disabled)
 		{
 			const bool is_4bit = (TEX0.PSM == PSMT4 || TEX0.PSM == PSMT4HL || TEX0.PSM == PSMT4HH);
 
