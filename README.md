@@ -2,7 +2,11 @@
 
 An unofficial PCSX2 fork focused on shorter load times and steadier gameplay for PS1 and PS2 games. Optional settings relax console timing to improve the play experience.
 
-[Windows downloads](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/windows-preview-2) | [Linux AppImage](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/linux-preview-2)
+[Windows downloads](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/windows-preview-3) | [Linux AppImage](https://github.com/LWTS-Dev/pcsx2-performance/releases/tag/linux-preview-3)
+
+## Preview 3 | GS memory
+
+Software that uses the [banked memory commands](docs/gs-banked-memory.md) can keep textures separate from color and depth buffers. The Enhanced Hardware Profile makes up to 32 MiB available on demand. Unmodified games still use 4 MiB. Save states that use the extra memory require a compatible build.
 
 ## Presentation update
 

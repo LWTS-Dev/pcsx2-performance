@@ -1,4 +1,8 @@
-# Update notes | 2026-12-13
+# Update notes | 2026-12-14
+
+## Preview 3
+
+Use the Enhanced Hardware Profile for software that implements [banked GS memory](gs-banked-memory.md). Existing games need no settings changes. Keep a regular memory card save before using the extension. Return to unmodified software and cold boot before downgrading. Older builds cannot load states with active texture mappings.
 
 ## Existing installations
 

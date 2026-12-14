@@ -1,5 +1,11 @@
 # Changelog
 
+## Preview 3 | 2026-12-14
+
+- Added seven optional 4 MiB GS banks. GSB1 transfers pages between native memory and the banks. GSB2 lets hardware and software renderers sample textures and palettes from a separate bank while color, depth and scanout stay in native memory.
+- Added bank-aware uploads, downloads, local copies and save states. Games must explicitly use the [new commands](docs/gs-banked-memory.md). No game patches are included in this change.
+- Experimental. Gameplay, visual parity and save-state round trips remain unverified. No performance gain is claimed.
+
 ## Preview 2 | 2026-12-13
 
 ### Display and controls
