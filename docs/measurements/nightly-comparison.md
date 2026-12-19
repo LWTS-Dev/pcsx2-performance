@@ -6,10 +6,11 @@
 | --- | ---: | ---: | ---: | ---: |
 | Summoner travel, time to first scene | 16.04-17.04 s | 16.04-17.04 s | 9.53-10.55 s | 2.04-3.08 s |
 | ATV Offroad Fury 3 race opening, p95 | 23.85 ms | 17.96 ms | 24.36 ms | 18.50 ms |
-| Dynasty Warriors 4 dense combat, p95 | 16.92 ms | 26.90 ms | 16.80 ms | 27.16 ms |
+| Dynasty Warriors 4 dense combat, submit p95 | 16.92 ms | 26.90 ms | 16.80 ms | 27.16 ms |
+| Dynasty Warriors 4 dense combat, display-change p95 | 29.03 ms | 29.18 ms | 28.01 ms | 28.45 ms |
 | Baldur's Gate: Dark Alliance forest combat, p95 | 16.79 ms | 16.78 ms | 16.79 ms | 16.78 ms |
 
-Frametime figures are the median of three per-trial p95 host present intervals. The Summoner values are the middle trial's sample bounds from replay resume. Travel confirmation occurs about one second after resume.
+Frametime figures are medians of three per-trial p95s. Submit timing measures the interval between presents issued by the emulator. Display-change timing measures how long the previous frame remained on screen. The Summoner values are the middle trial's sample bounds from replay resume. Travel confirmation occurs about one second after resume.
 
 ## Test setup
 
@@ -58,7 +59,7 @@ PresentMon 2.6.1 recorded the main swap chain from 7 to 12 seconds after each re
 | Preview 1 600% EE | 2 | 287 | 16.760 | 19.928 | 27.041 | 14.897 | 22.611 | 37.463 |
 | Preview 1 600% EE | 3 | 295 | 16.698 | 18.501 | 40.972 | 13.360 | 26.259 | 51.921 |
 
-![ATV five-lap race opening at 4x Vulkan, present and GPU p95 by trial](atv-nightly-five-comparison.svg)
+![ATV five-lap race opening, present interval and GPU time p95 across all four setups](atv-nightly-five-comparison.svg)
 
 Per-present samples: [Nightly default](atv-nightly-five-default.csv), [Preview 1 default](atv-preview-default.csv), [Nightly tuned](atv-nightly-five-tuned.csv), [Preview 1 tuned](atv-preview-tuned.csv).
 
@@ -89,11 +90,19 @@ All runs used 4x Vulkan, normal-speed limiting, stock disc timing, and the GameD
 | Preview 1 600% EE | 2 | 291 | 16.674 | 27.160 | 39.392 |
 | Preview 1 600% EE | 3 | 300 | 16.683 | 16.942 | 37.226 |
 
-![DW4 dense combat at 4x Vulkan, present interval p50 and p95 by trial](dw4-nightly-comparison.svg)
+![DW4 dense combat, submission and display p95 across all four setups](dw4-nightly-comparison.svg)
 
 Per-present samples: [Nightly default](dw4-nightly-default.csv), [Preview 1 default](dw4-preview-default.csv), [Nightly tuned](dw4-nightly-tuned.csv), [Preview 1 tuned](dw4-preview-tuned.csv).
 
-Default median per-trial present p50 was 16.681 ms on Nightly and 16.655 ms on Preview 1. Median per-trial p95 was 16.921 ms and 26.899 ms, respectively. With tuned profiles, median per-trial p95 was 16.797 ms on Nightly and 27.160 ms on Preview 1. Preview 1's higher p95 is a regression signal in this scene. All three clean Nightly default windows contain 300 presents and GPU timing. The higher Preview 1 p95 appears in two of three trials at each clock profile.
+The median host present interval was 16.68 ms on Nightly and 16.66 ms on Preview 1 at stock settings. Preview 1 had longer gaps between submissions in two of three trials at each clock setting. The same PresentMon traces show similar p95 times between actual display changes.
+
+| Timing, median of three p95s | Nightly stock | Preview 1 stock | Nightly tuned | Preview 1 tuned |
+| --- | ---: | ---: | ---: | ---: |
+| Between submissions | 16.92 ms | 26.90 ms | 16.80 ms | 27.16 ms |
+| Between display changes | 29.03 ms | 29.18 ms | 28.01 ms | 28.45 ms |
+| From submission to display | 31.59 ms | 43.08 ms | 30.84 ms | 42.77 ms |
+
+The traces support longer submission-to-display delays in Preview 1. They do not establish the cause or measure input latency. The earlier development run in the change catalog used a 2x draw-distance patch and compared two fork render paths. This comparison used the retail US disc and the same GameDB graphics fix on both builds. Nightly discovered two optional patches, but the capture does not prove their activation state for all profiles. For the vanilla rerun, disable game patches and cheats on both builds, create a fresh in-game save from the retail disc, and capture paced display changes and submission delays without desktop input during measurement.
 
 ## Summoner - Lenele Outskirts travel
 
@@ -110,7 +119,7 @@ Stock bounds overlap. Tuned Preview reached the scene sooner in all three trials
 
 [Per-trial bounds and input probes](summoner-nightly-comparison.csv)
 
-![Summoner load bounds for official Nightly and Preview 1](summoner-nightly-comparison.svg)
+![Summoner load-time bounds across all four setups on one seconds axis](summoner-nightly-comparison.svg)
 
 ## Baldur's Gate: Dark Alliance forest combat
 
@@ -137,7 +146,7 @@ Separate native captures of the tuned replays each produced a 48 kHz AAC track w
 
 [Nightly default](da-nightly-default.csv) | [Preview default](da-preview-default.csv) | [Nightly 300%](da-nightly-tuned.csv) | [Preview 600%](da-preview-tuned.csv)
 
-![Dark Alliance p50 and p95 host present intervals](da-nightly-comparison.svg)
+![Dark Alliance host present interval p95 across all four setups](da-nightly-comparison.svg)
 
 The GameDB switches Dark Alliance to software rendering during FMVs and restores Vulkan for gameplay.
 
