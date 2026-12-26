@@ -55,9 +55,13 @@ public:
 	alignas(16) vifStruct vif;
 	alignas(16) VIFregisters vifRegs;
 	Threading::UserspaceSemaphore semaXGkick;
-	std::atomic<unsigned int> vuCycles[4]; // Used for VU cycle stealing hack
-	u32 vuCycleIdx; // Used for VU cycle stealing hack
+	// Only the VU worker updates the history. Save and restore run with it idle.
+	u32 vuCycles[4];
+	u32 vuCycleIdx;
 	u32 vuFBRST;
+
+	// The EE reads one complete window, separate from worker-local writes.
+	alignas(HostCacheLineSize) std::atomic<u32> vuCycleSum;
 
 	static constexpr u32 InterruptFlagFinish = 1u << 0u;
 	static constexpr u32 InterruptFlagSignal = 1u << 1u;

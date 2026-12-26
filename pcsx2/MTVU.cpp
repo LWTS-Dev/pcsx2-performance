@@ -67,15 +67,7 @@ bool SaveStateBase::mtvuFreeze()
 		std::memcpy(&vu1Thread.vif.MaskCol, &vif1.MaskCol, sizeof(vif1.MaskCol));
 		std::memcpy(&vu1Thread.vif.MaskRow, &vif1.MaskRow, sizeof(vif1.MaskRow));
 	}
-	for (size_t i = 0; i < 4; ++i)
-	{
-		unsigned int v = vu1Thread.vuCycles[i].load();
-		Freeze(v);
-		if (!IsSaving())
-		{
-			vu1Thread.vuCycles[i].store(v);
-		}
-	}
+	Freeze(vu1Thread.vuCycles);
 
 	u32 gsInterrupts = vu1Thread.mtvuInterrupts.load();
 	Freeze(gsInterrupts);
@@ -94,6 +86,11 @@ bool SaveStateBase::mtvuFreeze()
 	if (!IsSaving())
 	{
 		vu1Thread.vuCycleIdx &= 3u;
+		// The sum is derived state. Older archives contain only the four samples.
+		u32 sum = 0;
+		for (const u32 cycles : vu1Thread.vuCycles)
+			sum += cycles;
+		vu1Thread.vuCycleSum.store(sum, std::memory_order_release);
 	}
 	return IsOkay();
 }
@@ -143,10 +140,8 @@ void VU_Thread::Reset()
 	m_read_pos.position = 0;
 	std::memset(&vif, 0, sizeof(vif));
 	std::memset(&vifRegs, 0, sizeof(vifRegs));
-	for (size_t i = 0; i < 4; ++i)
-	{
-		vuCycles[i].store(0, std::memory_order_relaxed);
-	}
+	std::memset(vuCycles, 0, sizeof(vuCycles));
+	vuCycleSum.store(0, std::memory_order_relaxed);
 	// A masked LABEL merges with the previous pending value. Clearing only
 	// the flag would carry stale masked bits into the first post-reset write.
 	gsLabel.store(0, std::memory_order_relaxed);
@@ -199,8 +194,12 @@ PCSX2_RELEASE_INLINE void VU_Thread::DrainPackets(const s32 end)
 				CpuVU1->Execute(vu1RunCycles);
 				gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
 				semaXGkick.Post(); // Tell MTGS a path1 packet is complete
-				vuCycles[vuCycleIdx].store(VU1.cycle, std::memory_order_release);
+				// Single writer. Keep the original unsigned arithmetic and publish
+				// after replacing the oldest sample, even when VU1 is instant.
+				const u32 sum = vuCycleSum.load(std::memory_order_relaxed) - vuCycles[vuCycleIdx] + VU1.cycle;
+				vuCycles[vuCycleIdx] = VU1.cycle;
 				vuCycleIdx = (vuCycleIdx + 1) & 3u;
+				vuCycleSum.store(sum, std::memory_order_release);
 				break;
 			}
 			case MTVU_VU_WRITE_MICRO:
@@ -428,15 +427,9 @@ PCSX2_FORCE_INLINE void VU_Thread::Write(const void* src, u32 size)
 	m_write_pos.position += size_u32(size);
 }
 
-// Returns Average number of vu Cycles from last 4 runs
-// Used for vu cycle stealing hack
 u32 VU_Thread::Get_vuCycles()
 {
-	return (vuCycles[0].load(std::memory_order_acquire) +
-			   vuCycles[1].load(std::memory_order_acquire) +
-			   vuCycles[2].load(std::memory_order_acquire) +
-			   vuCycles[3].load(std::memory_order_acquire)) >>
-	       2u;
+	return vuCycleSum.load(std::memory_order_acquire) >> 2u;
 }
 
 void VU_Thread::ProcessSignal()
