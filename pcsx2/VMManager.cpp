@@ -3952,7 +3952,14 @@ void VMManager::SetTimerResolutionIncreased(bool enabled)
 
 #endif
 
-static std::vector<u32> s_processor_list;
+// Affinity bits use OS processor IDs. These can differ from cpuinfo array indices.
+struct EmuProcessor
+{
+	u32 id;
+	u32 cluster_id;
+};
+
+static std::vector<EmuProcessor> s_processor_list;
 static std::vector<u32> s_software_renderer_processor_list;
 static std::once_flag s_processor_list_initialized;
 
@@ -3986,10 +3993,19 @@ static void InitializeProcessorList()
 	{
 		// Ignore hyperthreads/SMT. They're not helpful for pinning.
 		const cpuinfo_processor* proc = cpuinfo_get_processor(i);
-		if (!proc || proc->smt_id != 0)
+		if (!proc || !proc->core || !proc->cluster || proc->smt_id != 0)
 		{
 			continue;
 		}
+#ifdef _WIN32
+		// Processor IDs repeat across groups. A single affinity mask cannot
+		// specify the group, so leave placement to Windows on these hosts.
+		if (proc->windows_group_id != 0)
+		{
+			WARNING_LOG("Thread pinning unavailable across multiple processor groups.");
+			return;
+		}
+#endif
 
 		processors.push_back(proc);
 	}
@@ -4009,8 +4025,8 @@ static void InitializeProcessorList()
 		// The affinity API accepts one 64-bit mask, including for software renderers.
 		if (proc_id >= 64)
 			continue;
-		str.append_format("{}{}", (proc == processors.front()) ? "" : ", ", proc_id);
-		s_processor_list.push_back(proc_id);
+		str.append_format("{}{}", s_processor_list.empty() ? "" : ", ", proc_id);
+		s_processor_list.push_back({proc_id, proc->cluster->cluster_id});
 	}
 	Console.WriteLn(str.view());
 }
@@ -4137,9 +4153,10 @@ void VMManager::SetEmuThreadAffinities()
 	}
 
 	// The GS takes the second processor when the VU runs on the EE thread.
-	const u32 ee_index = s_processor_list[0];
-	const u32 vu_index = s_processor_list[1];
-	const u32 gs_index = s_processor_list[mtvu ? 2 : 1];
+	const u32 ee_index = s_processor_list[0].id;
+	const u32 vu_index = s_processor_list[1].id;
+	const EmuProcessor& gs_processor = s_processor_list[mtvu ? 2 : 1];
+	const u32 gs_index = gs_processor.id;
 	INFO_LOG("Processor order assignment: EE={}, VU={}, GS={}", ee_index, vu_index, gs_index);
 	const auto pin = [](const Threading::ThreadHandle& thread, const char* name, u32 index) {
 		const u64 mask = u64{1} << index;
@@ -4164,11 +4181,10 @@ void VMManager::SetEmuThreadAffinities()
 	// They should be in the same cluster as the main GS thread. If they're not, for example,
 	// we had 4 P cores and 6 E cores, let the OS schedule them instead.
 	s_software_renderer_processor_list.reserve(s_processor_list.size() - (mtvu ? 3 : 2));
-	const u32 gs_cluster_id = cpuinfo_get_processor(gs_index)->cluster->cluster_id;
+	const u32 gs_cluster_id = gs_processor.cluster_id;
 	for (size_t i = mtvu ? 3 : 2; i < s_processor_list.size(); i++)
 	{
-		const u32 proc_index = s_processor_list[i];
-		const u32 proc_cluster_id = cpuinfo_get_processor(proc_index)->cluster->cluster_id;
+		const auto [proc_index, proc_cluster_id] = s_processor_list[i];
 		if (proc_cluster_id != gs_cluster_id)
 		{
 			WARNING_LOG("  Only using {} SW threads, processor {} is in cluster {}, but the GS thread is in cluster {}",
