@@ -4006,6 +4006,9 @@ static void InitializeProcessorList()
 	for (const cpuinfo_processor* proc : processors)
 	{
 		const u32 proc_id = GetProcessorIdForProcessor(proc);
+		// The affinity API accepts one 64-bit mask, including for software renderers.
+		if (proc_id >= 64)
+			continue;
 		str.append_format("{}{}", (proc == processors.front()) ? "" : ", ", proc_id);
 		s_processor_list.push_back(proc_id);
 	}
@@ -4101,12 +4104,14 @@ void VMManager::EnsureCPUInfoInitialized()
 void VMManager::SetEmuThreadAffinities()
 {
 	const bool new_pin_enable = (GetState() != VMState::Shutdown && EmuConfig.EnableThreadPinning);
-	if (s_thread_affinities_set == new_pin_enable)
+	// An MTVU change moves the GS even if pinning stays enabled.
+	if (!s_thread_affinities_set && !new_pin_enable)
 	{
 		return;
 	}
 
-	s_thread_affinities_set = EmuConfig.EnableThreadPinning;
+	s_thread_affinities_set = new_pin_enable;
+	s_software_renderer_processor_list.clear();
 
 	EnsureCPUInfoInitialized();
 
@@ -4125,36 +4130,35 @@ void VMManager::SetEmuThreadAffinities()
 		}
 
 		MTGS::GetThreadHandle().SetAffinity(0);
-		vu1Thread.GetThreadHandle().SetAffinity(0);
+		if (vu1Thread.GetThreadHandle())
+			vu1Thread.GetThreadHandle().SetAffinity(0);
 		s_vm_thread_handle.SetAffinity(0);
-		s_software_renderer_processor_list = {};
 		return;
 	}
 
-	// steal vu's thread if mtvu is off
+	// The GS takes the second processor when the VU runs on the EE thread.
 	const u32 ee_index = s_processor_list[0];
 	const u32 vu_index = s_processor_list[1];
 	const u32 gs_index = s_processor_list[mtvu ? 2 : 1];
 	INFO_LOG("Processor order assignment: EE={}, VU={}, GS={}", ee_index, vu_index, gs_index);
+	const auto pin = [](const Threading::ThreadHandle& thread, const char* name, u32 index) {
+		const u64 mask = u64{1} << index;
+		if (thread.SetAffinity(mask))
+		{
+			INFO_LOG("  {} thread is on processor {} (0x{:x})", name, index, mask);
+		}
+		else
+		{
+			WARNING_LOG("Failed to pin {} thread to processor {}", name, index);
+		}
+	};
 
-	const u64 ee_affinity = static_cast<u64>(1) << ee_index;
-	INFO_LOG("  EE thread is on processor {} (0x{:x})", ee_index, ee_affinity);
-	s_vm_thread_handle.SetAffinity(ee_affinity);
-
-	if (EmuConfig.Speedhacks.vuThread)
-	{
-		const u64 vu_affinity = static_cast<u64>(1) << vu_index;
-		INFO_LOG("  VU thread is on processor {} (0x{:x})", vu_index, vu_affinity);
-		vu1Thread.GetThreadHandle().SetAffinity(vu_affinity);
-	}
-	else
-	{
+	pin(s_vm_thread_handle, "EE", ee_index);
+	if (mtvu)
+		pin(vu1Thread.GetThreadHandle(), "VU", vu_index);
+	else if (vu1Thread.GetThreadHandle())
 		vu1Thread.GetThreadHandle().SetAffinity(0);
-	}
-
-	const u64 gs_affinity = static_cast<u64>(1) << gs_index;
-	INFO_LOG("  GS thread is on processor {} (0x{:x})", gs_index, gs_affinity);
-	MTGS::GetThreadHandle().SetAffinity(gs_affinity);
+	pin(MTGS::GetThreadHandle(), "GS", gs_index);
 
 	// Try to find some threads for the software renderer.
 	// They should be in the same cluster as the main GS thread. If they're not, for example,

@@ -125,10 +125,19 @@ u64 Threading::ThreadHandle::GetCPUTime() const
 
 bool Threading::ThreadHandle::SetAffinity(u64 processor_mask) const
 {
-	if (processor_mask == 0)
-		processor_mask = ~processor_mask;
+	if (!m_native_handle)
+		return false;
 
-	return (SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)processor_mask) != 0 || GetLastError() != ERROR_SUCCESS);
+	DWORD_PTR mask = static_cast<DWORD_PTR>(processor_mask);
+	if (processor_mask == 0)
+	{
+		// Reset to the CPUs available to this process, including any host restrictions.
+		DWORD_PTR system_mask;
+		if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system_mask) || !mask)
+			return false;
+	}
+
+	return SetThreadAffinityMask(m_native_handle, mask) != 0;
 }
 
 Threading::Thread::Thread() = default;

@@ -97,16 +97,16 @@ namespace R5900::Dynarec::OpcodeImpl
 		pxAssert(!(info & PROCESS_EE_XMM));
 
 		const s32 cval = g_cpuConstRegs[MIPS_Rs].SL[0];
+		if (cval == 0)
+		{
+			EmitEESignedWord(EEREC_D, (info & PROCESS_EE_T) ? EEREC_T : -1, MIPS_Rt);
+			return;
+		}
+
 		recMoveTtoD(info);
-		if (cval != 0)
-		{
-			xADD(xRegister32(EEREC_D), cval);
-		}
+		xADD(xRegister32(EEREC_D), cval);
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
-		if (cval != 0)
-		{
-			RecordEECompare(MIPS_Rd, Jcc_NotZero);
-		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	// t is constant
@@ -115,16 +115,16 @@ namespace R5900::Dynarec::OpcodeImpl
 		pxAssert(!(info & PROCESS_EE_XMM));
 
 		const s32 cval = g_cpuConstRegs[MIPS_Rt].SL[0];
+		if (cval == 0)
+		{
+			EmitEESignedWord(EEREC_D, (info & PROCESS_EE_S) ? EEREC_S : -1, MIPS_Rs);
+			return;
+		}
+
 		recMoveStoD(info);
-		if (cval != 0)
-		{
-			xADD(xRegister32(EEREC_D), cval);
-		}
+		xADD(xRegister32(EEREC_D), cval);
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
-		if (cval != 0)
-		{
-			RecordEECompare(MIPS_Rd, Jcc_NotZero);
-		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	// nothing is constant
@@ -144,8 +144,10 @@ namespace R5900::Dynarec::OpcodeImpl
 			}
 			else
 			{
-				xMOV(xRegister32(EEREC_D), xRegister32(EEREC_S));
-				xADD(xRegister32(EEREC_D), xRegister32(EEREC_T));
+				// LEA leaves flags unchanged. A following branch must compare the result.
+				xLEA(xRegister32(EEREC_D), ptr[xAddressReg(EEREC_S) + xAddressReg(EEREC_T)], true);
+				xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+				return;
 			}
 		}
 		else if (info & PROCESS_EE_S)
@@ -227,8 +229,9 @@ namespace R5900::Dynarec::OpcodeImpl
 			}
 			else
 			{
-				xMOV(xRegister64(EEREC_D), xRegister64(EEREC_S));
-				xADD(xRegister64(EEREC_D), xRegister64(EEREC_T));
+				// LEA leaves flags unchanged. A following branch must compare the result.
+				xLEA(xRegister64(EEREC_D), ptr[xAddressReg(EEREC_S) + xAddressReg(EEREC_T)], true);
+				return;
 			}
 		}
 		else if (info & PROCESS_EE_S)
@@ -297,17 +300,16 @@ namespace R5900::Dynarec::OpcodeImpl
 		pxAssert(!(info & PROCESS_EE_XMM));
 
 		const s32 tval = g_cpuConstRegs[MIPS_Rt].SL[0];
-		recMoveStoD(info);
-		if (tval != 0)
+		if (tval == 0)
 		{
-			xSUB(xRegister32(EEREC_D), tval);
+			EmitEESignedWord(EEREC_D, (info & PROCESS_EE_S) ? EEREC_S : -1, MIPS_Rs);
+			return;
 		}
 
+		recMoveStoD(info);
+		xSUB(xRegister32(EEREC_D), tval);
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
-		if (tval != 0)
-		{
-			RecordEECompare(MIPS_Rd, Jcc_NotZero);
-		}
+		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
 	static void recSUB_(int info)

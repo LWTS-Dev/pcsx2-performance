@@ -83,14 +83,7 @@ namespace R5900::Dynarec::OpcodeImpl
 
 	static void recSignExtendTtoD(int info)
 	{
-		if (static_cast<u32>(info) & PROCESS_EE_T)
-		{
-			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_T));
-		}
-		else
-		{
-			xMOVSX(xRegister64(EEREC_D), ptr32[&cpuRegs.GPR.r[MIPS_Rt].UL[0]]);
-		}
+		EmitEESignedWord(EEREC_D, (static_cast<u32>(info) & PROCESS_EE_T) ? EEREC_T : -1, MIPS_Rt);
 	}
 
 	static void recSLLs_(int info, int sa)

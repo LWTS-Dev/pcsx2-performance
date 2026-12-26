@@ -77,6 +77,21 @@ inline void RecordEECompare(u32 guest, x86Emitter::JccComparisonType nonzero)
 	g_eeCompareFlags = {x86Ptr, g_pCurInstInfo, guest, nonzero};
 }
 
+// Word operations still sign-extend bit 31 when the arithmetic is a no-op.
+// Read that word directly, including when the destination aliases the source.
+inline void EmitEESignedWord(int dest, int source, u32 guest)
+{
+	using namespace x86Emitter;
+	if (source >= 0)
+	{
+		xMOVSX(xRegister64(dest), xRegister32(source));
+	}
+	else
+	{
+		xMOVSX(xRegister64(dest), ptr32[&cpuRegs.GPR.r[guest].UL[0]]);
+	}
+}
+
 // Normal instructions advance pc before emission. A delay slot advances it afterwards.
 inline u32 GetLoadStorePC()
 {

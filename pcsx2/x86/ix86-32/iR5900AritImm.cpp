@@ -64,16 +64,16 @@ static void recADDI_const(void)
 static void recADDI_(int info)
 {
 	pxAssert(!(info & PROCESS_EE_XMM));
+	if (MIPS_Imm == 0)
+	{
+		EmitEESignedWord(EEREC_T, (static_cast<u32>(info) & PROCESS_EE_S) ? EEREC_S : -1, MIPS_Rs);
+		return;
+	}
+
 	recMoveStoT(info);
-	if (MIPS_Imm != 0)
-	{
-		xADD(xRegister32(EEREC_T), MIPS_Imm);
-	}
+	xADD(xRegister32(EEREC_T), MIPS_Imm);
 	xMOVSX(xRegister64(EEREC_T), xRegister32(EEREC_T));
-	if (MIPS_Imm != 0)
-	{
-		RecordEECompare(MIPS_Rt, Jcc_NotZero);
-	}
+	RecordEECompare(MIPS_Rt, Jcc_NotZero);
 }
 
 EERECOMPILE_CODEX(eeRecompileCodeRC1, ADDI, XMMINFO_WRITET | XMMINFO_READS);
