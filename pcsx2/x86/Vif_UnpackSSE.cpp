@@ -20,7 +20,6 @@ VifUnpackSSE_Base::VifUnpackSSE_Base()
 	, IsAligned(0)
 	, dstIndirect(arg1reg)
 	, srcIndirect(arg2reg)
-	, zeroReg(xmm15)
 	, workReg(xmm1)
 	, destReg(xmm0)
 {
@@ -35,6 +34,13 @@ void VifUnpackSSE_Base::xMovDest() const
 		else
 			doMaskWrite(destReg);
 	}
+}
+
+void VifUnpackSSE_Base::ClearW() const
+{
+	// INSERTPS copies X onto itself and clears W. The single-vector
+	// interpreter helpers have no prologue to initialize a zero register.
+	xINSERTPS(destReg, destReg, 0x08);
 }
 
 void VifUnpackSSE_Base::xShiftR(const xRegisterSSE& regX, int n) const
@@ -156,7 +162,7 @@ void VifUnpackSSE_Base::xUPK_V2_32() const
 
 		xPSHUF.D(destReg, workReg, 0x44); //v1v0v1v0
 		if (IsAligned)
-			xBLEND.PS(destReg, zeroReg, 0x8); //zero last word - tested on ps2
+			ClearW();
 	}
 	else
 	{
@@ -165,7 +171,7 @@ void VifUnpackSSE_Base::xUPK_V2_32() const
 
 		xPSHUF.D(destReg, workReg, 0xEE); //v3v2v3v2
 		if (IsAligned)
-			xBLEND.PS(destReg, zeroReg, 0x8); //zero last word - tested on ps2
+			ClearW();
 	}
 }
 
@@ -216,7 +222,7 @@ void VifUnpackSSE_Base::xUPK_V3_32() const
 
 	xMOV128(destReg, ptr128[srcIndirect]);
 	if (UnpkLoopIteration != IsAligned)
-		xBLEND.PS(destReg, zeroReg, 0x8); //zero last word - tested on ps2
+		ClearW();
 }
 
 void VifUnpackSSE_Base::xUPK_V3_16() const
@@ -233,7 +239,7 @@ void VifUnpackSSE_Base::xUPK_V3_16() const
 	const int result = (((UnpkLoopIteration / 4) + 1 + (4 - IsAligned)) & 0x3);
 
 	if ((UnpkLoopIteration & 0x1) == 0 && result == 0)
-		xBLEND.PS(destReg, zeroReg, 0x8); //zero last word - tested on ps2
+		ClearW();
 }
 
 void VifUnpackSSE_Base::xUPK_V3_8() const
@@ -243,7 +249,7 @@ void VifUnpackSSE_Base::xUPK_V3_8() const
 
 	xPMOVXX8(destReg);
 	if (UnpkLoopIteration != IsAligned)
-		xBLEND.PS(destReg, zeroReg, 0x8); //zero last word - tested on ps2
+		ClearW();
 }
 
 void VifUnpackSSE_Base::xUPK_V4_32() const

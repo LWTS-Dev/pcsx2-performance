@@ -23,7 +23,6 @@ public:
 protected:
 	xAddressVoid dstIndirect;
 	xAddressVoid srcIndirect;
-	xRegisterSSE zeroReg;
 	xRegisterSSE workReg;
 	xRegisterSSE destReg;
 
@@ -40,6 +39,7 @@ public:
 protected:
 	virtual void doMaskWrite(const xRegisterSSE& regX) const = 0;
 
+	void ClearW() const;
 	virtual void xShiftR(const xRegisterSSE& regX, int n) const;
 	virtual void xPMOVXX8(const xRegisterSSE& regX) const;
 	virtual void xPMOVXX16(const xRegisterSSE& regX) const;

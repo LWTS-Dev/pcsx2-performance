@@ -280,9 +280,6 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 
 	pxAssume(vCL == 0);
 
-	// Need a zero register for V2_32/V3 unpacks.
-	const bool needXmmZero = (upkNum >= 8 && upkNum <= 10) || upkNum == 4;
-
 	// Only row, column and mode operations access the VIF state.
 	const u32 m0 = vB.mask;
 	const u32 m3 = ((m0 & 0xaaaaaaaa) >> 1) & ~m0;
@@ -315,7 +312,7 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 		// Column 0 already accounted for
 	}
 
-	std::array<xRegisterSSE, 3> nonVolatileRegs;
+	std::array<xRegisterSSE, 2> nonVolatileRegs;
 
 	// Allocate row register
 	if ((doMask && m2) || doMode)
@@ -339,17 +336,6 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 		regsUsed++;
 	}
 
-	// Allocate zero register
-	if (needXmmZero)
-	{
-		zeroReg = xRegisterSSE(regsUsed);
-		if (regsUsed - 6 >= 0)
-		{
-			nonVolatileRegs[regsUsed - 6] = zeroReg;
-		}
-		regsUsed++;
-	}
-
 	regsUsed -= 6;
 	// Backup non-volatile registers if needed
 	if (regsUsed > 0)
@@ -367,17 +353,10 @@ void VifUnpackSSE_Dynarec::CompileRoutine()
 	colRegs[3] = xmm5;
 	rowReg = xmm6;
 	tmpReg = xmm7;
-	// zeroReg already set;
 #endif
 
 	// Value passed determines # of col regs we need to load
 	SetMasks(isFill ? blockSize : cycleSize);
-
-
-	if (needXmmZero)
-	{
-		xXOR.PS(zeroReg, zeroReg);
-	}
 
 	while (vNum)
 	{
