@@ -404,10 +404,22 @@ static PCSX2_FORCE_INLINE void vifExecuteUnpack(vifStruct& vif, VIFregisters& re
 		}
 	}
 
+	const bool local = !idx || !THREAD_VU1;
+	// A single S-32 word fills all four lanes. Leave threaded transfers
+	// in the queue so they stay ordered with VU1 execution.
+	if (local && size == sizeof(u32) && !v.bSize && regs.num == 1 && regs.mode == 0 &&
+		(vif.cmd & 0x6fu) == 0x60u && !ActiveUnpackMask(vif.cmd, regs))
+	{
+		u32 word;
+		std::memcpy(&word, data, sizeof(word));
+		const u32 vector[4] = {word, word, word, word};
+		std::memcpy(getVUptr(idx, vif.tag.addr), vector, sizeof(vector));
+		return;
+	}
+
 	// V4-32 is already in VU layout. Resolve both intact and split packets
 	// before calculating speculative read padding or entering the unpack JIT.
 	const u32 total = size + v.bSize;
-	const bool local = !idx || !THREAD_VU1;
 	const bool copy = newVifDynaRec && total == regs.num * 16u && IsContiguousVifCopy(vif, regs);
 	if (copy)
 	{
