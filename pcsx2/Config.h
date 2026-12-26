@@ -848,7 +848,8 @@ struct Pcsx2Config
 					HWOrderedAlphaTest : 1,
 					HWAdaptiveTextureCache : 1,
 					HWDirectDisplayField : 1,
-					HWEarlyReadbackSubmit : 1;
+					HWEarlyReadbackSubmit : 1,
+					HWPrewarmShaderCompiler : 1;
 			};
 		};
 

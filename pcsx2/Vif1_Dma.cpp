@@ -11,17 +11,6 @@
 
 u32 g_vif1Cycles = 0;
 
-PCSX2_FORCE_INLINE void vif1FLUSH()
-{
-	if (VU0.VI[REG_VPU_STAT].UL & 0x500) // T bit stop or Busy
-	{
-		vif1.waitforvu = true;
-		vif1.vifstalled.enabled = VifStallEnable(vif1ch);
-		vif1.vifstalled.value = VIF_TIMING_BREAK;
-		vif1Regs.stat.VEW = true;
-	}
-}
-
 static void vif1TransferToMemory()
 {
 	const u32 size = std::min(vif1.GSLastDownloadSize, vif1ch.qwc);

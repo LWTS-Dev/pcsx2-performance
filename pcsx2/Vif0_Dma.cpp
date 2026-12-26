@@ -8,20 +8,6 @@
 
 u32 g_vif0Cycles = 0;
 
-// Run VU0 until finish, don't add cycles to EE
-// because its vif stalling not the EE core...
-PCSX2_FORCE_INLINE void vif0FLUSH()
-{
-	if (VU0.VI[REG_VPU_STAT].UL & 0x5) // T bit stop or Busy
-	{
-		vif0.waitforvu = true;
-		vif0.vifstalled.enabled = VifStallEnable(vif0ch);
-		vif0.vifstalled.value = VIF_TIMING_BREAK;
-		vif0Regs.stat.VEW = true;
-	}
-	return;
-}
-
 bool _VIF0chain()
 {
 	if (vif0ch.qwc == 0)

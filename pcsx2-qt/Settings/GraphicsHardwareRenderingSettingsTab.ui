@@ -253,6 +253,16 @@
         </property>
        </widget>
       </item>
+      <item row="5" column="0" colspan="2">
+       <widget class="QCheckBox" name="prewarmShaderCompiler">
+        <property name="text">
+         <string>Warm Up Vulkan Shader Compiler (Experimental)</string>
+        </property>
+        <property name="toolTip">
+         <string>Prepare the compiler in the background when Vulkan starts. This can reduce the first pause for a new effect but uses extra memory even if all shaders are cached. Takes effect on the next renderer start.</string>
+        </property>
+       </widget>
+      </item>
       <item row="4" column="0" colspan="2">
        <widget class="QCheckBox" name="earlyReadbackSubmit">
         <property name="text">
@@ -308,6 +318,7 @@
   <tabstop>adaptiveTextureCache</tabstop>
   <tabstop>directDisplayField</tabstop>
   <tabstop>earlyReadbackSubmit</tabstop>
+  <tabstop>prewarmShaderCompiler</tabstop>
  </tabstops>
  <resources/>
  <connections/>

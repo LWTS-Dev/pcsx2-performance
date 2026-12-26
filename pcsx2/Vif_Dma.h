@@ -209,7 +209,4 @@ static const unsigned int VIF1intc = 5;
 extern u32 g_vif0Cycles;
 extern u32 g_vif1Cycles;
 
-extern void vif0FLUSH();
-extern void vif1FLUSH();
-
 extern void vifExecQueue(int idx);

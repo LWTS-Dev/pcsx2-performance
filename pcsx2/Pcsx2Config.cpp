@@ -812,6 +812,7 @@ Pcsx2Config::GSOptions::GSOptions()
 	HWAdaptiveTextureCache = false;
 	HWDirectDisplayField = false;
 	HWEarlyReadbackSubmit = false;
+	HWPrewarmShaderCompiler = false;
 	HWAA1 = false;
 	UseDebugBlend = false;
 	HWROV = false;
@@ -1141,6 +1142,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(HWAdaptiveTextureCache);
 	SettingsWrapBitBool(HWDirectDisplayField);
 	SettingsWrapBitBool(HWEarlyReadbackSubmit);
+	SettingsWrapBitBool(HWPrewarmShaderCompiler);
 	SettingsWrapBitBool(HWAA1);
 	SettingsWrapBitBool(UseDebugBlend);
 	SettingsWrapBitBool(HWROV);

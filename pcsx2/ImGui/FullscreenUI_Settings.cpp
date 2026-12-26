@@ -3204,6 +3204,9 @@ void FullscreenUI::DrawGraphicsSettingsPage(SettingsInterface* bsi, bool show_ad
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LAYER_GROUP, "Early Vulkan Submission (Experimental)"),
 			FSUI_CSTR("Start GPU work earlier during repeated graphics memory reads. Can reduce frame time but increase EE time."),
 			"EmuCore/GS", "HWEarlyReadbackSubmit", false, effective_renderer == GSRendererType::VK);
+		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_LAYER_GROUP, "Warm Up Vulkan Shader Compiler (Experimental)"),
+			FSUI_CSTR("Prepare the compiler on the next Vulkan start. Can reduce the first pause for a new effect but uses extra memory."),
+			"EmuCore/GS", "HWPrewarmShaderCompiler", false, effective_renderer == GSRendererType::VK);
 		DrawToggleSetting(bsi, FSUI_ICONSTR(ICON_FA_MEMORY, "Adaptive Texture Cache"),
 			FSUI_CSTR("Keeps reused textures longer when the GPU has memory available. Releases idle textures under memory pressure."),
 			"EmuCore/GS", "HWAdaptiveTextureCache", false,

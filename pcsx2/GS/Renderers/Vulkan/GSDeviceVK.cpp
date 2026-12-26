@@ -2472,6 +2472,9 @@ bool GSDeviceVK::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 		return false;
 	}
 
+	if (GSConfig.HWPrewarmShaderCompiler)
+		g_vulkan_shader_cache->PrewarmCompiler();
+
 	InitializeState();
 	return true;
 }

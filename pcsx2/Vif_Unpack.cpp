@@ -200,11 +200,18 @@ alignas(16) const UNPACKFUNCTYPE VIFfuncTable[2][4][4 * 4 * 2 * 2] =
 template <int idx>
 static PCSX2_FORCE_INLINE void vifStartQueuedProgram(vifStruct& vifX)
 {
-	vifX.unpackcalls++;
-	if (vifX.unpackcalls > 3)
+	// Each new program resets the delay. Once due, retry on every UNPACK
+	// until dispatch succeeds, even if a GIF wait outlasts the fourth packet.
+	if (!vifX.queued_program)
 	{
-		vifExecQueue(idx);
+		return;
 	}
+	if (vifX.unpackcalls < 3)
+	{
+		++vifX.unpackcalls;
+		return;
+	}
+	vifExecQueue(idx);
 }
 
 static PCSX2_FORCE_INLINE u32 vifUnpackCount(const VIFregisters& regs)
@@ -233,7 +240,6 @@ static void vifUnpackSetup()
 	vifStruct& vifX = GetVifX;
 	vifStartQueuedProgram<idx>(vifX);
 	nVif[idx].bSize = 0;
-	//if (!idx) vif0FLUSH(); // Only VU0?
 
 	vifX.usn = (vifXRegs.code >> 14u) & 0x01u;
 	const u32 vifNum = vifUnpackCount(vifXRegs);

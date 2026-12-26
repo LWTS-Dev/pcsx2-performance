@@ -165,6 +165,7 @@ GraphicsSettingsWidget::GraphicsSettingsWidget(SettingsWindow* settings_dialog, 
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.adaptiveTextureCache, "EmuCore/GS", "HWAdaptiveTextureCache", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.directDisplayField, "EmuCore/GS", "HWDirectDisplayField", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.earlyReadbackSubmit, "EmuCore/GS", "HWEarlyReadbackSubmit", false);
+	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.prewarmShaderCompiler, "EmuCore/GS", "HWPrewarmShaderCompiler", false);
 	SettingWidgetBinder::BindWidgetToBoolSetting(sif, m_hw.orderedAlphaTest, "EmuCore/GS", "HWOrderedAlphaTest", false);
 	SettingWidgetBinder::BindWidgetToIntSetting(
 		sif, m_hw.blending, "EmuCore/GS", "accurate_blending_unit", static_cast<int>(AccBlendLevel::Basic));
@@ -1175,6 +1176,7 @@ void GraphicsSettingsWidget::updateRendererDependentOptions()
 	m_hw.adaptiveTextureCache->setEnabled(is_auto || is_vk || type == GSRendererType::DX12);
 	m_hw.directDisplayField->setEnabled(is_auto || is_vk);
 	m_hw.earlyReadbackSubmit->setEnabled(is_auto || is_vk);
+	m_hw.prewarmShaderCompiler->setEnabled(is_auto || is_vk);
 
 	if (m_hw.orderedAlphaTest)
 	{

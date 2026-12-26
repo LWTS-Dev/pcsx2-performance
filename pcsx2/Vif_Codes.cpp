@@ -64,18 +64,26 @@ static PCSX2_FORCE_INLINE EE_EventType vif1InternalIrq()
 
 static PCSX2_FORCE_INLINE void vifFlush(int idx)
 {
-	vifExecQueue(idx);
-
-	if (!idx)
+	vifStruct& vif = GetVifX;
+	if (vif.queued_program)
 	{
-		vif0FLUSH();
-	}
-	else
-	{
-		vif1FLUSH();
+		vifExecQueue(idx);
 	}
 
-	vifExecQueue(idx);
+	// A queued program can start the VU. Check busy and T-stop after dispatch.
+	const u32 busy_or_stopped = idx ? 0x500u : 0x5u;
+	if (VU0.VI[REG_VPU_STAT].UL & busy_or_stopped)
+	{
+		vif.waitforvu = true;
+		vif.vifstalled.enabled = VifStallEnable(vifXch);
+		vif.vifstalled.value = VIF_TIMING_BREAK;
+		vifXRegs.stat.VEW = true;
+	}
+
+	if (vif.queued_program)
+	{
+		vifExecQueue(idx);
+	}
 }
 
 static PCSX2_FORCE_INLINE void vuExecMicro(int idx, u32 addr, bool requires_wait)

@@ -6,6 +6,7 @@
 #include "GS/Renderers/Vulkan/VKLoader.h"
 
 #include "common/HashCombine.h"
+#include "common/Threading.h"
 
 #include <cstdio>
 #include <memory>
@@ -22,6 +23,7 @@ public:
 
 	static void Create();
 	static void Destroy();
+	void PrewarmCompiler();
 
 	/// Returns a handle to the pipeline cache. Set set_dirty to true if you are planning on writing to it externally.
 	VkPipelineCache GetPipelineCache(bool set_dirty = true);
@@ -72,7 +74,7 @@ private:
 	static std::string GetShaderCacheBaseFileName(bool debug);
 	static std::string GetPipelineCacheBaseFileName(bool debug);
 	static CacheIndexKey GetCacheKey(u32 type, const std::string_view shader_code);
-	static std::optional<VKShaderCache::SPIRVCodeVector> CompileShaderToSPV(
+	std::optional<SPIRVCodeVector> CompileShaderToSPV(
 		u32 stage, std::string_view source, bool debug);
 
 	void Open();
@@ -94,6 +96,7 @@ private:
 	std::string m_pipeline_cache_filename;
 
 	CacheIndex m_index;
+	Threading::Thread m_compiler_warmup;
 
 	VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 	bool m_pipeline_cache_dirty = false;

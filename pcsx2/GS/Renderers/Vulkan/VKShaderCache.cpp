@@ -117,7 +117,7 @@ static void FillPipelineCacheHeader(VK_PIPELINE_CACHE_HEADER* header)
 	X(shaderc_result_get_error_message) \
 	X(shaderc_result_get_compilation_status)
 
-// TODO: NOT thread safe, yet.
+// The GS thread owns shaderc except while the cache's warmup worker runs.
 namespace dyn_shaderc
 {
 	static bool Open();
@@ -225,16 +225,11 @@ static const char* compilation_status_to_string(shaderc_compilation_status statu
 	return "unknown_error";
 }
 
-std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::CompileShaderToSPV(u32 stage, std::string_view source, bool debug)
+static shaderc_compile_options_t CreateCompilerOptions(bool debug)
 {
-	std::optional<VKShaderCache::SPIRVCodeVector> ret;
-	if (!dyn_shaderc::Open())
-		return ret;
-
-	const GSShaderCompileIndicator::CompileTimer compile_timer;
-
 	shaderc_compile_options_t options = dyn_shaderc::shaderc_compile_options_initialize();
-	pxAssertRel(options, "shaderc_compile_options_initialize() failed");
+	if (!options)
+		return nullptr;
 
 	dyn_shaderc::shaderc_compile_options_set_source_language(options, shaderc_source_language_glsl);
 	dyn_shaderc::shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, 0);
@@ -247,6 +242,49 @@ std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::CompileShaderToSPV(
 #endif
 	dyn_shaderc::shaderc_compile_options_set_optimization_level(
 		options, debug ? shaderc_optimization_level_zero : shaderc_optimization_level_performance);
+	return options;
+}
+
+void VKShaderCache::PrewarmCompiler()
+{
+	// Any startup cache miss has already initialized shaderc. Otherwise the
+	// first gameplay miss would initialize the GLSL front end on the GS thread.
+	if (m_compiler_warmup.Joinable() || dyn_shaderc::s_library.IsOpen() || !m_index_file || GSConfig.UseDebugDevice)
+		return;
+
+	// No device or cache access on the worker. If startup fails the next
+	// real cache miss still takes the normal compiler initialization path.
+	m_compiler_warmup.Start([]() {
+		if (!dyn_shaderc::Open())
+			return;
+
+		const shaderc_compile_options_t options = CreateCompilerOptions(false);
+		if (!options)
+			return;
+
+		// Match the GLSL version and profile in the Vulkan shader header.
+		static constexpr char source[] = "#version 460 core\nlayout(location=0) out vec4 color;\nvoid main() { color = vec4(1.0); }\n";
+		const shaderc_compilation_result_t result = dyn_shaderc::shaderc_compile_into_spv(
+			dyn_shaderc::s_compiler, source, sizeof(source) - 1, shaderc_glsl_fragment_shader, "warmup", "main", options);
+		if (result)
+			dyn_shaderc::shaderc_result_release(result);
+		dyn_shaderc::shaderc_compile_options_release(options);
+	});
+}
+
+std::optional<VKShaderCache::SPIRVCodeVector> VKShaderCache::CompileShaderToSPV(u32 stage, std::string_view source, bool debug)
+{
+	if (m_compiler_warmup.Joinable())
+		m_compiler_warmup.Join();
+
+	std::optional<VKShaderCache::SPIRVCodeVector> ret;
+	if (!dyn_shaderc::Open())
+		return ret;
+
+	const GSShaderCompileIndicator::CompileTimer compile_timer;
+
+	const shaderc_compile_options_t options = CreateCompilerOptions(debug);
+	pxAssertRel(options, "shaderc_compile_options_initialize() failed");
 
 	const shaderc_compilation_result_t result = dyn_shaderc::shaderc_compile_into_spv(
 		dyn_shaderc::s_compiler, source.data(), source.length(), static_cast<shaderc_shader_kind>(stage), "source",
@@ -282,6 +320,9 @@ VKShaderCache::VKShaderCache() = default;
 
 VKShaderCache::~VKShaderCache()
 {
+	if (m_compiler_warmup.Joinable())
+		m_compiler_warmup.Join();
+
 	CloseShaderCache();
 	FlushPipelineCache();
 	ClosePipelineCache();
