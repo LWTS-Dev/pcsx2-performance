@@ -302,6 +302,19 @@ static bool DmaEnabled()
 	return dmacRegs.ctrl.DMAE && !(psHu32(DMAC_ENABLER) & DMAC_SUSPEND_MASK);
 }
 
+static void ResumeStalledSif1()
+{
+	// A stall source can advance without either endpoint starting another DMA.
+	if ((cpuRegs.dmastall & (1u << DMAC_SIF1)) && DmaEnabled() && sif1ch.chcr.STR && sif1.ee.busy)
+		SIF1Dma();
+}
+
+void hwSetStallAddress(u32 address)
+{
+	dmacRegs.stadr.ADDR = address;
+	ResumeStalledSif1();
+}
+
 static void StartQueuedDMA()
 {
 	struct Channel
@@ -591,6 +604,11 @@ PCSX2_FORCE_INLINE bool dmacWrite32(u32 mem, mem32_t& value)
 			return false;
 		}
 
+		case (DMAC_STADR):
+			psHu32(mem) = value;
+			ResumeStalledSif1();
+			return false;
+
 		case (DMAC_CTRL):
 		{
 			u32 oldvalue = psHu32(mem);
@@ -604,6 +622,8 @@ PCSX2_FORCE_INLINE bool dmacWrite32(u32 mem, mem32_t& value)
 				if (!QueuedDMA.empty())
 					StartQueuedDMA();
 			}
+			// A control write can re-enable DMA or deselect SIF1 as the stall drain.
+			ResumeStalledSif1();
 #ifdef PCSX2_DEVBUILD
 			if ((oldvalue & 0x30) != (value & 0x30))
 			{
@@ -683,6 +703,7 @@ PCSX2_FORCE_INLINE bool dmacWrite32(u32 mem, mem32_t& value)
 			{
 				if (!QueuedDMA.empty())
 					StartQueuedDMA();
+				ResumeStalledSif1();
 			}
 			return false;
 		}

@@ -628,6 +628,7 @@ u8* dmaGetSpan(u32 addr, bool write, u32& qwc);
 
 extern void hwIntcIrq(int n);
 extern void hwDmacIrq(int n);
+void hwSetStallAddress(u32 address);
 
 extern void FireMFIFOEmpty();
 extern bool hwMFIFOWrite(u32 addr, const u128* data, uint size_qwc);

@@ -10,20 +10,22 @@
 
 _sif sif1;
 
-static bool done = false;
-static bool sif1_dma_stall = false;
-
 namespace
 {
+	bool AddressStalled()
+	{
+		return (cpuRegs.dmastall & (1u << DMAC_SIF1)) != 0;
+	}
+
 	int PendingEEWriteWords()
 	{
 		if (sif1ch.qwc != 0)
-		{
 			return 4;
-		}
-		// A forwarded chain tag contributes only its upper 64 bits.
-		const bool forwards_tag = !sif1.ee.end && sif1ch.chcr.MOD != NORMAL_MODE && sif1ch.chcr.TTE;
-		return forwards_tag ? 2 : 0;
+		if (sif1ch.chcr.MOD == NORMAL_MODE || sif1.ee.end)
+			return 0;
+
+		// Keep one free word for chain admission. A forwarded tag writes two.
+		return sif1ch.chcr.TTE ? 2 : 1;
 	}
 
 	int MinimumIOPReadWords()
@@ -44,6 +46,9 @@ namespace
 		u32 read_tags = 0;
 		u32 ee_irqs = 0;
 		u32 iop_irqs = 0;
+		u32 full_completions = 0;
+		u32 address_stalls = 0;
+		u32 address_resumes = 0;
 		s32 start_words = 0;
 		s32 peak_words = 0;
 	};
@@ -80,7 +85,7 @@ namespace
 	void RecordFifoWaits()
 	{
 		const bool ee_active = sif1.ee.busy && sif1ch.chcr.STR;
-		s_wait_address = ee_active && sif1_dma_stall;
+		s_wait_address = ee_active && AddressStalled();
 		s_wait_space = ee_active && !s_wait_address && sif1.fifo.sif_free() < PendingEEWriteWords();
 		const bool lacks_input = sif1.iop.busy && sif1.fifo.size < MinimumIOPReadWords();
 		s_wait_payload = lacks_input && sif1.iop.counter > 0;
@@ -105,10 +110,12 @@ void DmaProfile::SampleSif1(u32 frame, bool end_window)
 	if (end_window)
 	{
 		Console.WriteLnFmt("SIF1 flow end_frame={} ee_cycles={} space={} payload_wait={} tag_wait={} address_wait={} "
-			"start_words={} end_words={} peak_words={} written_words={} read_words={} forwarded_tags={} read_tags={} ee_irqs={} iop_irqs={}",
+			"start_words={} end_words={} peak_words={} written_words={} read_words={} forwarded_tags={} read_tags={} ee_irqs={} iop_irqs={} "
+			"full_completions={} address_stalls={} address_resumes={}",
 			frame, s_flow.observed_cycles, s_flow.producer_space_cycles, s_flow.consumer_payload_cycles, s_flow.consumer_tag_cycles,
 			s_flow.stall_address_cycles, s_flow.start_words, sif1.fifo.size, s_flow.peak_words, s_flow.written_words, s_flow.read_words,
-			s_flow.written_tags, s_flow.read_tags, s_flow.ee_irqs, s_flow.iop_irqs);
+			s_flow.written_tags, s_flow.read_tags, s_flow.ee_irqs, s_flow.iop_irqs,
+			s_flow.full_completions, s_flow.address_stalls, s_flow.address_resumes);
 		s_flow = {};
 		s_flow.start_words = sif1.fifo.size;
 		s_flow.peak_words = sif1.fifo.size;
@@ -118,24 +125,17 @@ void DmaProfile::SampleSif1(u32 frame, bool end_window)
 static PCSX2_FORCE_INLINE void Sif1Init()
 {
 	SIF_LOG("SIF1 DMA start...");
-	done = false;
 	sif1.ee.cycles = 0;
 	sif1.iop.cycles = 0;
 }
 
 // Write from the EE to Fifo.
-static PCSX2_FORCE_INLINE bool WriteEEtoFifo()
+static PCSX2_FORCE_INLINE void WriteEEtoFifo(u32 writeSize)
 {
-	// There's some data ready to transfer into the fifo..
-
 	SIF_LOG("Sif 1: Write EE to Fifo");
-	u32 writeSize = std::min(sif1ch.qwc, static_cast<u32>(sif1.fifo.sif_free() >> 2));
-
 	u8* const memory = sif1ch.getSpan(sif1ch.madr, DMAC_SIF1, false, writeSize);
 	if (!memory)
-	{
-		return false;
-	}
+		return;
 
 	sif1.fifo.write(reinterpret_cast<u32*>(memory), static_cast<int>(writeSize << 2));
 	if (DmaProfile::enabled)
@@ -149,8 +149,6 @@ static PCSX2_FORCE_INLINE bool WriteEEtoFifo()
 	hwDmacSrcTadrInc(sif1ch);
 	sif1.ee.cycles += writeSize; // fixme : BIAS is factored in above
 	sif1ch.qwc -= writeSize;
-
-	return true;
 }
 
 // Read from the fifo and write to IOP
@@ -288,62 +286,62 @@ static PCSX2_FORCE_INLINE void EndIOP()
 }
 
 // Handle the EE transfer.
-static PCSX2_FORCE_INLINE void HandleEETransfer()
+static PCSX2_FORCE_INLINE bool ServiceEE()
 {
 	if (!sif1ch.chcr.STR)
 	{
-		//DevCon.Warning("Replacement for irq prevention hack EE SIF1");
 		sif1.ee.end = false;
 		sif1.ee.busy = false;
-		return;
+		return true;
 	}
 
-	/*if (sif1ch.qwc == 0)
-		if (sif1ch.chcr.MOD == NORMAL_MODE)
-			if (!sif1.ee.end){
-				DevCon.Warning("sif1 irq prevented CHCR %x QWC %x", sif1ch.chcr, sif1ch.qwc);
-				done = true;
-				return;
-			}*/
+	const int free_words = sif1.fifo.sif_free();
+	if (free_words < PendingEEWriteWords())
+		return false;
 
-	// If there's no more to transfer.
-	if (sif1ch.qwc <= 0)
+	if (sif1ch.qwc == 0)
 	{
-		// If NORMAL mode or end of CHAIN then stop DMA.
-		if ((sif1ch.chcr.MOD == NORMAL_MODE) || sif1.ee.end)
+		// Retiring the channel writes nothing, even when the last burst filled the FIFO.
+		if (sif1ch.chcr.MOD == NORMAL_MODE || sif1.ee.end)
 		{
-			done = true;
+			if (DmaProfile::enabled && !free_words && sif1ch.chcr.MOD == NORMAL_MODE)
+				++s_flow.full_completions;
 			EndEE();
 		}
 		else
 		{
-			done = false;
-			if (!ProcessEETag())
-			{
-				return;
-			}
+			ProcessEETag();
 		}
+		return true;
 	}
-	else
+
+	const u32 writeSize = std::min(sif1ch.qwc, static_cast<u32>(free_words >> 2));
+	const bool stalled = AddressStalled();
+	if (stalled && (!dmacRegs.ctrl.DMAE || (psHu32(DMAC_ENABLER) & DMAC_SUSPEND_MASK)))
+		return false;
+
+	if (dmacRegs.ctrl.STD == STD_SIF1 && (sif1ch.chcr.MOD == NORMAL_MODE || sif1ch.chcr.tag().ID == TAG_REFS) &&
+		static_cast<u64>(sif1ch.madr) + writeSize * 16 > dmacRegs.stadr.ADDR)
 	{
-		if (dmacRegs.ctrl.STD == STD_SIF1)
+		// SIS signals entry into a stall. The IOP may still consume queued words.
+		if (!stalled)
 		{
-			if ((sif1ch.chcr.MOD == NORMAL_MODE) || sif1ch.chcr.tag().ID == TAG_REFS)
-			{
-				//DevCon.Warning("SIF1 Stall Control");
-				const int writeSize = std::min((s32)sif1ch.qwc, sif1.fifo.sif_free() >> 2);
-				if ((sif1ch.madr + (writeSize * 16)) > dmacRegs.stadr.ADDR)
-				{
-					hwDmacIrq(DMAC_STALL_SIS);
-					sif1_dma_stall = true;
-					CPU_SET_DMASTALL(DMAC_SIF1, true);
-					return;
-				}
-			}
-			//DevCon.Warning("SIF1 stall control Not Implemented"); // STD == fromSIF1
+			hwDmacIrq(DMAC_STALL_SIS);
+			CPU_SET_DMASTALL(DMAC_SIF1, true);
+			if (DmaProfile::enabled)
+				++s_flow.address_stalls;
 		}
-		WriteEEtoFifo();
+		return false;
 	}
+
+	if (stalled)
+	{
+		CPU_SET_DMASTALL(DMAC_SIF1, false);
+		if (DmaProfile::enabled)
+			++s_flow.address_resumes;
+	}
+	WriteEEtoFifo(writeSize);
+	return true;
 }
 
 // Handle the IOP transfer.
@@ -361,13 +359,10 @@ static PCSX2_FORCE_INLINE void HandleIOPTransfer()
 	{
 		if (sif1.iop.end)
 		{
-			done = true;
 			EndIOP();
 		}
 		else if (sif1.fifo.size >= 4)
 		{
-
-			done = false;
 			SIFIOPReadTag();
 		}
 	}
@@ -381,68 +376,24 @@ static PCSX2_FORCE_INLINE void Sif1End()
 	DMA_LOG("SIF1 DMA End");
 }
 
-static bool CanServiceSif1EE()
-{
-	if (!sif1ch.chcr.STR)
-	{
-		return true;
-	}
-	const bool chain_finished = sif1.ee.end && sif1ch.qwc == 0;
-	if (chain_finished)
-	{
-		return true;
-	}
-	// Other tag and normal-mode work keeps its existing one-free-word admission rule.
-	return sif1.fifo.sif_free() >= std::max(1, PendingEEWriteWords());
-}
-
 // Transfer EE to IOP, putting data in the fifo as an intermediate step.
 PCSX2_FORCE_INLINE void SIF1Dma()
 {
-	int BusyCheck = 0;
 	if (DmaProfile::enabled)
-	{
 		AdvanceFlowClock();
-		RecordFifoWaits();
-	}
 
-	if (sif1_dma_stall)
-	{
-		const int writeSize = std::min((s32)sif1ch.qwc, sif1.fifo.sif_free() >> 2);
-		if ((sif1ch.madr + (writeSize * 16)) > dmacRegs.stadr.ADDR)
-		{
-			return;
-		}
-	}
-
-	sif1_dma_stall = false;
 	Sif1Init();
-
+	bool progressed;
 	do
 	{
-		//I realise this is very hacky in a way but its an easy way of checking if both are doing something
-		BusyCheck = 0;
-
-		if (sif1.ee.busy && !sif1_dma_stall)
+		progressed = sif1.ee.busy && ServiceEE();
+		// Payload may end with fewer words than an IOP tag requires.
+		if (sif1.iop.busy && (sif1.fifo.size >= MinimumIOPReadWords() || (sif1.iop.end && sif1.iop.counter == 0)))
 		{
-			if (CanServiceSif1EE())
-			{
-				BusyCheck++;
-				HandleEETransfer();
-			}
+			HandleIOPTransfer();
+			progressed = true;
 		}
-
-		if (sif1.iop.busy)
-		{
-			// Payload may end with fewer words than an IOP tag requires.
-			if (sif1.fifo.size >= MinimumIOPReadWords() || (sif1.iop.end && sif1.iop.counter == 0))
-			{
-				BusyCheck++;
-				HandleIOPTransfer();
-			}
-		}
-
-	} while (/*!done &&*/ BusyCheck > 0);
+	} while (progressed);
 
 	if (DmaProfile::enabled)
 	{

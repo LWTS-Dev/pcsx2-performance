@@ -200,7 +200,7 @@ void IPU0dma()
 	if (dmacRegs.ctrl.STS == STS_fromIPU) // STS == fromIPU
 	{
 		//DevCon.Warning("fromIPU Stall Control");
-		dmacRegs.stadr.ADDR = ipu0ch.madr;
+		hwSetStallAddress(ipu0ch.madr);
 	}
 
 	if (!ipu0ch.qwc)
@@ -220,7 +220,7 @@ PCSX2_FORCE_INLINE void dmaIPU0() // fromIPU
 	//if (dmacRegs.ctrl.STS == STS_fromIPU) DevCon.Warning("DMA Stall enabled on IPU0");
 
 	if (dmacRegs.ctrl.STS == STS_fromIPU) // STS == fromIPU - Initial settings
-		dmacRegs.stadr.ADDR = ipu0ch.madr;
+		hwSetStallAddress(ipu0ch.madr);
 
 	CPU_SET_DMASTALL(DMAC_FROM_IPU, false);
 	// Note: This should probably be a very small value, however anything lower than this will break Mana Khemia

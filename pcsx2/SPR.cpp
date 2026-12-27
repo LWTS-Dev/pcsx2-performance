@@ -192,7 +192,7 @@ int SPR0chainImpl()
 		if (spr0ch.chcr.MOD == NORMAL_MODE || spr0ch.chcr.tag().ID == TAG_CNTS)
 		{
 			//DevCon.Warning("SPR0 %s Stall Control", spr0ch.chcr.MOD == NORMAL_MODE ? "Normal" : "Chain");
-			dmacRegs.stadr.ADDR = spr0ch.madr; // Copy MADR to DMAC_STADR stall addr register
+			hwSetStallAddress(spr0ch.madr); // Copy MADR to DMAC_STADR stall addr register
 		}
 	}
 
@@ -372,7 +372,7 @@ void SPR0interleave()
 	if (dmacRegs.ctrl.STS == STS_fromSPR)
 	{
 		//DevCon.Warning("SPR0 Interleave Stall Control");
-		dmacRegs.stadr.ADDR = spr0ch.madr; // Copy MADR to DMAC_STADR stall addr register
+		hwSetStallAddress(spr0ch.madr); // Copy MADR to DMAC_STADR stall addr register
 	}
 	spr0ch.qwc = 0;
 }
@@ -386,7 +386,7 @@ static PCSX2_FORCE_INLINE void dmaSPR0Impl()
 		{
 			if (dmacRegs.ctrl.STS == STS_fromSPR) // STS == fromSPR
 			{
-				dmacRegs.stadr.ADDR = spr0ch.madr;
+				hwSetStallAddress(spr0ch.madr);
 			}
 			SPR0chain();
 			spr0finished = true;
@@ -419,7 +419,7 @@ static PCSX2_FORCE_INLINE void dmaSPR0Impl()
 				case TAG_CNTS: // CNTS - Transfer QWC following the tag (Stall Control)
 					if (dmacRegs.ctrl.STS == STS_fromSPR) // STS == fromSPR - Initial Value
 					{
-						dmacRegs.stadr.ADDR = spr0ch.madr;
+						hwSetStallAddress(spr0ch.madr);
 					}
 					break;
 

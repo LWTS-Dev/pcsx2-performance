@@ -52,7 +52,7 @@ static PCSX2_FORCE_INLINE bool WriteFifoToEE()
 		//DevCon.Warning("SIF0 Stall Control");
 		if ((sif0ch.chcr.MOD == NORMAL_MODE) || sif0ch.chcr.tag().ID == TAG_CNTS)
 		{
-			dmacRegs.stadr.ADDR = sif0ch.madr;
+			hwSetStallAddress(sif0ch.madr);
 		}
 	}
 
@@ -106,7 +106,7 @@ static PCSX2_FORCE_INLINE bool ProcessEETag()
 		case TAG_CNTS:
 			if (dmacRegs.ctrl.STS == STS_SIF0)
 			{ // STS == SIF0 - Initial Value
-				dmacRegs.stadr.ADDR = sif0ch.madr;
+				hwSetStallAddress(sif0ch.madr);
 			}
 			break;
 
