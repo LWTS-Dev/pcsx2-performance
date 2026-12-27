@@ -89,12 +89,12 @@ static PCSX2_FORCE_INLINE u32 ContinueVifSetup(vifStruct& vif, const u32* data, 
 
 // Return the words consumed inline, or zero to dispatch this command.
 template <int idx>
-static PCSX2_FORCE_INLINE u32 BeginVifCommand(vifStruct& vifX, const u32* data)
+static PCSX2_FORCE_INLINE u32 BeginVifCommand(vifStruct& vifX, const u32* data, u32 code)
 {
-	const u32 code = data[0];
 	vifXRegs.code = code;
 	vifX.cmd = code >> 24;
-	if constexpr (!IsDevBuild)
+	const u32 command = vifX.cmd & 0x7fu;
+	if (!IsDevBuild && command <= 0x20)
 	{
 		const bool padding = vifX.cmd == 0 && !vifX.queued_program && !vifX.pass && !vifX.irq;
 		if (padding)
@@ -108,7 +108,6 @@ static PCSX2_FORCE_INLINE u32 BeginVifCommand(vifStruct& vifX, const u32* data)
 			return ContinueVifSetup<idx>(vifX, data, used);
 		}
 
-		const u32 command = vifX.cmd & 0x7fu;
 		if (command <= 7 && !vifX.pass && ApplyVifSetup<idx>(vifXRegs, vifX, command))
 		{
 			return ContinueVifSetup<idx>(vifX, data, 1);
@@ -141,21 +140,20 @@ void vifTransferLoop(u32* data)
 	vifXRegs.stat.ER1 = false;
 	while (pSize > 0 && !vifX.vifstalled.enabled)
 	{
-
 		if (!vifX.cmd)
 		{
-			const bool interrupts = !vifXRegs.err.MII;
-			const bool pending = interrupts && vifX.irq && !CHECK_VIF1STALLHACK;
-			if (pending)
+			// MII only matters for a pending interrupt or a header requesting one.
+			if (vifX.irq && !vifXRegs.err.MII && !CHECK_VIF1STALLHACK)
 			{
 				break;
 			}
-			if (interrupts)
+			const u32 code = data[0];
+			if ((code & 0x80000000u) && !vifXRegs.err.MII)
 			{
-				vifX.irq |= data[0] >> 31;
+				vifX.irq |= 1;
 			}
 
-			const u32 consumed = BeginVifCommand<idx>(vifX, data);
+			const u32 consumed = BeginVifCommand<idx>(vifX, data, code);
 			if (consumed)
 			{
 				data += consumed;
