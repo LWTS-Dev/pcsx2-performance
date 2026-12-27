@@ -336,6 +336,9 @@ static PCSX2_FORCE_INLINE void TESTINT(u8 n, void (*callback)())
 // being included into R5900.cpp.
 // Only DMA channels with completion callbacks may request another instant pass.
 static constexpr u32 DMA_COMPLETION_MASK = (1u << (DMAC_MFIFO_GIF + 1)) - 1u;
+static constexpr u32 DMA_CALLBACK_MASK = DMA_COMPLETION_MASK | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH) |
+                                         (1u << IPU_PROCESS) | (1u << VU_MTVU_BUSY);
+static constexpr u32 VIF1_EVENT_MASK = (1u << VU_MTVU_BUSY) | (1u << DMAC_VIF1) | (1u << VIF_VU1_FINISH);
 
 // Publish deadlines only after checking the entire group. A due
 // callback may cancel or replace a later event in the same scan.
@@ -373,8 +376,6 @@ static PCSX2_FORCE_INLINE bool ScheduleFutureDma(u32 events)
 	{
 		case vif | gif:
 			return ScheduleFutureChannels<DMAC_VIF1, DMAC_GIF>();
-		case vu | vif:
-			return ScheduleFutureChannels<VU_MTVU_BUSY, DMAC_VIF1>();
 		case vu | gif:
 			return ScheduleFutureChannels<VU_MTVU_BUSY, DMAC_GIF>();
 		case vu | vif | gif:
@@ -384,6 +385,28 @@ static PCSX2_FORCE_INLINE bool ScheduleFutureDma(u32 events)
 		default:
 			return false;
 	}
+}
+
+static void DispatchOtherDmaEvents()
+{
+	TESTINT(DMAC_GIF, gifInterrupt);
+	TESTINT(DMAC_SIF0, EEsif0Interrupt);
+	TESTINT(DMAC_SIF1, EEsif1Interrupt);
+
+	constexpr u32 primary = (1u << DMAC_GIF) | (1u << DMAC_SIF0) | (1u << DMAC_SIF1);
+	if (!(cpuRegs.interrupt & DMA_CALLBACK_MASK & ~(VIF1_EVENT_MASK | primary)))
+		return;
+
+	TESTINT(DMAC_SIF2, EEsif2Interrupt);
+	TESTINT(DMAC_VIF0, vif0Interrupt);
+	TESTINT(DMAC_FROM_IPU, ipu0Interrupt);
+	TESTINT(DMAC_TO_IPU, ipu1Interrupt);
+	TESTINT(IPU_PROCESS, ipuCMDProcess);
+	TESTINT(DMAC_FROM_SPR, SPRFROMinterrupt);
+	TESTINT(DMAC_TO_SPR, SPRTOinterrupt);
+	TESTINT(DMAC_MFIFO_VIF, vifMFIFOInterrupt);
+	TESTINT(DMAC_MFIFO_GIF, gifMFIFOInterrupt);
+	TESTINT(VIF_VU0_FINISH, vif0VUFinish);
 }
 
 static PCSX2_FORCE_INLINE void DispatchDmaEvents()
@@ -396,34 +419,11 @@ static PCSX2_FORCE_INLINE void DispatchDmaEvents()
 		   that depends on the cycle timings */
 		TESTINT(VU_MTVU_BUSY, MTVUInterrupt);
 		TESTINT(DMAC_VIF1, vif1Interrupt);
-		TESTINT(DMAC_GIF, gifInterrupt);
-		TESTINT(DMAC_SIF0, EEsif0Interrupt);
-		TESTINT(DMAC_SIF1, EEsif1Interrupt);
-		// Profile-guided Optimization (sorta)
-		// The following ints are rarely called.  Encasing them in a conditional
-		// as follows helps speed up most games.
-
-		constexpr u32 secondary_events = (1u << DMAC_SIF2) | (1u << DMAC_VIF0) | (1u << DMAC_FROM_IPU) |
-		                                 (1u << DMAC_TO_IPU) | (1u << DMAC_FROM_SPR) | (1u << DMAC_TO_SPR) | (1u << DMAC_MFIFO_VIF) |
-		                                 (1u << DMAC_MFIFO_GIF) | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH) | (1u << IPU_PROCESS);
-		if (cpuRegs.interrupt & secondary_events)
-		{
-			TESTINT(DMAC_SIF2, EEsif2Interrupt);
-			TESTINT(DMAC_VIF0, vif0Interrupt);
-
-			TESTINT(DMAC_FROM_IPU, ipu0Interrupt);
-			TESTINT(DMAC_TO_IPU, ipu1Interrupt);
-			TESTINT(IPU_PROCESS, ipuCMDProcess);
-
-			TESTINT(DMAC_FROM_SPR, SPRFROMinterrupt);
-			TESTINT(DMAC_TO_SPR, SPRTOinterrupt);
-
-			TESTINT(DMAC_MFIFO_VIF, vifMFIFOInterrupt);
-			TESTINT(DMAC_MFIFO_GIF, gifMFIFOInterrupt);
-
-			TESTINT(VIF_VU0_FINISH, vif0VUFinish);
-			TESTINT(VIF_VU1_FINISH, vif1VUFinish);
-		}
+		// A callback can arm another channel during this scan. Read the live
+		// mask after VIF1 and keep VIF1 completion last, including on retries.
+		if (cpuRegs.interrupt & DMA_CALLBACK_MASK & ~VIF1_EVENT_MASK)
+			DispatchOtherDmaEvents();
+		TESTINT(VIF_VU1_FINISH, vif1VUFinish);
 
 		if (eeRunInterruptScan == INT_REQ_LOOP)
 		{
@@ -446,17 +446,14 @@ static PCSX2_FORCE_INLINE bool cpuTestInterrupts()
 		return false;
 	}
 
-	// Future completions need only a deadline update. Keep the full ordered
-	// scan whenever a callback could run and change another channel.
-	constexpr u32 callbacks = DMA_COMPLETION_MASK | (1u << VIF_VU0_FINISH) | (1u << VIF_VU1_FINISH) |
-	                          (1u << IPU_PROCESS) | (1u << VU_MTVU_BUSY);
-	const u32 events = cpuRegs.interrupt & callbacks;
+	const u32 events = cpuRegs.interrupt & DMA_CALLBACK_MASK;
 	if (!events)
 	{
 		return false;
 	}
 
-	const bool deferred = !CHECK_INSTANTDMAHACK && ScheduleFutureDma(events);
+	// The short VIF1 scan already checks and schedules each deadline once.
+	const bool deferred = (events & ~VIF1_EVENT_MASK) && !CHECK_INSTANTDMAHACK && ScheduleFutureDma(events);
 	if (deferred)
 	{
 		return (events & DMA_COMPLETION_MASK & ~cpuRegs.dmastall) != 0;
