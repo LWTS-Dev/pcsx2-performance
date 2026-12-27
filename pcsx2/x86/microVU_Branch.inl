@@ -329,6 +329,14 @@ void normJumpCompile(mV, microFlagCycles& mFC, bool isEvilJump)
 	xJMP(gprT1q); // Jump to rec-code address
 }
 
+static void SaveMBitPipeline(microVU& mVU)
+{
+	// Resume needs all 96 bytes, including the final VF30 and VF31 cycle counters.
+	mVUpBlock->pStateEnd = mVUregs;
+	xLoadFarAddr(rax, &mVUpBlock->pStateEnd);
+	xCALL(mVU.copyPLState);
+}
+
 void normBranch(mV, microFlagCycles& mFC)
 {
 	// E-bit or T-Bit or D-Bit Branch
@@ -379,9 +387,7 @@ void normBranch(mV, microFlagCycles& mFC)
 		DevCon.Warning("M-Bit on normal branch, report if broken");
 		u32 tempPC = iPC;
 
-		memcpy(&mVUpBlock->pStateEnd, &mVUregs, sizeof(microRegInfo));
-		xLoadFarAddr(rax, &mVUpBlock->pStateEnd);
-		xCALL((void*)mVU.copyPLState);
+		SaveMBitPipeline(mVU);
 
 		mVUsetupBranch(mVU, mFC);
 		mVUendProgram(mVU, &mFC, 3);
@@ -474,9 +480,7 @@ void condBranch(mV, microFlagCycles& mFC, int JMPcc)
 	{
 		u32 tempPC = iPC;
 
-		memcpy(&mVUpBlock->pStateEnd, &mVUregs, sizeof(microRegInfo));
-		xLoadFarAddr(rax, &mVUpBlock->pStateEnd);
-		xCALL((void*)mVU.copyPLState);
+		SaveMBitPipeline(mVU);
 
 		mVUendProgram(mVU, &mFC, 3);
 		xCMP(ptr16[&mVU.branch], 0);

@@ -364,6 +364,24 @@ _mVUt void* mVUexecute(u32 startPC, u32 cycles)
 // Cleanup Functions
 //------------------------------------------------------------------
 
+// Round partial scheduler ticks up. Constant divisors keep the supported
+// clock rates off the host divide path. Widen before adding the bias.
+static u32 mVUElapsedTicks(u32 retired, u32 multiplier)
+{
+	const u64 cycles = retired;
+	switch (multiplier)
+	{
+		case 5:
+			return static_cast<u32>((cycles + 4) / 5);
+		case 3:
+			return static_cast<u32>((cycles + 2) / 3);
+		case 2:
+			return static_cast<u32>((cycles + 1) / 2);
+		default:
+			return static_cast<u32>((cycles + multiplier - 1) / multiplier);
+	}
+}
+
 _mVUt void mVUcleanUp()
 {
 	microVU& mVU = mVUx;
@@ -381,7 +399,7 @@ _mVUt void mVUcleanUp()
 	{
 		// Pipelines retire raw cycles. The EE, MTVU and cycle stealing see elapsed ticks.
 		const u32 retired = static_cast<u32>(mVU.cycles);
-		mVU.cycles = static_cast<s32>(retired / mVU.clock_multiplier + (retired % mVU.clock_multiplier != 0));
+		mVU.cycles = static_cast<s32>(mVUElapsedTicks(retired, mVU.clock_multiplier));
 	}
 	mVU.regs().cycle += mVU.cycles;
 

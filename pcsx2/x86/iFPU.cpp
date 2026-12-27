@@ -376,10 +376,15 @@ namespace R5900
 					}
 				}
 
-				PCSX2_FORCE_INLINE void fpuFloat3(int regd) // +NaN -> +fMax, -NaN -> -fMax, +Inf -> +fMax, -Inf -> -fMax
+				PCSX2_FORCE_INLINE void fpuFloat3(int regd, int source) // +NaN -> +fMax, -NaN -> -fMax, +Inf -> +fMax, -Inf -> -fMax
 				{
-					xPMIN.SD(xRegisterSSE(regd), ptr128[&g_maxvals[0]]);
+					xPMIN.SD(xRegisterSSE(regd), xRegisterSSE(source), ptr128[&g_maxvals[0]]);
 					xPMIN.UD(xRegisterSSE(regd), ptr128[&g_minvals[0]]);
+				}
+
+				PCSX2_FORCE_INLINE void fpuFloat3(int regd)
+				{
+					fpuFloat3(regd, regd);
 				}
 
 				PCSX2_FORCE_INLINE void fpuFloat(int regd) // +/-NaN -> +fMax, +Inf -> +fMax, -Inf -> -fMax
@@ -588,97 +593,55 @@ namespace R5900
 				//static void (*recComOpM32_to_XMM[] )(x86SSERegType, uptr) = {
 				//	SSE_ADDSS_M32_to_XMM, SSE_MULSS_M32_to_XMM, SSE_MAXSS_M32_to_XMM, SSE_MINSS_M32_to_XMM };
 
+				enum class FpuOrder
+				{
+					Ordered,
+					Commutative
+				};
+
+				static void LoadFpuOperand(int dst, int cached, const FPRreg& mem, bool clamp)
+				{
+					if (cached < 0)
+					{
+						xMOVSSZX(xRegisterSSE(dst), ptr[&mem]);
+						cached = dst;
+					}
+					// The first clamp can read a cached source and write a different
+					// register directly on AVX. The emitter handles the copy on SSE.
+					if (clamp)
+						fpuFloat3(dst, cached);
+					else if (dst != cached)
+						xMOVSS(xRegisterSSE(dst), xRegisterSSE(cached));
+				}
+
+				// The result doubles as the first operand. Save the second one before
+				// overwriting an alias, or when the operation would clamp a live input.
+				template <typename Emit>
+				static void EmitFpuBinary(int info, int dst, FpuOrder order, bool clamp, Emit emit)
+				{
+					const int s = (static_cast<u32>(info) & PROCESS_EE_S) ? EEREC_S : -1;
+					const int t = (static_cast<u32>(info) & PROCESS_EE_T) ? EEREC_T : -1;
+					const bool reverse = order == FpuOrder::Commutative && (dst == t || (t < 0 && s >= 0 && dst != s));
+					const int first = reverse ? t : s;
+					const int second = reverse ? s : t;
+					const bool same = s >= 0 && s == t;
+					const bool scratch = !same && (second < 0 || dst == second || clamp);
+					const int rhs = scratch ? _allocTempXMMreg(XMMT_FPS) : (same ? dst : second);
+					if (scratch)
+						LoadFpuOperand(rhs, second, fpuRegs.fpr[reverse ? FpuFs : FpuFt], clamp);
+					LoadFpuOperand(dst, first, fpuRegs.fpr[reverse ? FpuFt : FpuFs], clamp);
+					emit(rhs, reverse);
+					if (scratch)
+						_freeXMMreg(rhs);
+				}
+
 				int recCommutativeOp(int info, int regd, int op)
 				{
-					const u32 inputs = static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T);
-					const bool needs_temp = inputs == 0 || (inputs == PROCESS_EE_S && regd == EEREC_S) ||
-					                        (inputs == PROCESS_EE_T && regd == EEREC_T);
-					const int t0reg = needs_temp ? _allocTempXMMreg(XMMT_FPS) : -1;
-
-					switch (inputs)
-					{
-						case PROCESS_EE_S:
-							if (regd == EEREC_S)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW /*&& !CHECK_FPUCLAMPHACK */ || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								recComOpXMM_to_XMM[op](regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								recComOpXMM_to_XMM_REV[op](regd, EEREC_S);
-							}
-							break;
-						case PROCESS_EE_T:
-							if (regd == EEREC_T)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								recComOpXMM_to_XMM_REV[op](regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								recComOpXMM_to_XMM[op](regd, EEREC_T);
-							}
-							break;
-						case (PROCESS_EE_S | PROCESS_EE_T):
-							if (regd == EEREC_T)
-							{
-								if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								recComOpXMM_to_XMM_REV[op](regd, EEREC_S);
-							}
-							else
-							{
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								recComOpXMM_to_XMM[op](regd, EEREC_T);
-							}
-							break;
-						default:
-							Console.WriteLn(Color_Magenta, "FPU: recCommutativeOp case 4");
-							xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-							xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-							if (CHECK_FPU_EXTRA_OVERFLOW || (op >= 2))
-							{
-								fpuFloat2(regd);
-								fpuFloat2(t0reg);
-							}
-							recComOpXMM_to_XMM[op](regd, t0reg);
-							break;
-					}
-
-					if (needs_temp)
-					{
-						_freeXMMreg(t0reg);
-					}
+					const bool clamp = CHECK_FPU_OVERFLOW && (CHECK_FPU_EXTRA_OVERFLOW || op >= 2);
+					EmitFpuBinary(info, regd, FpuOrder::Commutative, clamp, [=](int rhs, bool reverse) {
+						const auto& ops = reverse ? recComOpXMM_to_XMM_REV : recComOpXMM_to_XMM;
+						ops[op](regd, rhs);
+					});
 					return regd;
 				}
 				//------------------------------------------------------------------
@@ -1119,10 +1082,15 @@ namespace R5900
 					x86SetJ32(ajmp32);
 
 					/*--- Normal Divide ---*/
-					if (CHECK_FPU_EXTRA_OVERFLOW)
+					if (CHECK_FPU_OVERFLOW && CHECK_FPU_EXTRA_OVERFLOW)
 					{
-						fpuFloat2(regd);
-						fpuFloat2(regt);
+						fpuFloat3(regd);
+						if (regt != regd)
+						{
+							// The zero-test scratch register is dead on this path.
+							fpuFloat3(t1reg, regt);
+							regt = t1reg;
+						}
 					}
 					xDIV.SS(xRegisterSSE(regd), xRegisterSSE(regt));
 
@@ -1134,11 +1102,6 @@ namespace R5900
 
 				void recDIVhelper2(int regd, int regt) // Doesn't sets flags
 				{
-					if (CHECK_FPU_EXTRA_OVERFLOW)
-					{
-						fpuFloat2(regd);
-						fpuFloat2(regt);
-					}
 					xDIV.SS(xRegisterSSE(regd), xRegisterSSE(regt));
 					ClampValues(regd);
 				}
@@ -1148,106 +1111,21 @@ namespace R5900
 				void recDIV_S_xmm(int info)
 				{
 					EE::Profiler.EmitOp(eeOpcode::DIV_F);
-					int const t0reg = _allocTempXMMreg(XMMT_FPS);
-					//Console.WriteLn("DIV");
-
-					if (EmuConfig.Cpu.FPUFPCR.bitmask != EmuConfig.Cpu.FPUDivFPCR.bitmask)
-					{
+					const bool switch_rounding = EmuConfig.Cpu.FPUFPCR.bitmask != EmuConfig.Cpu.FPUDivFPCR.bitmask;
+					if (switch_rounding)
 						xLDMXCSR(ptr32[&EmuConfig.Cpu.FPUDivFPCR.bitmask]);
-					}
 
-					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
-					{
-						case PROCESS_EE_S:
-							//Console.WriteLn("FPU: DIV case 1");
-							xMOVSS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
-							xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-							if (CHECK_FPU_EXTRA_FLAGS)
-							{
-								recDIVhelper1(EEREC_D, t0reg);
-							}
-							else
-							{
-								recDIVhelper2(EEREC_D, t0reg);
-							}
-							break;
-						case PROCESS_EE_T:
-							//Console.WriteLn("FPU: DIV case 2");
-							if (EEREC_D == EEREC_T)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								xMOVSSZX(xRegisterSSE(EEREC_D), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_FLAGS)
-								{
-									recDIVhelper1(EEREC_D, t0reg);
-								}
-								else
-								{
-									recDIVhelper2(EEREC_D, t0reg);
-								}
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(EEREC_D), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_FLAGS)
-								{
-									recDIVhelper1(EEREC_D, EEREC_T);
-								}
-								else
-								{
-									recDIVhelper2(EEREC_D, EEREC_T);
-								}
-							}
-							break;
-						case (PROCESS_EE_S | PROCESS_EE_T):
-							//Console.WriteLn("FPU: DIV case 3");
-							if (EEREC_D == EEREC_T)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								xMOVSS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_FLAGS)
-								{
-									recDIVhelper1(EEREC_D, t0reg);
-								}
-								else
-								{
-									recDIVhelper2(EEREC_D, t0reg);
-								}
-							}
-							else
-							{
-								xMOVSS(xRegisterSSE(EEREC_D), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_FLAGS)
-								{
-									recDIVhelper1(EEREC_D, EEREC_T);
-								}
-								else
-								{
-									recDIVhelper2(EEREC_D, EEREC_T);
-								}
-							}
-							break;
-						default:
-							//Console.WriteLn("FPU: DIV case 4");
-							xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-							xMOVSSZX(xRegisterSSE(EEREC_D), ptr[&fpuRegs.fpr[FpuFs]]);
-							if (CHECK_FPU_EXTRA_FLAGS)
-							{
-								recDIVhelper1(EEREC_D, t0reg);
-							}
-							else
-							{
-								recDIVhelper2(EEREC_D, t0reg);
-							}
-							break;
-					}
+					// Keep the zero tests and exception flags ahead of operand clamping.
+					const bool clamp = !CHECK_FPU_EXTRA_FLAGS && CHECK_FPU_OVERFLOW && CHECK_FPU_EXTRA_OVERFLOW;
+					EmitFpuBinary(info, EEREC_D, FpuOrder::Ordered, clamp, [info](int rhs, bool) {
+						if (CHECK_FPU_EXTRA_FLAGS)
+							recDIVhelper1(EEREC_D, rhs);
+						else
+							recDIVhelper2(EEREC_D, rhs);
+					});
 
-					if (EmuConfig.Cpu.FPUFPCR.bitmask != EmuConfig.Cpu.FPUDivFPCR.bitmask)
-					{
+					if (switch_rounding)
 						xLDMXCSR(ptr32[&EmuConfig.Cpu.FPUFPCR.bitmask]);
-					}
-
-					_freeXMMreg(t0reg);
 				}
 
 				FPURECOMPILE_CONSTCODE(DIV_S, XMMINFO_WRITED | XMMINFO_READS | XMMINFO_READT);
@@ -1292,334 +1170,54 @@ namespace R5900
 					return true;
 				}
 
-				void recMADDtemp(int info, int regd)
+				static void EmitMultiplyAccumulate(int info, int regd, bool subtract)
 				{
-					if (EmitCachedProduct(info, regd, false))
-					{
+					if (EmitCachedProduct(info, regd, subtract))
 						return;
-					}
 
-					const int t0reg = _allocTempXMMreg(XMMT_FPS);
+					const int acc = (static_cast<u32>(info) & PROCESS_EE_ACC) ? EEREC_ACC : -1;
+					const bool clamp = CHECK_FPU_OVERFLOW && CHECK_FPU_EXTRA_OVERFLOW;
+					const bool save_acc = regd == acc;
+					const int product = save_acc ? _allocTempXMMreg(XMMT_FPS) : regd;
+					EmitFpuBinary(info, product, FpuOrder::Commutative, clamp, [=](int rhs, bool) {
+						xMUL.SS(xRegisterSSE(product), xRegisterSSE(rhs));
+					});
 
-					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
+					// Subtraction writes its left operand. Addition can read ACC in place
+					// unless the product owns the destination and ACC needs clamping.
+					const bool copy_acc = !save_acc && (subtract || clamp || acc < 0);
+					const int addend = copy_acc ? _allocTempXMMreg(XMMT_FPS) : acc;
+					if (copy_acc)
+						LoadFpuOperand(addend, acc, fpuRegs.ACC, false);
+					if (clamp)
 					{
-						case PROCESS_EE_S:
-							if (regd == EEREC_S)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(EEREC_ACC);
-										fpuFloat(regd);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(EEREC_S);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_ADD(regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(EEREC_ACC);
-										fpuFloat(regd);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							break;
-						case PROCESS_EE_T:
-							if (regd == EEREC_T)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(EEREC_ACC);
-										fpuFloat(regd);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(EEREC_T);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_ADD(regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(EEREC_ACC);
-										fpuFloat(regd);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							break;
-						case (PROCESS_EE_S | PROCESS_EE_T):
-							if (regd == EEREC_S)
-							{
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(EEREC_ACC);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							else if (regd == EEREC_T)
-							{
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(EEREC_ACC);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(t0reg);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_ADD(regd, t0reg);
-							}
-							else
-							{
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(EEREC_ACC);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							break;
-						default:
-							if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								const int t1reg = _allocTempXMMreg(XMMT_FPS);
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								xMOVSSZX(xRegisterSSE(t1reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(t0reg);
-									fpuFloat2(t1reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(t1reg));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_ADD(regd, t0reg);
-								_freeXMMreg(t1reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(EEREC_ACC);
-									}
-									FPU_ADD(regd, EEREC_ACC);
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-									if (CHECK_FPU_EXTRA_OVERFLOW)
-									{
-										fpuFloat(regd);
-										fpuFloat(t0reg);
-									}
-									FPU_ADD(regd, t0reg);
-								}
-							}
-							break;
+						fpuFloat(product);
+						fpuFloat(addend);
 					}
 
+					if (subtract)
+					{
+						FPU_SUB(addend, product);
+						if (addend != regd)
+							xMOVSS(xRegisterSSE(regd), xRegisterSSE(addend));
+					}
+					else
+					{
+						FPU_ADD(regd, save_acc ? product : addend);
+					}
+
+					if (copy_acc)
+						_freeXMMreg(addend);
+					if (save_acc)
+						_freeXMMreg(product);
 					ClampValues(regd);
-					_freeXMMreg(t0reg);
 				}
 
 				void recMADD_S_xmm(int info)
 				{
 					EE::Profiler.EmitOp(eeOpcode::MADD_F);
 					//xAND(ptr32[&fpuRegs.fprc[31]], ~(FPUflagO|FPUflagU)); // Clear O and U flags
-					recMADDtemp(info, EEREC_D);
+					EmitMultiplyAccumulate(info, EEREC_D, false);
 				}
 
 				FPURECOMPILE_CONSTCODE(MADD_S, XMMINFO_WRITED | XMMINFO_READACC | XMMINFO_READS | XMMINFO_READT);
@@ -1628,7 +1226,7 @@ namespace R5900
 				{
 					EE::Profiler.EmitOp(eeOpcode::MADDA_F);
 					//xAND(ptr32[&fpuRegs.fprc[31]], ~(FPUflagO|FPUflagU)); // Clear O and U flags
-					recMADDtemp(info, EEREC_ACC);
+					EmitMultiplyAccumulate(info, EEREC_ACC, false);
 				}
 
 				FPURECOMPILE_CONSTCODE(MADDA_S, XMMINFO_WRITEACC | XMMINFO_READACC | XMMINFO_READS | XMMINFO_READT);
@@ -1686,302 +1284,11 @@ namespace R5900
 				//------------------------------------------------------------------
 				// MSUB XMM
 				//------------------------------------------------------------------
-				void recMSUBtemp(int info, int regd)
-				{
-					if (EmitCachedProduct(info, regd, true))
-					{
-						return;
-					}
-
-					int const t0reg = _allocTempXMMreg(XMMT_FPS);
-
-					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
-					{
-						case PROCESS_EE_S:
-							if (regd == EEREC_S)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(EEREC_S);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							break;
-						case PROCESS_EE_T:
-							if (regd == EEREC_T)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(EEREC_T);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							break;
-						case (PROCESS_EE_S | PROCESS_EE_T):
-							if (regd == EEREC_S)
-							{
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							else if (regd == EEREC_T)
-							{
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_S);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							else if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(t0reg);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(regd, t0reg);
-							}
-							else
-							{
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(EEREC_T);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(EEREC_T));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							break;
-						default:
-							if ((static_cast<u32>(info) & PROCESS_EE_ACC) && regd == EEREC_ACC)
-							{
-								const int t1reg = _allocTempXMMreg(XMMT_FPS);
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFs]]);
-								xMOVSSZX(xRegisterSSE(t1reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(t0reg);
-									fpuFloat2(t1reg);
-								}
-								xMUL.SS(xRegisterSSE(t0reg), xRegisterSSE(t1reg));
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(regd, t0reg);
-								_freeXMMreg(t1reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat2(regd);
-									fpuFloat2(t0reg);
-								}
-								xMUL.SS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-								if (static_cast<u32>(info) & PROCESS_EE_ACC)
-								{
-									xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_ACC));
-								}
-								else
-								{
-									xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.ACC]);
-								}
-								if (CHECK_FPU_EXTRA_OVERFLOW)
-								{
-									fpuFloat(regd);
-									fpuFloat(t0reg);
-								}
-								FPU_SUB(t0reg, regd);
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(t0reg));
-							}
-							break;
-					}
-
-					ClampValues(regd);
-					_freeXMMreg(t0reg);
-				}
-
 				void recMSUB_S_xmm(int info)
 				{
 					EE::Profiler.EmitOp(eeOpcode::MSUB_F);
 					//xAND(ptr32[&fpuRegs.fprc[31]], ~(FPUflagO|FPUflagU)); // Clear O and U flags
-					recMSUBtemp(info, EEREC_D);
+					EmitMultiplyAccumulate(info, EEREC_D, true);
 				}
 
 				FPURECOMPILE_CONSTCODE(MSUB_S, XMMINFO_WRITED | XMMINFO_READACC | XMMINFO_READS | XMMINFO_READT);
@@ -1990,7 +1297,7 @@ namespace R5900
 				{
 					EE::Profiler.EmitOp(eeOpcode::MSUBA_F);
 					//xAND(ptr32[&fpuRegs.fprc[31]], ~(FPUflagO|FPUflagU)); // Clear O and U flags
-					recMSUBtemp(info, EEREC_ACC);
+					EmitMultiplyAccumulate(info, EEREC_ACC, true);
 				}
 
 				FPURECOMPILE_CONSTCODE(MSUBA_S, XMMINFO_WRITEACC | XMMINFO_READACC | XMMINFO_READS | XMMINFO_READT);
@@ -2050,71 +1357,13 @@ namespace R5900
 				//------------------------------------------------------------------
 				// SUB XMM
 				//------------------------------------------------------------------
-				void recSUBhelper(int regd, int regt)
-				{
-					if (CHECK_FPU_EXTRA_OVERFLOW /*&& !CHECK_FPUCLAMPHACK*/)
-					{
-						fpuFloat2(regd);
-						fpuFloat2(regt);
-					}
-					FPU_SUB(regd, regt);
-				}
-
 				void recSUBop(int info, int regd)
 				{
-					int const t0reg = _allocTempXMMreg(XMMT_FPS);
-
-					//xAND(ptr32[&fpuRegs.fprc[31]], ~(FPUflagO|FPUflagU)); // Clear O and U flags
-
-					switch (static_cast<u32>(info) & (PROCESS_EE_S | PROCESS_EE_T))
-					{
-						case PROCESS_EE_S:
-							//Console.WriteLn("FPU: SUB case 1");
-							if (regd != EEREC_S)
-							{
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-							}
-							xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-							recSUBhelper(regd, t0reg);
-							break;
-						case PROCESS_EE_T:
-							//Console.WriteLn("FPU: SUB case 2");
-							if (regd == EEREC_T)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								recSUBhelper(regd, t0reg);
-							}
-							else
-							{
-								xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-								recSUBhelper(regd, EEREC_T);
-							}
-							break;
-						case (PROCESS_EE_S | PROCESS_EE_T):
-							//Console.WriteLn("FPU: SUB case 3");
-							if (regd == EEREC_T)
-							{
-								xMOVSS(xRegisterSSE(t0reg), xRegisterSSE(EEREC_T));
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								recSUBhelper(regd, t0reg);
-							}
-							else
-							{
-								xMOVSS(xRegisterSSE(regd), xRegisterSSE(EEREC_S));
-								recSUBhelper(regd, EEREC_T);
-							}
-							break;
-						default:
-							Console.Warning("FPU: SUB case 4");
-							xMOVSSZX(xRegisterSSE(t0reg), ptr[&fpuRegs.fpr[FpuFt]]);
-							xMOVSSZX(xRegisterSSE(regd), ptr[&fpuRegs.fpr[FpuFs]]);
-							recSUBhelper(regd, t0reg);
-							break;
-					}
-
+					const bool clamp = CHECK_FPU_OVERFLOW && CHECK_FPU_EXTRA_OVERFLOW;
+					EmitFpuBinary(info, regd, FpuOrder::Ordered, clamp, [=](int rhs, bool) {
+						FPU_SUB(regd, rhs);
+					});
 					ClampValues(regd);
-					_freeXMMreg(t0reg);
 				}
 
 				void recSUB_S_xmm(int info)

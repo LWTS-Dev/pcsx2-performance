@@ -907,13 +907,7 @@ void* mVUcompile(microVU& mVU, u32 startPC, uptr pState)
 				// Also call setupBranch to sort flag instances
 
 				mVUsetupBranch(mVU, mFC);
-				// Make sure we save the current state so it can come back to it
-				u32* cpS = (u32*)&mVUregs;
-				u32* lpS = (u32*)&mVU.prog.lpState;
-				for (size_t i = 0; i < (sizeof(microRegInfo) - 4) / 4; i++, lpS++, cpS++)
-				{
-					xMOV(ptr32[lpS], cpS[0]);
-				}
+				SaveMBitPipeline(mVU);
 				incPC(2);
 				mVUsetupRange(mVU, xPC, false);
 				if (EmuConfig.Gamefixes.VUSyncHack || EmuConfig.Gamefixes.FullVU0SyncHack)
