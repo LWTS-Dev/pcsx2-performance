@@ -1142,9 +1142,31 @@ struct DelaySlotRegisters
 	u32 opcode_rd;
 };
 
-static bool DelaySlotTargetConflict(const DelaySlotRegisters& regs)
+// The active patch lists are fixed for the duration of block compilation.
+static bool s_apply_dynamic_patches = false;
+
+static void PrepareInstructionPatches(bool delayslot)
 {
-	return (regs.rs != 0 && regs.rs == regs.opcode_rt) || (regs.rt != 0 && regs.rt == regs.opcode_rt) || (regs.rd != 0 && regs.rd == regs.opcode_rt);
+	if (!s_apply_dynamic_patches)
+		return;
+
+	// A branch may inspect the slot before compiling it, then emit it for
+	// both exits. Apply its patterns once and schedule the resulting opcode.
+	static bool slot_prepared = false;
+	if (delayslot && slot_prepared)
+		return;
+	slot_prepared = delayslot;
+
+	if (Patch::ApplyDynamicPatches(pc))
+	{
+		// A match can rewrite any part of the block we scanned, including the delay slot.
+		s_nBlockFF = false;
+	}
+}
+
+static bool DelaySlotWriteConflict(const DelaySlotRegisters& regs, u32 dest)
+{
+	return dest && (dest == regs.rs || dest == regs.rt || dest == regs.rd);
 }
 
 static bool DelaySlotImmediateSafe(u32 opcode, const DelaySlotRegisters& regs, bool allow_loadstore)
@@ -1158,13 +1180,13 @@ static bool DelaySlotImmediateSafe(u32 opcode, const DelaySlotRegisters& regs, b
 		case 12: // ANDIU
 		case 13: // ORI
 		case 14: // XORI
+		case 15: // LUI
 		case 24: // DADDI
 		case 25: // DADDIU
-			return !DelaySlotTargetConflict(regs) && !(regs.rd != 0 && regs.rd == regs.opcode_rs);
+			return !DelaySlotWriteConflict(regs, regs.opcode_rt);
 		case 26: // LDL
 		case 27: // LDR
 		case 30: // LQ
-		case 31: // SQ
 		case 32: // LB
 		case 33: // LH
 		case 34: // LWL
@@ -1173,6 +1195,9 @@ static bool DelaySlotImmediateSafe(u32 opcode, const DelaySlotRegisters& regs, b
 		case 37: // LHU
 		case 38: // LWR
 		case 39: // LWU
+		case 55: // LD
+			return allow_loadstore && !DelaySlotWriteConflict(regs, regs.opcode_rt);
+		case 31: // SQ
 		case 40: // SB
 		case 41: // SH
 		case 42: // SWL
@@ -1180,17 +1205,15 @@ static bool DelaySlotImmediateSafe(u32 opcode, const DelaySlotRegisters& regs, b
 		case 44: // SDL
 		case 45: // SDR
 		case 46: // SWR
-		case 55: // LD
 		case 63: // SD
-			// BC0x/BC2x conditions can be affected by load/store swaps.
-			return allow_loadstore && !DelaySlotTargetConflict(regs) && !(regs.rd != 0 && regs.rd == regs.opcode_rs);
-		case 15: // LUI
-			return !DelaySlotTargetConflict(regs);
+			// Stores read rt. Sharing the branch operand is safe.
+			return allow_loadstore;
 		case 49: // LWC1
 		case 57: // SWC1
 		case 54: // LQC2
 		case 62: // SQC2
-			return true;
+			// BC0x can observe memory-mapped DMA registers.
+			return allow_loadstore;
 		default:
 			return false;
 	}
@@ -1231,9 +1254,9 @@ static bool DelaySlotSpecialSafe(u32 funct, const DelaySlotRegisters& regs)
 		case 58: // DSRL
 		case 59: // DSRA
 		case 60: // DSLL32
-		case 62: // DSRL31
-		case 64: // DSRA32
-			return !((regs.rs != 0 && regs.rs == regs.opcode_rd) || (regs.rt != 0 && regs.rt == regs.opcode_rd) || (regs.rd != 0 && (regs.rd == regs.opcode_rs || regs.rd == regs.opcode_rt)));
+		case 62: // DSRL32
+		case 63: // DSRA32
+			return !DelaySlotWriteConflict(regs, regs.opcode_rd);
 		case 15: // SYNC
 		case 26: // DIV
 		case 27: // DIVU
@@ -1249,7 +1272,7 @@ static bool DelaySlotCop0Safe(u32 operation, const DelaySlotRegisters& regs)
 	{
 		case 0: // MFC0
 		case 2: // CFC0
-			return !DelaySlotTargetConflict(regs);
+			return !DelaySlotWriteConflict(regs, regs.opcode_rt);
 		case 4: // MTC0
 		case 6: // CTC0
 			return true;
@@ -1265,11 +1288,13 @@ static bool DelaySlotCop1Safe(u32 operation, u32 funct, const DelaySlotRegisters
 	{
 		case 0: // MFC1
 		case 2: // CFC1
-			return !DelaySlotTargetConflict(regs);
+			return !DelaySlotWriteConflict(regs, regs.opcode_rt);
 		case 4: // MTC1
+			return true;
 		case 6: // CTC1
+			return regs.opcode_rd != 31; // BC1 reads the old FCR31 condition.
 		case 16: // S
-			return funct != 50 && funct != 52 && funct != 54; // C.EQ, C.LT, C.LE affect flags.
+			return funct != 48 && funct != 50 && funct != 52 && funct != 54; // C.F, C.EQ, C.LT, C.LE
 		case 20: // W
 			return true;
 		default:
@@ -1285,7 +1310,7 @@ static bool DelaySlotCop2Safe(u32 operation, const DelaySlotRegisters& regs)
 			return false;
 		case 1: // QMFC2
 		case 2: // CFC2
-			return !DelaySlotTargetConflict(regs);
+			return !DelaySlotWriteConflict(regs, regs.opcode_rt);
 		default:
 			return true;
 	}
@@ -1306,7 +1331,7 @@ static bool DelaySlotMmiSafe(u32 funct, const DelaySlotRegisters& regs)
 		case 60: // PSLLW
 		case 62: // PSRLW
 		case 63: // PSRAW
-			return !((regs.rs != 0 && regs.rs == regs.opcode_rd) || (regs.rt != 0 && regs.rt == regs.opcode_rd) || (regs.rd != 0 && regs.rd == regs.opcode_rd));
+			return !DelaySlotWriteConflict(regs, regs.opcode_rd);
 		default:
 			return false;
 	}
@@ -1330,7 +1355,12 @@ static bool DelaySlotOpcodeSafe(u32 opcode_encoded, const DelaySlotRegisters& re
 	{
 		return false;
 	}
-	const u32 operation = (opcode_encoded >> 21u) & 0x1Fu;
+	// JALR installs the link before the slot. Reject a possible link
+	// source even for stores, divides and transfers to a coprocessor.
+	if (regs.rd && (regs.rd == regs.opcode_rs || regs.rd == regs.opcode_rt))
+		return false;
+
+	const u32 operation = regs.opcode_rs;
 	const u32 funct = opcode_encoded & 0x3Fu;
 	switch (opcode_encoded >> 26u)
 	{
@@ -1357,6 +1387,7 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 		return false;
 	}
 
+	PrepareInstructionPatches(true);
 	const u32 opcode_encoded = *static_cast<const u32*>(PSM(pc));
 	if (opcode_encoded == 0)
 	{
@@ -2691,16 +2722,9 @@ bool encodeMemcheck()
 	return true;
 }
 
-// The active patch lists are fixed for the duration of block compilation.
-static bool s_apply_dynamic_patches = false;
-
 static void PrepareInstructionRecompile(bool delayslot)
 {
-	if (s_apply_dynamic_patches && Patch::ApplyDynamicPatches(pc))
-	{
-		// A match can rewrite any part of the block we scanned, including the delay slot.
-		s_nBlockFF = false;
-	}
+	PrepareInstructionPatches(delayslot);
 
 	// add breakpoint
 	if (!delayslot)
