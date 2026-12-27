@@ -31,6 +31,31 @@ struct CacheIndexEntry
 };
 #pragma pack(pop)
 
+static bool AppendCacheBlob(std::FILE*& index_file, std::FILE* blob_file, CacheIndexEntry& entry, ID3DBlob* blob)
+{
+	if (FileSystem::FSeek64(blob_file, 0, SEEK_END) != 0)
+		return false;
+
+	const s64 offset = FileSystem::FTell64(blob_file);
+	const size_t size = blob->GetBufferSize();
+	if (offset < 0 || offset > UINT32_MAX || !size || size > UINT32_MAX - static_cast<u32>(offset))
+		return false;
+
+	entry.file_offset = static_cast<u32>(offset);
+	entry.blob_size = static_cast<u32>(size);
+	if (std::fwrite(blob->GetBufferPointer(), 1, size, blob_file) != size || std::fflush(blob_file) != 0 ||
+		std::fwrite(&entry, sizeof(entry), 1, index_file) != 1 || std::fflush(index_file) != 0)
+	{
+		// Keep previous entries readable, but never append after a short write.
+		Console.Error("Failed to write D3D12 cache entry, disabling further writes");
+		std::fclose(index_file);
+		index_file = nullptr;
+		return false;
+	}
+
+	return true;
+}
+
 D3D12ShaderCache::D3D12ShaderCache() = default;
 
 D3D12ShaderCache::~D3D12ShaderCache()
@@ -57,6 +82,7 @@ bool D3D12ShaderCache::CacheIndexKey::operator!=(const CacheIndexKey& key) const
 bool D3D12ShaderCache::Open(D3D::ShaderModel shader_model, bool debug)
 {
 	pxAssert(shader_model >= D3D::ShaderModel::SM51);
+	Close();
 	m_shader_model = shader_model;
 	m_debug = debug;
 
@@ -94,6 +120,8 @@ bool D3D12ShaderCache::Open(D3D::ShaderModel shader_model, bool debug)
 
 void D3D12ShaderCache::Close()
 {
+	m_pipeline_index.clear();
+	m_shader_index.clear();
 	if (m_pipeline_index_file)
 	{
 		std::fclose(m_pipeline_index_file);
@@ -175,8 +203,8 @@ bool D3D12ShaderCache::CreateNew(
 	if (!blob_file)
 	{
 		Console.Error("Failed to open blob file '%s' for writing", blob_filename.c_str());
-		std::fclose(blob_file);
-		blob_file = nullptr;
+		std::fclose(index_file);
+		index_file = nullptr;
 		FileSystem::DeleteFilePath(index_filename.c_str());
 		return false;
 	}
@@ -190,65 +218,83 @@ bool D3D12ShaderCache::ReadExisting(const std::string& index_filename, const std
 	index_file = FileSystem::OpenCFile(index_filename.c_str(), "r+b");
 	if (!index_file)
 	{
-		// special case here: when there's a sharing violation (i.e. two instances running),
-		// we don't want to blow away the cache. so just continue without a cache.
-		if (errno == EACCES)
+		// Never recreate a cache held by another instance.
+		if (errno != ENOENT)
 		{
-			Console.WriteLn("Failed to open shader cache index with EACCES, are you running two instances?");
+			Console.Warning("Cannot open cache index '%s', skipping cache", index_filename.c_str());
 			return true;
 		}
 
 		return false;
 	}
 
+	auto close_cache = [&](bool recreate) {
+		if (!recreate)
+			Console.Warning("Disabling cache after I/O error reading '%s'", index_filename.c_str());
+		index.clear();
+		if (blob_file)
+		{
+			std::fclose(blob_file);
+			blob_file = nullptr;
+		}
+		std::fclose(index_file);
+		index_file = nullptr;
+		return !recreate;
+	};
+
 	u32 file_version;
 	if (std::fread(&file_version, sizeof(file_version), 1, index_file) != 1 || file_version != SHADER_CACHE_VERSION)
 	{
+		if (std::ferror(index_file))
+			return close_cache(false);
 		Console.Error("Bad file version in '%s'", index_filename.c_str());
-		std::fclose(index_file);
-		index_file = nullptr;
-		return false;
+		return close_cache(true);
 	}
 
-	blob_file = FileSystem::OpenCFile(blob_filename.c_str(), "a+b");
+	blob_file = FileSystem::OpenCFile(blob_filename.c_str(), "r+b");
 	if (!blob_file)
 	{
+		if (errno != ENOENT)
+			return close_cache(false);
 		Console.Error("Blob file '%s' is missing", blob_filename.c_str());
-		std::fclose(index_file);
-		index_file = nullptr;
-		return false;
+		return close_cache(true);
 	}
 
-	std::fseek(blob_file, 0, SEEK_END);
-	const u32 blob_file_size = static_cast<u32>(std::ftell(blob_file));
+	const s64 blob_file_size = FileSystem::FSize64(blob_file);
+	if (blob_file_size < 0)
+		return close_cache(false);
 
+	CacheIndexEntry entries[64];
 	for (;;)
 	{
-		CacheIndexEntry entry;
-		if (std::fread(&entry, sizeof(entry), 1, index_file) != 1 ||
-			(entry.file_offset + entry.blob_size) > blob_file_size)
-		{
-			if (std::feof(index_file))
-				break;
+		const size_t bytes = std::fread(entries, 1, sizeof(entries), index_file);
+		if (std::ferror(index_file))
+			return close_cache(false);
 
-			Console.Error("Failed to read entry from '%s', corrupt file?", index_filename.c_str());
-			index.clear();
-			std::fclose(blob_file);
-			blob_file = nullptr;
-			std::fclose(index_file);
-			index_file = nullptr;
-			return false;
+		for (size_t i = 0; i < bytes / sizeof(CacheIndexEntry); i++)
+		{
+			const CacheIndexEntry& entry = entries[i];
+			if (!entry.blob_size || static_cast<s64>(entry.file_offset) + entry.blob_size > blob_file_size)
+			{
+				Console.Error("Invalid cache entry in '%s', rebuilding cache", index_filename.c_str());
+				return close_cache(true);
+			}
+
+			const CacheIndexKey key{entry.source_hash_low, entry.source_hash_high, entry.macro_hash_low,
+				entry.macro_hash_high, entry.entry_point_low, entry.entry_point_high, entry.source_length,
+				static_cast<EntryType>(entry.shader_type)};
+			index.emplace(key, CacheIndexData{entry.file_offset, entry.blob_size});
 		}
 
-		const CacheIndexKey key{entry.source_hash_low, entry.source_hash_high, entry.macro_hash_low,
-			entry.macro_hash_high, entry.entry_point_low, entry.entry_point_high, entry.source_length,
-			static_cast<EntryType>(entry.shader_type)};
-		const CacheIndexData data{entry.file_offset, entry.blob_size};
-		index.emplace(key, data);
-	}
+		if (bytes == sizeof(entries))
+			continue;
 
-	// ensure we don't write before seeking
-	std::fseek(index_file, 0, SEEK_END);
+		// Overwrite any interrupted final record on the next append.
+		const s64 tail = bytes % sizeof(CacheIndexEntry);
+		if (!std::feof(index_file) || FileSystem::FSeek64(index_file, -tail, SEEK_END) != 0)
+			return close_cache(false);
+		break;
+	}
 
 	DevCon.WriteLn("Read %zu entries from '%s'", index.size(), index_filename.c_str());
 	return true;
@@ -402,7 +448,7 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::GetShaderBlob(EntryType typ
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_shader_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
+	if (FAILED(hr) || FileSystem::FSeek64(m_shader_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
 		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_shader_blob_file) != iter->second.blob_size)
 	{
 		Console.Error("Read blob from file failed");
@@ -423,7 +469,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
+	if (FAILED(hr) || FileSystem::FSeek64(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
 		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
 	{
 		Console.Error("Read blob from file failed");
@@ -457,7 +503,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
+	if (FAILED(hr) || FileSystem::FSeek64(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
 		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
 	{
 		Console.Error("Read blob from file failed");
@@ -506,12 +552,8 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	if (!blob)
 		return {};
 
-	if (!m_shader_blob_file || std::fseek(m_shader_blob_file, 0, SEEK_END) != 0)
+	if (!m_shader_index_file)
 		return blob;
-
-	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_shader_blob_file));
-	data.blob_size = static_cast<u32>(blob->GetBufferSize());
 
 	CacheIndexEntry entry = {};
 	entry.source_hash_low = key.source_hash_low;
@@ -522,18 +564,9 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	entry.entry_point_high = key.entry_point_high;
 	entry.source_length = key.source_length;
 	entry.shader_type = static_cast<u32>(key.type);
-	entry.blob_size = data.blob_size;
-	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(blob->GetBufferPointer(), 1, entry.blob_size, m_shader_blob_file) != entry.blob_size ||
-		std::fflush(m_shader_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_shader_index_file) != 1 ||
-		std::fflush(m_shader_index_file) != 0)
-	{
-		Console.Error("Failed to write shader blob to file");
-		return blob;
-	}
-
-	m_shader_index.emplace(key, data);
+	if (AppendCacheBlob(m_shader_index_file, m_shader_blob_file, entry, blob.get()))
+		m_shader_index.emplace(key, CacheIndexData{entry.file_offset, entry.blob_size});
 	return blob;
 }
 
@@ -573,7 +606,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPip
 
 bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12PipelineState* pso)
 {
-	if (!m_pipeline_blob_file || std::fseek(m_pipeline_blob_file, 0, SEEK_END) != 0)
+	if (!m_pipeline_index_file)
 		return false;
 
 	ComPtr<ID3DBlob> blob;
@@ -584,26 +617,15 @@ bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12Pipelin
 		return false;
 	}
 
-	CacheIndexData data;
-	data.file_offset = static_cast<u32>(std::ftell(m_pipeline_blob_file));
-	data.blob_size = static_cast<u32>(blob->GetBufferSize());
-
 	CacheIndexEntry entry = {};
 	entry.source_hash_low = key.source_hash_low;
 	entry.source_hash_high = key.source_hash_high;
 	entry.source_length = key.source_length;
 	entry.shader_type = static_cast<u32>(key.type);
-	entry.blob_size = data.blob_size;
-	entry.file_offset = data.file_offset;
 
-	if (std::fwrite(blob->GetBufferPointer(), 1, entry.blob_size, m_pipeline_blob_file) != entry.blob_size ||
-		std::fflush(m_pipeline_blob_file) != 0 || std::fwrite(&entry, sizeof(entry), 1, m_pipeline_index_file) != 1 ||
-		std::fflush(m_pipeline_index_file) != 0)
-	{
-		Console.Error("Failed to write pipeline blob to file");
+	if (!AppendCacheBlob(m_pipeline_index_file, m_pipeline_blob_file, entry, blob.get()))
 		return false;
-	}
 
-	m_pipeline_index.emplace(key, data);
+	m_pipeline_index.emplace(key, CacheIndexData{entry.file_offset, entry.blob_size});
 	return true;
 }
