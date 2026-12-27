@@ -108,7 +108,7 @@ namespace Patch
 		requires std::is_base_of_v<MemoryInterface, EEMemory> &&
 		         std::is_base_of_v<MemoryInterface, IOPMemory>
 	void ApplyPatch(const PatchCommand* p, EEMemory& ee, IOPMemory& iop, ExtendedState& state);
-	static void ApplyDynaPatch(const DynamicPatch& patch, u32 address);
+	static bool ApplyDynaPatch(const DynamicPatch& patch, u32 address);
 	template <typename Memory>
 		requires std::is_base_of_v<MemoryInterface, Memory>
 	static void writeCheat(Memory& memory, ExtendedState& state);
@@ -1432,16 +1432,18 @@ bool Patch::HasDynamicPatches()
 	return !s_active_pnach_dynamic_patches.empty() || !s_active_gamedb_dynamic_patches.empty();
 }
 
-void Patch::ApplyDynamicPatches(u32 pc)
+bool Patch::ApplyDynamicPatches(u32 pc)
 {
+	bool matched = false;
 	for (const auto& dynpatch : s_active_pnach_dynamic_patches)
 	{
-		ApplyDynaPatch(dynpatch, pc);
+		matched |= ApplyDynaPatch(dynpatch, pc);
 	}
 	for (const auto& dynpatch : s_active_gamedb_dynamic_patches)
 	{
-		ApplyDynaPatch(dynpatch, pc);
+		matched |= ApplyDynaPatch(dynpatch, pc);
 	}
+	return matched;
 }
 
 void Patch::LoadDynamicPatches(const std::vector<DynamicPatch>& patches)
@@ -2079,13 +2081,13 @@ void Patch::ApplyPatch(const PatchCommand* p, EEMemory& ee, IOPMemory& iop, Exte
 	}
 }
 
-void Patch::ApplyDynaPatch(const DynamicPatch& patch, u32 address)
+bool Patch::ApplyDynaPatch(const DynamicPatch& patch, u32 address)
 {
 	for (const auto& pattern : patch.pattern)
 	{
 		if (*static_cast<u32*>(PSM(address + pattern.offset)) != pattern.value)
 		{
-			return;
+			return false;
 		}
 	}
 
@@ -2095,6 +2097,7 @@ void Patch::ApplyDynaPatch(const DynamicPatch& patch, u32 address)
 	{
 		memWrite32(address + replacement.offset, replacement.value);
 	}
+	return true;
 }
 
 const char* Patch::PlaceToString(std::optional<patch_place_type> place)

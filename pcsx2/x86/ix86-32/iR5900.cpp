@@ -2696,9 +2696,10 @@ static bool s_apply_dynamic_patches = false;
 
 static void PrepareInstructionRecompile(bool delayslot)
 {
-	if (s_apply_dynamic_patches)
+	if (s_apply_dynamic_patches && Patch::ApplyDynamicPatches(pc))
 	{
-		Patch::ApplyDynamicPatches(pc);
+		// A match can rewrite any part of the block we scanned, including the delay slot.
+		s_nBlockFF = false;
 	}
 
 	// add breakpoint
@@ -4052,7 +4053,11 @@ static bool IsFastForwardInstruction(u32& inputs, u32& defined, bool branch)
 static void AnalyzeFastForwardLoop(u32 startpc, bool& is_timeout_loop)
 {
 	s_nBlockFF = false;
-	const bool eligible = s_branchTo == startpc && EmuConfig.Speedhacks.WaitLoop && !HasEEInstrumentation() && !s_apply_dynamic_patches;
+	// Timeout folding skips instruction compilation and its dynamic patch checks.
+	if (s_apply_dynamic_patches)
+		is_timeout_loop = false;
+
+	const bool eligible = s_branchTo == startpc && EmuConfig.Speedhacks.WaitLoop && !HasEEInstrumentation();
 	if (!eligible)
 	{
 		is_timeout_loop = false;
@@ -4067,7 +4072,16 @@ static void AnalyzeFastForwardLoop(u32 startpc, bool& is_timeout_loop)
 	for (u32 index = 0; index < count; ++index)
 	{
 		cpuRegs.code = index < page_words ? code[index] : *static_cast<const u32*>(PSM(startpc + index * 4));
-		if (!IsFastForwardInstruction(inputs, defined, index + 2 == count))
+		const bool branch = index + 2 == count;
+		if (s_apply_dynamic_patches)
+		{
+			// Only an unconditional jump back to the start and NOPs. Recompile
+			// normally so every instruction still gets its patch check.
+			const bool jump = MIPS_Opcode == 2 || (cpuRegs.code >> 16) == 0x1000;
+			if (branch ? !jump : cpuRegs.code != 0)
+				return;
+		}
+		else if (!IsFastForwardInstruction(inputs, defined, branch))
 		{
 			return;
 		}
