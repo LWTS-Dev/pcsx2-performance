@@ -77,6 +77,12 @@ namespace R5900::Dynarec::OpcodeImpl
 		}
 	}
 
+	static bool FollowsUnsignedLoad(u32 guest)
+	{
+		return guest && g_eeUnsignedLoad.guest == guest && g_eeUnsignedLoad.end == x86Ptr &&
+		       g_eeUnsignedLoad.instruction == g_pCurInstInfo - 1;
+	}
+
 	static bool HasResultFlags(u32 guest)
 	{
 		const EECompareFlags& flags = g_eeCompareFlags;
@@ -758,9 +764,10 @@ namespace R5900::Dynarec::OpcodeImpl
 
 		u32 branchTo = ((s32)MIPS_Imm * 4) + pc;
 
-		if (GPR_IS_CONST1(MIPS_Rs))
+		const bool nonnegative = FollowsUnsignedLoad(MIPS_Rs);
+		if (nonnegative || GPR_IS_CONST1(MIPS_Rs))
 		{
-			if (!(g_cpuConstRegs[MIPS_Rs].SD[0] < 0))
+			if (nonnegative || g_cpuConstRegs[MIPS_Rs].SD[0] >= 0)
 			{
 				branchTo = pc + 4;
 			}
@@ -801,9 +808,10 @@ namespace R5900::Dynarec::OpcodeImpl
 
 		u32 branchTo = ((s32)MIPS_Imm * 4) + pc;
 
-		if (GPR_IS_CONST1(MIPS_Rs))
+		const bool nonnegative = FollowsUnsignedLoad(MIPS_Rs);
+		if (nonnegative || GPR_IS_CONST1(MIPS_Rs))
 		{
-			if (!(g_cpuConstRegs[MIPS_Rs].SD[0] >= 0))
+			if (!nonnegative && g_cpuConstRegs[MIPS_Rs].SD[0] < 0)
 			{
 				branchTo = pc + 4;
 			}

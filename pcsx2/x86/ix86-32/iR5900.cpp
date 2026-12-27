@@ -4342,6 +4342,7 @@ static void recRecompile(const u32 startpc)
 		// Finally: Generate x86 recompiled code!
 		g_pCurInstInfo = s_pInstCache;
 		g_eeCompareFlags = {};
+		g_eeUnsignedLoad = {};
 		s_use_windows.fill({});
 		while (!g_branch && pc < s_nEndBlock)
 		{

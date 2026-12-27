@@ -159,6 +159,11 @@ static void recLoad(u32 bits, bool sign)
 		_freeX86reg(x86reg);
 	}
 
+	if (!sign && bits <= 32 && MIPS_Rt)
+	{
+		g_eeUnsignedLoad = {x86Ptr, g_pCurInstInfo, MIPS_Rt};
+	}
+
 	if (bits <= 32 && needs_flush)
 	{
 		iFlushCall(FLUSH_INTERPRETER);

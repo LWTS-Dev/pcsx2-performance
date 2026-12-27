@@ -77,6 +77,17 @@ inline void RecordEECompare(u32 guest, x86Emitter::JccComparisonType nonzero)
 	g_eeCompareFlags = {x86Ptr, g_pCurInstInfo, guest, nonzero};
 }
 
+// A zero-extending load proves the sign of the next instruction's operand.
+// Require the exact emission boundary so an intervening call (e.g. a
+// breakpoint) cannot invalidate the result.
+struct EEUnsignedLoad
+{
+	const u8* end;
+	const EEINST* instruction;
+	u32 guest;
+};
+inline EEUnsignedLoad g_eeUnsignedLoad{};
+
 // Word operations still sign-extend bit 31 when the arithmetic is a no-op.
 // Read that word directly, including when the destination aliases the source.
 inline void EmitEESignedWord(int dest, int source, u32 guest)
