@@ -69,6 +69,17 @@ struct EECompareFlags
 	const EEINST* instruction;
 	u32 guest;
 	x86Emitter::JccComparisonType nonzero;
+
+	// Only an adjacent word add that replaces the shifted register may
+	// consume this emission range. Any other flag producer clears it.
+	struct WordShift
+	{
+		u8* begin;
+		u8* extend;
+		int dest;
+		int index;
+		int amount;
+	} shift{};
 };
 inline EECompareFlags g_eeCompareFlags{};
 

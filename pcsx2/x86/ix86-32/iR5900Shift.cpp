@@ -96,11 +96,20 @@ namespace R5900::Dynarec::OpcodeImpl
 			return;
 		}
 
+		u8* const move = x86Ptr;
 		recMoveTtoD(info);
+		u8* const shift = x86Ptr;
 		xSHL(xRegister32(EEREC_D), sa);
+		u8* const extend = x86Ptr;
 		xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
 		// MOVSX preserves ZF. Only a nonzero shift updates it.
 		RecordEECompare(MIPS_Rd, Jcc_NotZero);
+		if (!g_recompilingDelaySlot)
+		{
+			// A memory source must still be loaded before the scaled add.
+			const bool resident = (info & PROCESS_EE_T) != 0;
+			g_eeCompareFlags.shift = {resident ? move : shift, extend, EEREC_D, resident ? EEREC_T : EEREC_D, sa};
+		}
 	}
 
 	static void recSLL_(int info)

@@ -127,10 +127,47 @@ namespace R5900::Dynarec::OpcodeImpl
 		RecordEECompare(MIPS_Rd, Jcc_NotZero);
 	}
 
+	// SLL followed by a word add uses only bits 0..31 of the shift.
+	// Reuse the exact register mapping and instruction boundary. A spill,
+	// reload or debug hook between the two leaves the original code intact.
+	static bool TryAddShiftedWord(int info)
+	{
+		const EECompareFlags& prev = g_eeCompareFlags;
+		const auto& shift = prev.shift;
+		if (!shift.begin || prev.end != x86Ptr || prev.instruction != g_pCurInstInfo - 1 ||
+			g_recompilingDelaySlot || prev.guest != MIPS_Rd || shift.dest != EEREC_D)
+			return false;
+
+		const bool from_s = MIPS_Rs == MIPS_Rd;
+		if (MIPS_Rs == MIPS_Rt || (!from_s && MIPS_Rt != MIPS_Rd) ||
+			!(info & (from_s ? PROCESS_EE_S : PROCESS_EE_T)) || (from_s ? EEREC_S : EEREC_T) != shift.dest)
+			return false;
+
+		if (shift.amount <= 3 && (info & (from_s ? PROCESS_EE_T : PROCESS_EE_S)))
+		{
+			const int base = from_s ? EEREC_T : EEREC_S;
+			if (base == shift.dest)
+				return false;
+
+			xSetPtr(shift.begin);
+			xLEA(xRegister32(EEREC_D), ptr[xAddressReg(shift.index) * (1 << shift.amount) + xAddressReg(base)], true);
+			xMOVSX(xRegister64(EEREC_D), xRegister32(EEREC_D));
+			// LEA leaves the flags unchanged. A following branch must compare.
+			g_eeCompareFlags = {};
+			return true;
+		}
+
+		// Keep the shift and let the normal ADD emitter sign-extend the sum.
+		xSetPtr(shift.extend);
+		return false;
+	}
+
 	// nothing is constant
 	static void recADD_(int info)
 	{
 		pxAssert(!(info & PROCESS_EE_XMM));
+		if (TryAddShiftedWord(info))
+			return;
 
 		if ((info & PROCESS_EE_S) && (info & PROCESS_EE_T))
 		{

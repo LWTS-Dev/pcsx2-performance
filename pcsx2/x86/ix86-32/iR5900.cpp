@@ -4150,6 +4150,8 @@ static void DumpRecompiledInstruction(ZydisDecoder& decoder, ZydisFormatter& for
 	std::string disasm;
 	disR5900Fasm(disasm, *static_cast<u32*>(PSM(pc)), pc, false);
 	fprintf(stderr, "Compiling %08X %s\n", pc, disasm.c_str());
+	// The dump has already printed the preceding instruction.
+	g_eeCompareFlags.shift = {};
 	const u8* inst_start = x86Ptr;
 	recompileNextInstruction(false, false);
 	const u8* inst_ptr = inst_start;
