@@ -12,8 +12,12 @@
 #include "common/Console.h"
 #include "common/MD5Digest.h"
 #include "common/Path.h"
+#include "common/Threading.h"
 
+#include <condition_variable>
+#include <deque>
 #include <d3dcompiler.h>
+#include <mutex>
 
 #pragma pack(push, 1)
 struct CacheIndexEntry
@@ -55,6 +59,190 @@ static bool AppendCacheBlob(std::FILE*& index_file, std::FILE* blob_file, CacheI
 
 	return true;
 }
+
+// Only the writer touches the append streams once it starts. Lookups use
+// independent read cursors and can reuse queued blobs before publication.
+class D3D12ShaderCache::CacheWriter
+{
+	struct Stream
+	{
+		CacheIndex& index;
+		std::FILE*& index_file;
+		std::FILE* blob_file;
+		FileSystem::ManagedCFilePtr reader;
+		bool writable = false;
+	};
+
+	struct Write
+	{
+		Stream* stream;
+		CacheIndexKey key;
+		ComPtr<ID3DBlob> blob;
+	};
+
+	Stream m_shaders;
+	Stream m_pipelines;
+	std::mutex m_mutex;
+	std::condition_variable m_ready;
+	std::deque<Write> m_pending;
+	size_t m_pending_bytes = 0;
+	bool m_stop = false;
+	Threading::Thread m_thread;
+
+	static void OpenReader(Stream& stream, const std::string& base)
+	{
+		if (!stream.blob_file || !stream.index_file)
+			return;
+
+		const std::string path = base + ".bin";
+		stream.reader = FileSystem::OpenManagedSharedCFile({path.c_str(), "rb", FileSystem::FileShareMode::DenyNone});
+		stream.writable = static_cast<bool>(stream.reader);
+		if (!stream.writable)
+			Console.Warning("Cannot open independent cache reader for '%s', using read-only cache", path.c_str());
+	}
+
+	void Run()
+	{
+		Threading::SetNameOfCurrentThread("D3D12 Cache");
+		std::unique_lock lock(m_mutex);
+		for (;;)
+		{
+			m_ready.wait(lock, [this] { return m_stop || !m_pending.empty(); });
+			if (m_pending.empty())
+				return;
+
+			// A deque keeps the front reference stable across pushes. Leave the
+			// in-flight job visible to lookups until both files have been flushed.
+			const Write& job = m_pending.front();
+			Stream& stream = *job.stream;
+			if (stream.writable)
+			{
+				lock.unlock();
+				const CacheIndexKey& key = job.key;
+				CacheIndexEntry entry = {};
+				entry.source_hash_low = key.source_hash_low;
+				entry.source_hash_high = key.source_hash_high;
+				entry.macro_hash_low = key.macro_hash_low;
+				entry.macro_hash_high = key.macro_hash_high;
+				entry.entry_point_low = key.entry_point_low;
+				entry.entry_point_high = key.entry_point_high;
+				entry.source_length = key.source_length;
+				entry.shader_type = static_cast<u32>(key.type);
+				const bool saved = AppendCacheBlob(stream.index_file, stream.blob_file, entry, job.blob.get());
+				lock.lock();
+				if (saved)
+					stream.index.emplace(job.key, CacheIndexData{entry.file_offset, entry.blob_size});
+				else
+					stream.writable = false;
+			}
+			m_pending_bytes -= job.blob->GetBufferSize();
+			m_pending.pop_front();
+		}
+	}
+
+	Stream& Select(const CacheIndexKey& key)
+	{
+		return (key.type == EntryType::GraphicsPipeline || key.type == EntryType::ComputePipeline) ?
+			m_pipelines : m_shaders;
+	}
+
+public:
+	explicit CacheWriter(D3D12ShaderCache& cache)
+		: m_shaders{cache.m_shader_index, cache.m_shader_index_file, cache.m_shader_blob_file, {}}
+		, m_pipelines{cache.m_pipeline_index, cache.m_pipeline_index_file, cache.m_pipeline_blob_file, {}}
+	{
+		OpenReader(m_shaders, GetCacheBaseFileName("shaders", cache.m_shader_model, cache.m_debug));
+		OpenReader(m_pipelines, GetCacheBaseFileName("pipelines", cache.m_shader_model, cache.m_debug));
+	}
+
+	~CacheWriter()
+	{
+		if (m_thread.Joinable())
+		{
+			{
+				std::lock_guard lock(m_mutex);
+				m_stop = true;
+			}
+			m_ready.notify_one();
+			m_thread.Join();
+		}
+	}
+
+	ComPtr<ID3DBlob> Lookup(const CacheIndexKey& key)
+	{
+		Stream& stream = Select(key);
+		CacheIndexData data;
+		{
+			// Only the GS thread starts or joins the worker. A warm cache may
+			// stay single-threaded for its entire lifetime.
+			std::unique_lock lock(m_mutex, std::defer_lock);
+			if (m_thread.Joinable())
+				lock.lock();
+			const auto it = stream.index.find(key);
+			if (it == stream.index.end())
+			{
+				for (const Write& job : m_pending)
+				{
+					if (job.key == key)
+						return job.blob;
+				}
+				return {};
+			}
+			data = it->second;
+		}
+
+		std::FILE* file = stream.reader ? stream.reader.get() : stream.blob_file;
+		ComPtr<ID3DBlob> blob;
+		if (FAILED(D3DCreateBlob(data.blob_size, blob.put())) ||
+			FileSystem::FSeek64(file, data.file_offset, SEEK_SET) != 0 ||
+			std::fread(blob->GetBufferPointer(), 1, data.blob_size, file) != data.blob_size)
+		{
+			Console.Warning("D3D12 cache read failed, compiling from source");
+			return {};
+		}
+		return blob;
+	}
+
+	bool CanStorePipeline()
+	{
+		std::lock_guard lock(m_mutex);
+		return m_pipelines.writable;
+	}
+
+	void Queue(const CacheIndexKey& key, const ComPtr<ID3DBlob>& blob)
+	{
+		// A slow disk must not block a draw or grow an unbounded backlog.
+		static constexpr size_t MAX_BYTES = 8 * 1024 * 1024;
+		Stream& stream = Select(key);
+		const size_t size = blob->GetBufferSize();
+		if (size > MAX_BYTES)
+			return;
+
+		if (!m_thread.Joinable())
+		{
+			if (!stream.writable)
+				return;
+			if (!m_thread.Start([this] { Run(); }))
+			{
+				Console.Warning("Cannot start D3D12 cache writer, using read-only cache");
+				m_shaders.writable = m_pipelines.writable = false;
+				return;
+			}
+		}
+		{
+			std::lock_guard lock(m_mutex);
+			if (!stream.writable || m_pending.size() >= 256 || size > MAX_BYTES - m_pending_bytes ||
+				stream.index.find(key) != stream.index.end())
+			{
+				return;
+			}
+
+			m_pending.push_back({&stream, key, blob});
+			m_pending_bytes += size;
+		}
+		m_ready.notify_one();
+	}
+};
 
 D3D12ShaderCache::D3D12ShaderCache() = default;
 
@@ -115,11 +303,14 @@ bool D3D12ShaderCache::Open(D3D::ShaderModel shader_model, bool debug)
 		}
 	}
 
+	if (m_shader_blob_file || m_pipeline_blob_file)
+		m_writer = std::make_unique<CacheWriter>(*this);
 	return result;
 }
 
 void D3D12ShaderCache::Close()
 {
+	m_writer.reset();
 	m_pipeline_index.clear();
 	m_shader_index.clear();
 	if (m_pipeline_index_file)
@@ -146,6 +337,7 @@ void D3D12ShaderCache::Close()
 
 void D3D12ShaderCache::InvalidatePipelineCache()
 {
+	m_writer.reset();
 	m_pipeline_index.clear();
 	if (m_pipeline_blob_file)
 	{
@@ -166,6 +358,7 @@ void D3D12ShaderCache::InvalidatePipelineCache()
 	const std::string pipelines_index_filename = base_pipelines_filename + ".idx";
 	const std::string pipelines_blob_filename = base_pipelines_filename + ".bin";
 	CreateNew(pipelines_index_filename, pipelines_blob_filename, m_pipeline_index_file, m_pipeline_blob_file);
+	m_writer = std::make_unique<CacheWriter>(*this);
 }
 
 bool D3D12ShaderCache::CreateNew(
@@ -199,7 +392,7 @@ bool D3D12ShaderCache::CreateNew(
 		return false;
 	}
 
-	blob_file = FileSystem::OpenCFile(blob_filename.c_str(), "w+b");
+	blob_file = FileSystem::OpenSharedCFile({blob_filename.c_str(), "w+b", FileSystem::FileShareMode::DenyWrite});
 	if (!blob_file)
 	{
 		Console.Error("Failed to open blob file '%s' for writing", blob_filename.c_str());
@@ -251,7 +444,7 @@ bool D3D12ShaderCache::ReadExisting(const std::string& index_filename, const std
 		return close_cache(true);
 	}
 
-	blob_file = FileSystem::OpenCFile(blob_filename.c_str(), "r+b");
+	blob_file = FileSystem::OpenSharedCFile({blob_filename.c_str(), "r+b", FileSystem::FileShareMode::DenyWrite});
 	if (!blob_file)
 	{
 		if (errno != ENOENT)
@@ -442,20 +635,12 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::GetShaderBlob(EntryType typ
 	const D3D_SHADER_MACRO* macros /* = nullptr */, const char* entry_point /* = "main" */)
 {
 	const auto key = GetShaderCacheKey(type, shader_code, macros, entry_point);
-	auto iter = m_shader_index.find(key);
-	if (iter == m_shader_index.end())
-		return CompileAndAddShaderBlob(key, shader_code, macros, entry_point);
-
-	ComPtr<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || FileSystem::FSeek64(m_shader_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_shader_blob_file) != iter->second.blob_size)
+	if (m_writer)
 	{
-		Console.Error("Read blob from file failed");
-		return {};
+		if (ComPtr<ID3DBlob> blob = m_writer->Lookup(key))
+			return blob;
 	}
-
-	return blob;
+	return CompileAndAddShaderBlob(key, shader_code, macros, entry_point);
 }
 
 D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState(
@@ -463,25 +648,16 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 {
 	const auto key = GetPipelineCacheKey(desc);
 
-	auto iter = m_pipeline_index.find(key);
-	if (iter == m_pipeline_index.end())
-		return CompileAndAddPipeline(device, key, desc);
-
 	ComPtr<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || FileSystem::FSeek64(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
-	{
-		Console.Error("Read blob from file failed");
-		return {};
-	}
+	if (!m_writer || !(blob = m_writer->Lookup(key)))
+		return CompileAndAddPipeline(device, key, desc);
 
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_with_blob(desc);
 	desc_with_blob.CachedPSO.pCachedBlob = blob->GetBufferPointer();
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	const HRESULT hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
@@ -497,25 +673,16 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 {
 	const auto key = GetPipelineCacheKey(desc);
 
-	auto iter = m_pipeline_index.find(key);
-	if (iter == m_pipeline_index.end())
-		return CompileAndAddPipeline(device, key, desc);
-
 	ComPtr<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || FileSystem::FSeek64(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
-	{
-		Console.Error("Read blob from file failed");
-		return {};
-	}
+	if (!m_writer || !(blob = m_writer->Lookup(key)))
+		return CompileAndAddPipeline(device, key, desc);
 
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc_with_blob(desc);
 	desc_with_blob.CachedPSO.pCachedBlob = blob->GetBufferPointer();
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	const HRESULT hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
@@ -552,21 +719,8 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	if (!blob)
 		return {};
 
-	if (!m_shader_index_file)
-		return blob;
-
-	CacheIndexEntry entry = {};
-	entry.source_hash_low = key.source_hash_low;
-	entry.source_hash_high = key.source_hash_high;
-	entry.macro_hash_low = key.macro_hash_low;
-	entry.macro_hash_high = key.macro_hash_high;
-	entry.entry_point_low = key.entry_point_low;
-	entry.entry_point_high = key.entry_point_high;
-	entry.source_length = key.source_length;
-	entry.shader_type = static_cast<u32>(key.type);
-
-	if (AppendCacheBlob(m_shader_index_file, m_shader_blob_file, entry, blob.get()))
-		m_shader_index.emplace(key, CacheIndexData{entry.file_offset, entry.blob_size});
+	if (m_writer)
+		m_writer->Queue(key, blob);
 	return blob;
 }
 
@@ -606,7 +760,7 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPip
 
 bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12PipelineState* pso)
 {
-	if (!m_pipeline_index_file)
+	if (!m_writer || !m_writer->CanStorePipeline())
 		return false;
 
 	ComPtr<ID3DBlob> blob;
@@ -617,15 +771,6 @@ bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12Pipelin
 		return false;
 	}
 
-	CacheIndexEntry entry = {};
-	entry.source_hash_low = key.source_hash_low;
-	entry.source_hash_high = key.source_hash_high;
-	entry.source_length = key.source_length;
-	entry.shader_type = static_cast<u32>(key.type);
-
-	if (!AppendCacheBlob(m_pipeline_index_file, m_pipeline_blob_file, entry, blob.get()))
-		return false;
-
-	m_pipeline_index.emplace(key, CacheIndexData{entry.file_offset, entry.blob_size});
+	m_writer->Queue(key, blob);
 	return true;
 }

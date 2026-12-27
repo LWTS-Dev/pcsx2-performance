@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <directx/d3d12.h>
+#include <memory>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -122,6 +123,9 @@ private:
 	std::FILE* m_pipeline_index_file = nullptr;
 	std::FILE* m_pipeline_blob_file = nullptr;
 	CacheIndex m_pipeline_index;
+
+	class CacheWriter;
+	std::unique_ptr<CacheWriter> m_writer;
 
 	D3D::ShaderModel m_shader_model = D3D::ShaderModel::SM51;
 	bool m_debug = false;
